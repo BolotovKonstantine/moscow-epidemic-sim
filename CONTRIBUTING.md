@@ -1,6 +1,6 @@
 # Участие в проекте
 
-Разработка идёт: техническая основа на Mac готова, первый городской пакет собирается пайплайном `tools/city_pipeline` (этап 1 завершён), этап 2 — просмотр города в Godot — завершён 12 октября 2026. Этап 3 «Движение и масштаб» разбит на [задачи](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/50); реализация ещё не начата. Основные требования собраны в [решениях проекта](docs/decisions.md), этапы — в [плане разработки](docs/roadmap.md), полный рабочий процесс — в [правилах ведения проекта](docs/project-management.md).
+Разработка идёт: техническая основа на Mac готова, первый городской пакет собирается пайплайном `tools/city_pipeline` (этап 1 завершён), этап 2 — просмотр города в Godot — завершён 12 октября 2026. Этап 3 «Движение и масштаб» разбит на [задачи](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/50): движение реализовано, не закрыты замер и приёмка ([#49](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/49)) и калибровка отмен транспорта ([#69](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/69)). Основные требования собраны в [решениях проекта](docs/decisions.md), этапы — в [плане разработки](docs/roadmap.md), полный рабочий процесс — в [правилах ведения проекта](docs/project-management.md).
 
 ## Задачи и изменения
 
