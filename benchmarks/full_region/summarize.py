@@ -93,12 +93,11 @@ def hashes_of_app(item: dict) -> dict[int, str]:
 
 
 def compare_hashes(core: list[dict], apps: dict[str, dict]) -> dict:
-    """Контрольные времена прогонов приложения: хеш каждого прогона и ядра; совпадают ли все."""
+    """Контрольные времена всех прогонов: хеш каждого, у кого это время есть; совпадают ли все. Приложение
+    проходит только первые сутки, поэтому остальную неделю сверяют между собой прогоны ядра."""
     sources = {f"core-{n}": hashes_of_core(item) for n, item in enumerate(core, 1)}
     sources.update({name: hashes_of_app(item) for name, item in apps.items()})
-    times = sorted({t for name, h in sources.items() if not name.startswith("core") for t in h})
-    if not times:  # без приложения — сверка прогонов ядра между собой
-        times = sorted({t for h in sources.values() for t in h})
+    times = sorted({t for h in sources.values() for t in h})
     rows = []
     for t in times:
         values = {name: h.get(t) for name, h in sources.items() if t in h}

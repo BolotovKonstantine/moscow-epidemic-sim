@@ -260,6 +260,11 @@ func _sample(frame_usec: int) -> void:
 		_cur.missing_frames += 1
 	_cur.cache_peak = maxi(_cur.cache_peak, streamer.used_bytes)
 	_cur.video_peak = maxf(_cur.video_peak, Performance.get_monitor(Performance.RENDER_VIDEO_MEM_USED))
+	# Точки — по состоянию слоя в каждом кадре: на паузе новых снимков нет, а точки остаются на экране.
+	var points := 0
+	for ids: PackedInt32Array in _map.people.tile_ids.values():
+		points += ids.size()
+	_cur.points.append(points)
 
 
 func _finish_scenario(now: int) -> Dictionary:
@@ -314,10 +319,6 @@ func _on_snapshot(snapshot: Dictionary) -> void:
 		return
 	_cur.fill_ms.append(int(snapshot.get("fill_usec", 0)) / 1000.0)
 	_cur.convert_ms.append(int(snapshot.get("convert_usec", 0)) / 1000.0)
-	var points := 0
-	for tile: Dictionary in snapshot.get("point_tiles", {}).values():
-		points += (tile.ids as PackedInt32Array).size()
-	_cur.points.append(points)
 
 
 ## Контрольная точка: на паузе после until — снимок с хешем (точки окна и выбранный остаются в запросе).
