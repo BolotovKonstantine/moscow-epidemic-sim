@@ -3,7 +3,7 @@ attrs==26.1.0
 certifi==2026.10.23
 charset-normalizer==3.5.2
 click==8.5.0
-idna==3.20
+idna==3.22
 jsonschema==4.26.0
 jsonschema-specifications==2025.9.1
 numpy==2.5.4
