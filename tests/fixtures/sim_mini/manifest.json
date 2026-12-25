@@ -1,6 +1,6 @@
 {
   "package_id": "synthetic-mini-city",
-  "package_version": "0.8.0",
+  "package_version": "0.9.0",
   "kind": "fixture",
   "assets": [
     {
@@ -9,7 +9,7 @@
       "path": "sim/index.json",
       "format": "mesim-sim-index",
       "size_bytes": 14233,
-      "sha256": "df91281dcb310c6813b42ee1a2813be5af4bc01b783202b9da433487b3b02d78",
+      "sha256": "3ff8d0168aca8eba9ae78af37c6d4e7fcf7957bca439e7e5b332abba5f69c65e",
       "source_ids": [
         "build-config-synthetic-mini-city",
         "synthetic-mini-city"

@@ -8,7 +8,7 @@
 #   NO_EXPORT=1 PART=app benchmarks/full_region/run.sh      # без повторного экспорта
 #   WINDOW=1600x1000 PART=app benchmarks/full_region/run.sh # окно в физических пикселях вместо развёрнутого
 #
-# Пакет — PACKAGE (по умолчанию data/packages/moscow-2021-0.8.0), сценарий — game/scenarios/test_week.json,
+# Пакет — PACKAGE (по умолчанию data/packages/moscow-2021-0.9.0), сценарий — game/scenarios/test_week.json,
 # хранилище мест и планов — STORE (data/processed/session-store, вне Git; первый запуск без него считает
 # места и планы ~40 мин). Результаты — build/bench/full_region/<время>/ (вне Git): core-<n>.json и .csv
 # (ряд интервалов), app-<n>.json, app-headless.json, вывод /usr/bin/time -l, summary.json и summary.md.
@@ -18,7 +18,7 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 PART=${PART:-all}
 RUNS=${RUNS:-2}
 DAYS=${DAYS:-0}
-PACKAGE=${PACKAGE:-$ROOT/data/packages/moscow-2021-0.8.0}
+PACKAGE=${PACKAGE:-$ROOT/data/packages/moscow-2021-0.9.0}
 SCENARIO=${SCENARIO:-$ROOT/game/scenarios/test_week.json}
 STORE=${STORE:-$ROOT/data/processed/session-store}
 ROUTE="$ROOT/benchmarks/full_region/route.json"

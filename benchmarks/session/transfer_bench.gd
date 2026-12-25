@@ -13,7 +13,7 @@ const SCENARIO := "res://scenarios/test_week.json"
 
 func _initialize() -> void:
 	var root_dir := ProjectSettings.globalize_path("res://")
-	var package := root_dir.path_join("../data/packages/moscow-2021-0.8.0").simplify_path()
+	var package := root_dir.path_join("../data/packages/moscow-2021-0.9.0").simplify_path()
 	var store := root_dir.path_join("../data/processed/session-store").simplify_path()
 	var hour := 8
 	for arg in OS.get_cmdline_user_args():

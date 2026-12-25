@@ -82,7 +82,7 @@ bool build_world(const std::string &fixture, World &w) {
 	// пешей поездки и малая вместимость рейсов задействуют транспорт, очереди, отмены и учёт загрузки.
 	w.net.params.walk_only_max_s = 240;
 	for (uint32_t &c : w.fleet.capacity) {
-		c = 4;
+		c = 3;  // с разбросом начала работы 7:30–10:30 (#69) при 4 отмен уже нет
 	}
 	AssignmentReport rep;
 	PlaceParams pp;
