@@ -5,11 +5,19 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      # Версии закреплены соседними строками requirements.txt: отдельные PR конфликтуют между собой.
+      python:
+        patterns: ['*']
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      # Шаги init и analyze обязаны быть одной версии, иначе CodeQL падает.
+      codeql-action:
+        patterns: ['github/codeql-action*']
   - package-ecosystem: gitsubmodule
     directory: /
     schedule:
