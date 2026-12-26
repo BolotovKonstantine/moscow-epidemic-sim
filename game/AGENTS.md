@@ -38,6 +38,7 @@ godot --headless --path game --script ../tests/model/event_reference.gd       # 
 godot --headless --path game --script ../tests/model/event_reference.gd -- --update  # перезаписать expected.json сцены событий
 godot --headless --path game --script ../tests/model/disease_reference.gd     # эталон заражения и течения болезни (#111)
 godot --headless --path game --script ../tests/model/disease_reference.gd -- --update  # перезаписать expected.json сцены заражения
+godot --headless --path game --script ../tests/model/epidemic_reference.gd    # эталон заражения в поездках (#113), --update — как выше
 godot --path game                                                           # запустить приложение (карта)
 godot --path game -- --map-dir=/путь/к/участкам                             # другой каталог участков
 godot --path game -- --map-cache-mb=64                                      # другой лимит кеша участков

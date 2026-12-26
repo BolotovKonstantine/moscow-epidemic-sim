@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "mesim/event_queue.h"
+#include "mesim/presence.h"
 #include "mesim/sim_clock.h"
 #include "mesim/status.h"
 #include "mesim/trip_planner.h"
@@ -194,6 +195,18 @@ struct WaitingQueue {
 	std::vector<uint32_t> ids;  // по порядку прихода
 };
 
+// Семьи и коллективы для групп присутствия (#113). Указатели не владеют данными. Коллектив —
+// kNoGroup, если его нет.
+struct PresenceGroups {
+	const uint32_t *household = nullptr;        // житель → семья; nullptr — присутствие не ведётся
+	const uint32_t *household_first = nullptr;  // семьи + 1: члены семьи — ID подряд
+	uint32_t households = 0;
+	const uint32_t *collective = nullptr;       // житель → коллектив (#41)
+	const uint32_t *collective_first = nullptr;
+	const uint32_t *collective_members = nullptr;
+	uint32_t collectives = 0;
+};
+
 struct MobilityOptions {
 	uint32_t horizon = kNoEvent;  // рейсы отправляются и поездки начинаются только раньше
 	bool log_all = false;         // полный журнал всех жителей (малые сцены)
@@ -217,6 +230,7 @@ struct MobilityOptions {
 	// тесты берут 1, чтобы малые сцены тоже считались в нескольких потоках.
 	uint32_t resident_chunk = 128;
 	uint32_t cluster_chunk = 4;
+	PresenceGroups presence;
 };
 
 struct MobilityStats {
@@ -261,13 +275,13 @@ struct MobilityViolations {
 constexpr uint32_t kCommandJournalOn = 1;
 constexpr uint32_t kCommandJournalOff = 2;
 
-class MobilitySim {
+class MobilitySim : public PresenceView {
 public:
 	MobilitySim();
 	MobilitySim(const MobilitySim &) = delete;
 	MobilitySim &operator=(const MobilitySim &) = delete;
 	// Снимает закрепления путей кеша у поездок в пути: кеш общий и переживает симуляцию.
-	~MobilitySim();
+	~MobilitySim() override;
 	// Сеть, планировщик и кеш должны жить, пока жив MobilitySim. seed — сессии (поток транспорта).
 	Status init(const TripPlanner &planner, PathCache &cache, const FleetParams &fleet, uint64_t seed,
 			const MobilityPopulation &pop, const Schedule &schedule, const MobilityOptions &options);
@@ -298,6 +312,17 @@ public:
 	uint64_t journal_refused() const { return journal_refused_; }
 	// Маршрут текущей или следующей поездки (TripRoute); ws — буфер вызывающего потока.
 	Status trip_route(uint32_t id, RouteWorkspace &ws, TripRoute &out) const;
+	// Группы присутствия (options.presence). Получатель вызывается после каждого окна движения из
+	// вызывающего потока; ставится после init, nullptr — отключить. Пул потоков общий с движением.
+	void set_presence_observer(PresenceObserver *observer) { observer_ = observer; }
+	WorkerPool &workers() { return *pool_; }
+	PresenceLayout presence_layout() const override { return layout_; }
+	void standing_groups(uint32_t first, uint32_t count, uint32_t *out) const override;
+	uint32_t present_group(uint32_t id) const override;
+	size_t carriers() const override { return layout_.rides > 0 ? runs_.size() : 0; }
+	void riders(size_t carrier, std::vector<PresentRider> &out) const override;
+	bool members(uint32_t group, std::vector<uint32_t> &out) const override;
+	PresencePlace describe(uint32_t group) const override;
 	// Маршрут, на котором житель ждёт или едет, иначе kRouteNone.
 	uint32_t current_route(uint32_t id) const;
 	const std::vector<PresenceInterval> &intervals() const { return intervals_; }
@@ -331,6 +356,7 @@ private:
 		bool active = false;
 		// Событие рейса прервано: этому жителю нужен путь, которого нет в кеше (номер следующей записи журнала).
 		uint32_t paused = kRouteNone, paused_seq = 0;
+		uint32_t first_group = 0;  // группа присутствия вагона 0
 		std::vector<Rider> onboard;
 		std::array<uint32_t, 16> wagon_riders{};  // пассажиров вагона за рейс (группа (рейс, вагон))
 	};
@@ -423,6 +449,16 @@ private:
 	std::vector<uint32_t> free_runs_;
 	std::vector<StopQueue> waiting_;  // по позиции маршрута
 
+	// Группы присутствия. Рейсы суток занимают блок (сутки mod 2) подряд по номеру.
+	PresenceLayout layout_;
+	PresenceObserver *observer_ = nullptr;
+	struct RideBlock {
+		uint32_t day = 0;
+		std::vector<uint32_t> first;  // по номеру рейса: первая группа внутри блока
+		std::vector<uint32_t> slot;
+	};
+	RideBlock blocks_[2];
+
 	std::vector<LogRecord> log_;
 	std::vector<Journal> journals_;  // по возрастанию ID
 	uint64_t journal_refused_ = 0;
@@ -467,7 +503,9 @@ private:
 
 	Status build_clusters();
 	uint32_t boarding_pos(uint32_t id) const;  // позиция маршрута следующей посадки
-	void run_window(uint32_t end);
+	Status run_window(uint32_t end);
+	uint32_t standing_group(uint32_t id) const;
+	void report(Lane &lane, uint32_t id, uint32_t group, bool enter);
 	void run_resident(Lane &lane, uint32_t id);
 	void dispatch(Lane &lane, uint32_t id);
 	void forward(Lane &lane, uint32_t cluster, const StopEvent &event);

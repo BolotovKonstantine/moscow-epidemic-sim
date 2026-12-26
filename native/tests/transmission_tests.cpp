@@ -1,0 +1,670 @@
+// Тесты заражения по группам присутствия (#113). Случайные присутствия сверяются с посекундным перебором
+// в этом файле: кто, когда, где и от кого заразился. На сцене tests/scenarios/epidemic_mini поездки
+// считает ядро, а заражения и переходы обязаны совпасть с эталоном на GDScript. В мини-городе с
+// расписаниями и посещениями результат не зависит от числа потоков и порций, состав групп сходится с
+// движением, болезнь поездки не меняет, при нулевом риске заражений нет.
+// Запуск: mesim_transmission_tests <каталог tests/scenarios> <каталог tests/fixtures/sim_mini>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <memory>
+#include <random>
+#include <string>
+#include <tuple>
+#include <vector>
+
+#include "disease_scene.h"
+#include "mesim/disease.h"
+#include "mesim/mobility.h"
+#include "mesim/rng.h"
+#include "mesim/session_trips.h"
+#include "mesim/transmission.h"
+#include "mini_world.h"
+#include "scene_loader.h"
+#include "worker_pool.h"
+
+using namespace mesim;
+using scene_test::dnum;
+using scene_test::inum;
+
+namespace {
+
+int g_failures = 0;
+int g_checks = 0;
+
+#define CHECK(condition)                                                                   \
+	do {                                                                                   \
+		++g_checks;                                                                        \
+		if (!(condition)) {                                                                \
+			++g_failures;                                                                  \
+			std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #condition);      \
+		}                                                                                  \
+	} while (0)
+
+constexpr uint32_t kDay = kSecondsPerDay;
+
+using Infection = std::tuple<uint32_t, uint32_t, uint32_t, int, uint32_t, uint32_t, uint32_t>;  // время, житель, источник, место
+using Transition = std::tuple<uint32_t, uint32_t, int, int>;
+
+std::vector<Infection> infections_of(const TransmissionSim &sim) {
+	std::vector<Infection> out;
+	for (const InfectionRecord &r : sim.log()) {
+		out.emplace_back(r.time, r.id, r.source, int(r.place.kind), r.place.a, r.place.b, r.place.c);
+	}
+	return out;
+}
+
+std::vector<Transition> transitions_of(const DiseaseSim &sim) {
+	std::vector<Transition> out;
+	for (const StageRecord &r : sim.log()) {
+		out.emplace_back(r.time, r.id, int(r.from), int(r.to));
+	}
+	return out;
+}
+
+// ---------- Случайные присутствия и посекундный перебор ----------
+
+struct Stay {
+	uint32_t from, to, group;
+};
+
+struct Town : PresenceView {
+	PresenceLayout layout;
+	std::vector<std::vector<Stay>> stays;  // по жителям, по времени
+	uint32_t now = 0;
+
+	PresenceLayout presence_layout() const override { return layout; }
+	uint32_t present_group(uint32_t id) const override {
+		for (const Stay &s : stays[id]) {
+			if (s.from < now && s.to >= now) {
+				return s.group;
+			}
+		}
+		return kNoGroup;
+	}
+	void standing_groups(uint32_t first, uint32_t count, uint32_t *out) const override {
+		for (uint32_t i = 0; i < count; ++i) {
+			const uint32_t g = present_group(first + i);
+			out[i] = g != kNoGroup && layout.kind(g) != PresenceKind::ride ? g : kNoGroup;
+		}
+	}
+	size_t carriers() const override { return 1; }
+	void riders(size_t, std::vector<PresentRider> &out) const override {
+		out.clear();
+		for (uint32_t id = 0; id < stays.size(); ++id) {
+			const uint32_t g = present_group(id);
+			if (g != kNoGroup && layout.kind(g) == PresenceKind::ride) {
+				out.push_back({ id, g });
+			}
+		}
+	}
+	bool members(uint32_t group, std::vector<uint32_t> &out) const override {
+		if (layout.kind(group) == PresenceKind::visit) {
+			return false;
+		}
+		for (uint32_t id = 0; id < stays.size(); ++id) {
+			if (present_group(id) == group) {
+				out.push_back(id);
+			}
+		}
+		return true;
+	}
+	PresencePlace describe(uint32_t group) const override { return { layout.kind(group), group, 0, 0 }; }
+};
+
+struct Case {
+	Town town;
+	DiseaseParams params;
+	std::vector<uint8_t> health;
+	std::array<double, kPresenceKinds> rate{};
+	uint64_t seed = 0;
+	uint32_t end = 0;
+};
+
+// Короткая болезнь и частые перемещения, в том числе несколько за минуту и нулевой длины.
+void make_case(uint32_t seed, uint32_t persons, uint32_t days, Case &c) {
+	std::mt19937 rng(seed);
+	auto below = [&rng](uint32_t n) { return uint32_t(rng() % n); };
+	DiseaseSettings s;
+	const double base[kCourseDurations] = { 1.0, 0.5, 5, 4, 1, 3 };
+	for (int d = 0; d < kCourseDurations; ++d) {
+		for (int i = 0; i < kDurationQuantiles; ++i) {
+			s.durations_h[d][i] = base[d] * (1.0 + 0.1 * i);
+		}
+	}
+	s.infectiousness[int(Stage::Ip)] = 1.0;
+	s.infectiousness[int(Stage::Ia)] = 0.4;
+	s.infectiousness[int(Stage::Is)] = 1.0;
+	s.infectiousness[int(Stage::V)] = 2.5;
+	s.health = { { 1.0, 0.6, 0.5, 0.5 }, { 1.7, 0.9, 0.8, 0.8 }, { 0.0, 0.5, 0.5, 0.5 } };
+	CHECK(make_disease_params(s, 3600, c.params).ok());
+	c.rate = { { 0.3, 0.2, 0.6, 1.0 } };
+	c.seed = seed;
+	c.end = days * kDay;
+	PresenceLayout &l = c.town.layout;
+	l = PresenceLayout{ persons / 4, persons / 10, 3, 5 };
+	c.town.stays.resize(persons);
+	for (uint32_t id = 0; id < persons; ++id) {
+		c.health.push_back(uint8_t(below(10) == 0 ? 2 : below(3) == 0));
+		uint32_t t = below(4) == 0 ? below(600) : 0;
+		while (t < c.end) {
+			const uint32_t style = below(10);
+			const uint32_t length = style < 3 ? below(40) : style < 7 ? below(1800) : below(8 * 3600);
+			const uint32_t kind = below(8);
+			uint32_t group = kNoGroup;
+			if (kind < 3) {
+				group = id / 4;
+			} else if (kind < 5) {
+				group = l.households + id % l.collectives;
+			} else if (kind == 5) {
+				group = l.first_visit() + below(l.visits);
+			} else if (kind == 6) {
+				group = l.first_ride(t / kDay) + below(l.rides);
+			}
+			if (group != kNoGroup && group < l.total()) {
+				c.town.stays[id].push_back({ t, std::min(t + length, c.end), group });
+			}
+			t += length + (below(3) == 0 ? 0 : below(90));
+		}
+	}
+}
+
+struct Outcome {
+	std::vector<Infection> infections;
+	std::vector<Transition> transitions;
+	std::vector<uint64_t> hashes;
+};
+
+const std::vector<uint32_t> kPatients = { 0, 5, 6 };
+
+// Каждую секунду: риск группы растёт, дошедшие до порога заражаются, затем переходы, выходы и входы.
+Outcome brute(const Case &c) {
+	Outcome out;
+	const PresenceLayout &l = c.town.layout;
+	const uint64_t key = rng_stream_key(c.seed, RngStream::transmission), course = rng_stream_key(c.seed, RngStream::course);
+	const uint32_t n = uint32_t(c.town.stays.size());
+	struct Person {
+		Stage stage = Stage::S;
+		uint32_t next = kNoEvent;
+		uint64_t taken = 0, entered = 0;
+		uint32_t limit = 0, group = kNoGroup;
+		size_t at = 0;  // номер текущего или следующего присутствия
+	};
+	std::vector<Person> people(n);
+	std::vector<uint64_t> risk(size_t(l.total()), 0);
+	std::vector<std::map<uint32_t, uint32_t>> present(size_t(l.total()));  // группа → житель → заразность
+	auto rate = [&](uint32_t g) { return uint64_t(c.rate[int(l.kind(g))] / 3600.0 * 4294967296.0 + 0.5); };
+	auto enter_stage = [&](uint32_t id, Stage to, uint32_t t) {
+		Person &p = people[id];
+		out.transitions.emplace_back(t, id, int(p.stage), int(to));
+		p.stage = to;
+		p.next = next_stage_change(c.params, course, id, c.health[id], to, t).time;
+		if (p.group != kNoGroup) {
+			if (to == Stage::D) {
+				present[p.group].erase(id);
+			} else {
+				present[p.group][id] = c.params.infectiousness[int(to)];
+			}
+		}
+	};
+	for (uint32_t id = 0; id < n; ++id) {
+		people[id].limit = infection_risk_limit(key, id);
+	}
+	for (uint32_t id : kPatients) {
+		enter_stage(id, Stage::E, 0);
+		enter_stage(id, Stage::Ip, 0);
+		out.infections.emplace_back(0, id, kNoSource, 0, kNoGroup, 0, 0);
+	}
+	for (uint32_t t = 0; t < c.end; ++t) {
+		if (t > 0) {
+			for (uint32_t g = 0; g < risk.size(); ++g) {
+				uint64_t total = 0;
+				for (const auto &x : present[g]) {
+					total += x.second;
+				}
+				if (total > 0 && present[g].size() > 1) {
+					risk[g] += total * rate(g) / (uint64_t(present[g].size() - 1) * kDiseaseUnit);
+				}
+			}
+		}
+		std::vector<uint32_t> ill;
+		for (uint32_t id = 0; id < n; ++id) {
+			Person &p = people[id];
+			const uint64_t s = c.params.health[c.health[id]].susceptibility;
+			if (p.stage == Stage::S && p.group != kNoGroup && p.taken + (risk[p.group] * s >> 16) - p.entered >= p.limit) {
+				uint64_t total = 0;
+				for (const auto &x : present[p.group]) {
+					total += x.second;
+				}
+				RngDraws draws(key, id, 0, 0);
+				draws.next_u32();
+				int64_t r = draws.below(total);
+				uint32_t source = kNoSource;
+				for (const auto &x : present[p.group]) {
+					r -= x.second;
+					if (r < 0) {
+						source = x.first;
+						break;
+					}
+				}
+				out.infections.emplace_back(t, id, source, int(l.kind(p.group)), p.group, 0, 0);
+				ill.push_back(id);
+			}
+		}
+		for (uint32_t id : ill) {
+			enter_stage(id, Stage::E, t);
+		}
+		if (t % kDay == 0) {
+			std::fill_n(risk.begin() + l.first_ride(t / kDay), l.rides, 0);
+		}
+		for (uint32_t id = 0; id < n; ++id) {
+			Person &p = people[id];
+			while (p.next == t) {
+				enter_stage(id, next_stage(c.params, course, id, c.health[id], p.stage), t);
+			}
+			const uint64_t s = c.params.health[c.health[id]].susceptibility;
+			const std::vector<Stay> &stays = c.town.stays[id];
+			while (p.at < stays.size()) {
+				const Stay &stay = stays[p.at];
+				if (p.group == kNoGroup && stay.from == t) {
+					p.group = stay.group;
+					p.entered = risk[p.group] * s >> 16;
+					if (p.stage != Stage::D) {
+						present[p.group][id] = c.params.infectiousness[int(p.stage)];
+					}
+				}
+				if (p.group == kNoGroup || stay.to != t) {
+					break;
+				}
+				p.taken += (risk[p.group] * s >> 16) - p.entered;
+				present[p.group].erase(id);
+				p.group = kNoGroup;
+				++p.at;
+			}
+		}
+	}
+	std::sort(out.infections.begin(), out.infections.end());
+	std::sort(out.transitions.begin(), out.transitions.end());
+	return out;
+}
+
+struct Mode {
+	unsigned threads = 1;
+	uint32_t step = 60;
+	uint32_t sweep_s = 3600;
+	size_t history_limit = size_t(4) << 20;
+};
+
+Outcome run_case(Case &c, const Mode &mode) {
+	Outcome out;
+	WorkerPool pool(mode.threads);
+	DiseaseOptions disease_options;
+	disease_options.log_all = disease_options.keep_changes = true;
+	disease_options.pool = &pool;
+	DiseaseSim disease;
+	CHECK(disease.init(c.params, c.seed, c.health.data(), c.health.size(), disease_options).ok());
+	TransmissionOptions options;
+	options.rate_per_h = c.rate;
+	options.sweep_s = mode.sweep_s;
+	options.history_limit = mode.history_limit;
+	options.log_all = true;
+	TransmissionSim sim;
+	c.town.now = 0;
+	CHECK(sim.init(c.town, disease, c.params, c.seed, pool, options).ok());
+	for (uint32_t id : kPatients) {
+		CHECK(sim.infect(id, true).ok());
+	}
+	std::vector<std::vector<PresenceEvent>> by_minute(c.end / 60);
+	for (uint32_t id = 0; id < c.town.stays.size(); ++id) {
+		for (const Stay &s : c.town.stays[id]) {
+			by_minute[s.from / 60].push_back(PresenceEvent::make(s.from, id, s.group, true));
+			if (s.to < c.end) {
+				by_minute[s.to / 60].push_back(PresenceEvent::make(s.to, id, s.group, false));
+			}
+		}
+	}
+	bool consistent = true;
+	for (uint32_t t = 0; t < c.end;) {
+		const uint32_t to = std::min((t / 60 + 1) * 60, t + mode.step);
+		// Два списка, как от двух потоков движения, порядок событий перемешан.
+		std::vector<PresenceEvent> lists[2];
+		for (const PresenceEvent &e : by_minute[t / 60]) {
+			if (e.time >= t && e.time < to) {
+				lists[e.id % 3 == 0].push_back(e);
+			}
+		}
+		std::reverse(lists[0].begin(), lists[0].end());
+		c.town.now = to;
+		const Status st = sim.on_window(t, to, { &lists[0], &lists[1] });
+		CHECK(st.ok());
+		if (!st.ok()) {
+			std::fprintf(stderr, "%s\n", st.message.c_str());
+			return out;
+		}
+		t = to;
+		if (t % 3600 == 0) {
+			out.hashes.push_back(disease.state_hash());
+			consistent = consistent && sim.groups_consistent() && disease.conserved();
+		}
+	}
+	CHECK(consistent);
+	CHECK(sim.stats().violations == 0);
+	out.infections = infections_of(sim);
+	out.transitions = transitions_of(disease);
+	std::sort(out.infections.begin(), out.infections.end());
+	std::sort(out.transitions.begin(), out.transitions.end());
+	return out;
+}
+
+void test_random(uint32_t seed) {
+	Case c;
+	make_case(seed, 120, 3, c);
+	const Outcome want = brute(c);
+	const Outcome got = run_case(c, Mode());
+	uint32_t kinds[kPresenceKinds] = {};
+	for (const Infection &x : want.infections) {
+		kinds[std::get<3>(x)] += std::get<2>(x) != kNoSource;
+	}
+	std::printf("случайный город %u: заражений дома %u, в коллективе %u, на посещении %u, в рейсе %u\n", seed, kinds[0],
+			kinds[1], kinds[2], kinds[3]);
+	CHECK(kinds[0] > 3 && kinds[1] > 3 && kinds[2] > 3 && kinds[3] > 3);
+	CHECK(got.infections == want.infections);
+	CHECK(got.transitions == want.transitions);
+	for (const Mode &mode : { Mode{ 4, 60, 3600 }, Mode{ 3, 7, 300 }, Mode{ 2, 60, 60 }, Mode{ 1, 60, 3600, 5 } }) {
+		const Outcome other = run_case(c, mode);
+		CHECK(other.infections == want.infections);
+		CHECK(other.transitions == want.transitions);
+		CHECK(other.hashes.size() == got.hashes.size());
+		if (mode.sweep_s == 3600) {
+			CHECK(other.hashes == got.hashes);
+		}
+	}
+}
+
+// ---------- Сцена epidemic_mini ----------
+
+void test_scene(const std::string &dir, unsigned threads, uint32_t step, uint32_t chunk) {
+	json::Value data, expected;
+	scene_test::Scene scene;
+	CHECK(scene_test::read_json(dir + "/epidemic_mini/scene.json", data));
+	CHECK(scene_test::read_json(dir + "/epidemic_mini/expected.json", expected));
+	if (g_failures > 0 || !scene_test::load_scene(dir + "/" + data.get("mobility_scene")->string + "/scene.json", scene)) {
+		CHECK(false);
+		return;
+	}
+	TripPlanner planner;
+	CHECK(planner.build(scene.net).ok());
+	std::vector<uint32_t> owner;
+	const std::vector<TripRequest> requests = scene_test::scene_requests(scene, owner);
+	std::vector<TripPlan> plans;
+	PathCache cache;
+	PlanStats plan_stats;
+	CrowdingParams crowding;
+	crowding.iterations = 0;
+	CrowdingReport report;
+	CHECK(plan_with_crowding(scene.net, planner, requests, plans, cache, scene.fleet, crowding, PlanOptions(), report, plan_stats).ok());
+	const uint32_t n = uint32_t(scene.residents.size());
+	std::vector<uint32_t> home, place, arrive_by, leave_at, plan_index(n, kRouteNone);
+	std::vector<uint8_t> car, health;
+	for (size_t k = 0; k < owner.size(); k += 2) {
+		plan_index[owner[k]] = uint32_t(k);
+	}
+	for (const scene_test::Resident &r : scene.residents) {
+		home.push_back(r.home);
+		place.push_back(r.place);
+		car.push_back(r.car);
+		arrive_by.push_back(r.arrive_by);
+		leave_at.push_back(r.leave_at);
+	}
+	MobilityPopulation pop;
+	pop.persons = n;
+	pop.home = home.data();
+	pop.place = place.data();
+	pop.car = car.data();
+	pop.plan_index = plan_index.data();
+	pop.plans = plans.data();
+	pop.plan_count = plans.size();
+	std::vector<uint32_t> household, household_first = { 0 }, collective(n, kNoGroup), collective_first = { 0 }, members;
+	for (const json::Value &size : data.get("household_sizes")->items) {
+		household.insert(household.end(), size_t(inum(&size)), uint32_t(household_first.size()) - 1);
+		household_first.push_back(uint32_t(household.size()));
+	}
+	for (const json::Value &list : data.get("collectives")->items) {
+		for (const json::Value &id : list.items) {
+			collective[size_t(inum(&id))] = uint32_t(collective_first.size()) - 1;
+			members.push_back(uint32_t(inum(&id)));
+		}
+		collective_first.push_back(uint32_t(members.size()));
+	}
+	for (const json::Value &p : data.get("persons")->items) {
+		health.push_back(uint8_t(inum(&p)));
+	}
+	const uint32_t end = uint32_t(inum(data.get("days"))) * kDay;
+	const uint64_t seed = uint64_t(inum(data.get("seed")));
+	const FixedSchedule schedule(pop, arrive_by.data(), leave_at.data(), end);
+	MobilityOptions options;
+	options.horizon = end;
+	options.threads = threads;
+	options.resident_chunk = options.cluster_chunk = chunk;
+	options.presence = PresenceGroups{ household.data(), household_first.data(), uint32_t(household_first.size()) - 1,
+		collective.data(), collective_first.data(), members.data(), uint32_t(collective_first.size()) - 1 };
+	MobilitySim mobility;
+	CHECK(mobility.init(planner, cache, scene.fleet, scene.seed, pop, schedule, options).ok());
+	DiseaseParams params;
+	TransmissionOptions transmission_options;
+	transmission_options.sweep_s = uint32_t(inum(data.get("sweep_s")));
+	transmission_options.log_all = true;
+	for (int k = 0; k < kPresenceKinds; ++k) {
+		transmission_options.rate_per_h[size_t(k)] = dnum(data.get("contexts")->get(presence_kind_name(PresenceKind(k))));
+	}
+	CHECK(make_disease_params(scene_test::scene_settings(data), transmission_options.sweep_s, params).ok());
+	DiseaseOptions disease_options;
+	disease_options.log_all = disease_options.keep_changes = true;
+	disease_options.pool = &mobility.workers();
+	DiseaseSim disease;
+	CHECK(disease.init(params, seed, health.data(), n, disease_options).ok());
+	TransmissionSim sim;
+	CHECK(sim.init(mobility, disease, params, seed, mobility.workers(), transmission_options).ok());
+	mobility.set_presence_observer(&sim);
+	for (const json::Value &p : data.get("initial")->items) {
+		CHECK(sim.infect(uint32_t(inum(p.get("person"))), p.get("stage")->string == "Ip").ok());
+	}
+	auto advance = [&](uint32_t t) {
+		while (mobility.now() < t) {
+			const Status st = mobility.advance_to(std::min(t, mobility.now() + step));
+			CHECK(st.ok());
+			if (!st.ok()) {
+				std::fprintf(stderr, "%s\n", st.message.c_str());
+				return;
+			}
+		}
+	};
+	for (const json::Value &c : expected.get("checkpoints")->items) {
+		advance(uint32_t(inum(c.get("t"))));
+		const std::vector<json::Value> &stages = c.get("stages")->items;
+		CHECK(stages.size() == n);
+		for (uint32_t id = 0; id < n && id < stages.size(); ++id) {
+			CHECK(stages[id].string == stage_name(disease.stage(id)));
+		}
+		CHECK(disease.conserved() && sim.groups_consistent());
+	}
+	advance(end);
+	CHECK(mobility.violation_count() == 0 && sim.stats().violations == 0);
+
+	const std::vector<json::Value> &want = expected.get("infections")->items;
+	const std::vector<InfectionRecord> got = sim.log();
+	CHECK(got.size() == want.size());
+	for (size_t i = 0; i < got.size() && i < want.size(); ++i) {
+		const std::vector<json::Value> &w = want[i].items;
+		const InfectionRecord &r = got[i];
+		CHECK(r.time == uint32_t(inum(&w[0])) && r.id == uint32_t(inum(&w[1])));
+		CHECK((r.source == kNoSource ? -1 : int64_t(r.source)) == inum(&w[3]));
+		const std::vector<json::Value> &where = w[2].items;
+		CHECK(where.empty() == (r.place.a == kNoGroup));
+		if (!where.empty()) {
+			CHECK(where[0].string == presence_kind_name(r.place.kind) && r.place.a == uint32_t(inum(&where[1])));
+			if (r.place.kind == PresenceKind::ride) {
+				CHECK(r.place.b == uint32_t(inum(&where[2])) && r.place.c == uint32_t(inum(&where[3])));
+			}
+		}
+	}
+	const std::vector<StageRecord> log = disease.log();
+	const std::vector<json::Value> &transitions = expected.get("transitions")->items;
+	CHECK(log.size() == transitions.size());
+	for (size_t i = 0; i < log.size() && i < transitions.size(); ++i) {
+		const std::vector<json::Value> &w = transitions[i].items;
+		CHECK(log[i].time == uint32_t(inum(&w[0])) && log[i].id == uint32_t(inum(&w[1])) &&
+				w[2].string == stage_name(log[i].from) && w[3].string == stage_name(log[i].to));
+	}
+}
+
+// ---------- Мини-город ----------
+
+struct CityOutcome {
+	Outcome epidemic;
+	std::vector<uint64_t> movement;
+	TransmissionStats stats;
+};
+
+CityOutcome run_city(mini_world::World &w, PathCache &cache, uint32_t days, unsigned threads, uint32_t step, double scale,
+		bool with_disease) {
+	CityOutcome out;
+	const uint32_t n = uint32_t(w.population.persons());
+	MobilityOptions options;
+	options.horizon = days * kDay;
+	options.threads = threads;
+	options.resident_chunk = options.cluster_chunk = 1;
+	options.presence = PresenceGroups{ w.population.household.data(), w.population.household_first.data(),
+		uint32_t(w.population.households()), w.places.person_group.data(), w.places.group_first.data(),
+		w.places.group_members.data(), uint32_t(w.places.groups()) };
+	MobilitySim mobility;
+	CHECK(mobility.init(w.planner, cache, w.fleet, mini_world::kSeed, w.trips.pop, w.schedule, options).ok());
+	DiseaseSettings s;
+	const double base[kCourseDurations] = { 6, 6, 48, 48, 24, 48 };
+	for (int d = 0; d < kCourseDurations; ++d) {
+		s.durations_h[d].fill(base[d]);
+		s.durations_h[d][10] *= 2.0;
+	}
+	for (Stage stage : { Stage::Ip, Stage::Ia, Stage::Is, Stage::V }) {
+		s.infectiousness[int(stage)] = 1.0;
+	}
+	s.health = { { 0.8, 0.5, 0.1, 0.1 }, { 1.0, 0.6, 0.2, 0.2 }, { 1.2, 0.7, 0.4, 0.3 }, { 1.5, 0.8, 0.6, 0.5 } };
+	DiseaseParams params;
+	CHECK(make_disease_params(s, 3600, params).ok());
+	std::vector<uint8_t> health;
+	for (uint32_t id = 0; id < n; ++id) {
+		health.push_back(decode_profile(w.population.profile[id]).health);
+	}
+	DiseaseOptions disease_options;
+	disease_options.log_all = disease_options.keep_changes = true;
+	disease_options.pool = &mobility.workers();
+	DiseaseSim disease;
+	CHECK(disease.init(params, 3, health.data(), n, disease_options).ok());
+	TransmissionOptions transmission;
+	transmission.rate_per_h = { { 0.05 * scale, 0.05 * scale, 0.5 * scale, 2.0 * scale } };
+	transmission.log_all = true;
+	TransmissionSim sim;
+	if (with_disease) {
+		CHECK(sim.init(mobility, disease, params, 3, mobility.workers(), transmission).ok());
+		mobility.set_presence_observer(&sim);
+		for (uint32_t id = 0; id < n; id += n / 5) {
+			CHECK(sim.infect(id, true).ok());
+		}
+	}
+	for (uint32_t t = 3 * 3600; t <= days * kDay; t += 3 * 3600) {
+		while (mobility.now() < t) {
+			CHECK(mobility.advance_to(std::min(t, mobility.now() + step)).ok());
+		}
+		out.movement.push_back(mobility.state_hash());
+		if (with_disease) {
+			CHECK(disease.now() == t && disease.conserved() && sim.groups_consistent());
+			out.epidemic.hashes.push_back(disease.state_hash());
+		}
+	}
+	CHECK(mobility.violation_count() == 0 && sim.stats().violations == 0);
+	out.epidemic.infections = infections_of(sim);
+	out.epidemic.transitions = transitions_of(disease);
+	out.stats = sim.stats();
+	return out;
+}
+
+void test_city(const std::string &fixture) {
+	auto w = std::make_unique<mini_world::World>();
+	PathCache cache;
+	CrowdingReport report;
+	const uint32_t days = 8;
+	CHECK(mini_world::build_world(fixture, *w) && mini_world::plan_world(*w, cache, report, 0, days * kDay));
+	if (g_failures > 0) {
+		return;
+	}
+	const CityOutcome base = run_city(*w, cache, days, 1, kDay, 1.0, true);
+	const auto &k = base.stats.infections;
+	std::printf("мини-город: %zu жителей, заражений дома %llu, в коллективе %llu, на посещении %llu, в рейсе %llu\n",
+			w->population.persons(), (unsigned long long)k[0], (unsigned long long)k[1], (unsigned long long)k[2],
+			(unsigned long long)k[3]);
+	CHECK(k[0] > 0 && k[1] > 0 && k[2] > 0 && k[3] > 0);
+	for (const auto &mode : { std::pair<unsigned, uint32_t>{ 4, 300 }, { 8, 3601 }, { 3, 47 } }) {
+		const CityOutcome other = run_city(*w, cache, days, mode.first, mode.second, 1.0, true);
+		CHECK(other.epidemic.infections == base.epidemic.infections);
+		CHECK(other.epidemic.transitions == base.epidemic.transitions);
+		CHECK(other.epidemic.hashes == base.epidemic.hashes);
+		CHECK(other.movement == base.movement);
+	}
+	CHECK(run_city(*w, cache, days, 2, kDay, 1.0, false).movement == base.movement);
+	const CityOutcome none = run_city(*w, cache, days, 2, kDay, 0.0, true);
+	CHECK(none.epidemic.infections.size() == none.stats.seeds && none.stats.seeds > 0);
+	CHECK(none.movement == base.movement);
+}
+
+void test_rejects() {
+	Case c;
+	make_case(1, 40, 1, c);
+	WorkerPool pool(1);
+	DiseaseOptions disease_options;
+	disease_options.pool = &pool;
+	disease_options.keep_changes = true;
+	DiseaseSim disease;
+	CHECK(disease.init(c.params, 1, c.health.data(), c.health.size(), disease_options).ok());
+	auto code = [&](void (*change)(TransmissionOptions &)) {
+		TransmissionOptions options;
+		change(options);
+		TransmissionSim sim;
+		return sim.init(c.town, disease, c.params, 1, pool, options).code;
+	};
+	CHECK(code([](TransmissionOptions &) {}) == StatusCode::ok);
+	CHECK(code([](TransmissionOptions &o) { o.rate_per_h[1] = -0.1; }) == StatusCode::invalid_argument);
+	CHECK(code([](TransmissionOptions &o) { o.rate_per_h[0] = 11.0; }) == StatusCode::invalid_argument);
+	CHECK(code([](TransmissionOptions &o) { o.sweep_s = 90; }) == StatusCode::invalid_argument);
+	CHECK(code([](TransmissionOptions &o) { o.sweep_s = 7200; }) == StatusCode::invalid_argument);  // дольше латентного
+	TransmissionSim sim;
+	CHECK(sim.on_window(0, 60, {}).code == StatusCode::invalid_state);
+	CHECK(sim.init(c.town, disease, c.params, 1, pool, TransmissionOptions()).ok());
+	CHECK(sim.on_window(60, 120, {}).code == StatusCode::invalid_state);
+	CHECK(sim.infect(0, true).ok());
+	CHECK(sim.infect(0, true).code == StatusCode::invalid_state);
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+	if (argc != 3) {
+		std::fprintf(stderr, "Запуск: mesim_transmission_tests <каталог tests/scenarios> <каталог tests/fixtures/sim_mini>\n");
+		return 2;
+	}
+	test_rejects();
+	for (uint32_t seed : { 1u, 2u, 3u }) {
+		test_random(seed);
+	}
+	test_scene(argv[1], 1, kDay, 128);
+	test_scene(argv[1], 4, 1801, 1);
+	test_scene(argv[1], 8, 37, 1);
+	test_city(argv[2]);
+	if (g_failures > 0) {
+		std::fprintf(stderr, "Провалено проверок: %d из %d\n", g_failures, g_checks);
+		return 1;
+	}
+	std::printf("OK: %d проверок заражения пройдено\n", g_checks);
+	return 0;
+}
