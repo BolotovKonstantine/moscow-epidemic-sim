@@ -629,7 +629,7 @@ Status Session::advance_to(int64_t time) {
 	if (time > end_time()) {
 		return Status::error(StatusCode::invalid_argument, "Сессия: время после конца сценария");
 	}
-	return s_->clock.advance_to(time, s_->sim.queue(), s_->sim);
+	return s_->clock.advance_to(time, s_->sim);
 }
 
 bool Session::conserved() const {
@@ -650,7 +650,7 @@ uint64_t Session::state_hash() const {
 		return 0;
 	}
 	// Движение (места, события, рейсы, очереди), очередь событий и часы.
-	uint64_t h = s_->sim.state_hash() ^ (s_->sim.queue().state_hash() * 0x9E3779B97F4A7C15ull);
+	uint64_t h = s_->sim.state_hash() ^ (s_->sim.event_hash() * 0x9E3779B97F4A7C15ull);
 	return h ^ (uint64_t(s_->clock.now()) * 0xC2B2AE3D27D4EB4Full);
 }
 
@@ -671,7 +671,7 @@ SessionMemory Session::memory_parts() const {
 	m.visits = s.visits.memory_bytes();
 	m.trips = s.trips.memory_bytes();
 	m.residents = uint64_t(s.sim.persons()) * (4 * sizeof(uint8_t) + 3 * sizeof(uint32_t));  // как MobilitySim::memory_bytes
-	m.event_queue = s.sim.queue().memory_bytes();
+	m.event_queue = s.sim.event_bytes();
 	m.runs_queues = s.sim.memory_bytes() - m.residents - m.event_queue;
 	m.path_cache = s.cache ? s.cache->allocated_bytes() : 0;
 	m.snapshot_index = (s.endpoint_xy.capacity() + s.stop_xy.capacity()) * sizeof(float) +

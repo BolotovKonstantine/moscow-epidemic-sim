@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -45,6 +46,33 @@ void transit_seeds(const RouteNetwork &net, const RoutePoint &from, double radiu
 // ближайших (расстояние, номер).
 void transit_end_stops(const RouteNetwork &net, const RoutePoint &to, std::vector<std::pair<uint32_t, double>> &out);
 
+// Готовое полное дерево в сжатом виде — чтобы брать из него новые пути ещё раз (#49), без поиска: у
+// остановки — стоимость выхода и последний шаг пути, у позиции маршрута — сел ли здесь или едет дальше.
+// Ответы те же, что у TransitSearch сразу после поиска без целей.
+class StopTree {
+public:
+	bool reached(uint32_t stop) const { return stops_[stop].cost != kUnreached; }
+	uint64_t alight_cost(uint32_t stop) const { return stops_[stop].cost; }
+	bool extract(uint32_t end_stop, TransitPath &out) const;
+	bool seeded() const { return seeded_; }  // были ли остановки в затравке
+	uint64_t memory_bytes() const { return bytes(stops_.size(), boarded_.size() * 64); }
+	static uint64_t bytes(size_t stops, size_t positions) { return stops * sizeof(Stop) + (positions + 63) / 64 * 8; }
+
+private:
+	friend class TransitSearch;
+	static constexpr uint32_t kUnreached = ~uint32_t(0);
+	struct Stop {
+		uint32_t cost = kUnreached;   // выход на остановке
+		uint32_t alight = 0;          // позиция маршрута, на которой вышел
+		uint32_t from = kRouteNone;   // остановка выхода, с которой пришёл к посадке; kRouteNone — начало пути
+	};
+	const RouteNetwork *net_ = nullptr;
+	uint32_t period_ = 0;
+	bool seeded_ = false;
+	std::vector<Stop> stops_;
+	std::vector<uint64_t> boarded_;  // бит позиции k: сел на позиции k − 1, а не приехал с неё
+};
+
 // Дерево по графу остановок; буферы на поток.
 class TransitSearch {
 public:
@@ -59,20 +87,36 @@ public:
 	void run(const std::vector<TransitSeed> &seeds, uint32_t period, const std::vector<uint32_t> *targets = nullptr,
 			const float *crowd = nullptr, uint32_t skip_route = kRouteNone);
 	// Достигнут ли выход на остановке, его стоимость (с штрафами) и время.
-	bool reached(uint32_t stop) const { return cost_[net_->stop_count() + stop] != kInf; }
-	uint64_t alight_cost(uint32_t stop) const { return cost_[net_->stop_count() + stop]; }
+	bool reached(uint32_t stop) const { return label_[net_->stop_count() + stop].cost != kInf; }
+	uint64_t alight_cost(uint32_t stop) const { return label_[net_->stop_count() + stop].cost; }
 	// Время до выхода на остановке (без штрафов выбора, с подходом затравки).
-	uint64_t alight_time(uint32_t stop) const { return time_[net_->stop_count() + stop]; }
+	uint64_t alight_time(uint32_t stop) const { return label_[net_->stop_count() + stop].time; }
 	// Путь до выхода на остановке (должен быть достигнут). false — путь не помещается в запись
 	// (пересадка длиннее 65 535 с); тогда он отклоняется, а не обрезается.
 	bool extract(uint32_t end_stop, TransitPath &out) const;
 	uint64_t settled() const { return settled_; }
+	// Сохранить дерево последнего поиска; он должен быть без целей.
+	void save(uint32_t period, bool seeded, StopTree &out) const;
 
 private:
-	static constexpr uint64_t kInf = ~uint64_t(0);
+	// Стоимость и время — u32: пути длиннее 136 лет не бывает, метка с такой стоимостью не ставится.
+	static constexpr uint32_t kInf = ~uint32_t(0);
+	struct Label {
+		uint32_t cost = kInf;
+		uint32_t time = kInf;
+		uint32_t pred = kRouteNone;
+	};
+	// Очередь по целой стоимости: кольцо корзин по одной секунде на ближайшие kBuckets секунд, дальше —
+	// куча. Узлы текущей секунды берутся по номеру, поэтому порядок — тот же (стоимость, номер узла).
+	static constexpr uint32_t kBuckets = 4096;
 	const RouteNetwork *net_;
-	std::vector<uint64_t> cost_, time_;
-	std::vector<uint32_t> pred_, touched_;
+	std::vector<Label> label_;
+	std::vector<uint32_t> touched_;
+	std::vector<std::vector<uint32_t>> bucket_;
+	std::vector<uint64_t> filled_;    // бит — непустая корзина
+	std::vector<uint32_t> current_;   // узлы текущей секунды по номеру
+	std::vector<uint32_t> added_;     // добавленные в неё по ходу (куча)
+	std::vector<uint64_t> far_;       // (стоимость << 32 | узел), куча
 	std::vector<uint8_t> target_;  // остановка — цель текущего поиска
 	uint64_t settled_ = 0;
 };
@@ -115,6 +159,12 @@ struct PathCacheStats {
 	uint64_t over_limit = 0;      // вставок, после которых предел превышен из-за закреплённых записей
 };
 
+// Счётчики кеша одного потока (pin_shared, unpin_shared).
+struct PathCacheDelta {
+	uint64_t hits = 0;
+	int64_t pinned = 0;
+};
+
 // Общий кеш путей транспорта (docs/mobility.md#общий-кеш-путей). Запись — путь по ключу; ссылка на
 // запись (номер слота) действительна, пока запись закреплена. Предел памяти соблюдается вытеснением
 // давно не нужных незакреплённых записей; закреплённые (по ним кто-то едет) не вытесняются.
@@ -122,6 +172,11 @@ struct PathCacheStats {
 // Хранение компактное: слот 40 байт, поездки — в общем пуле (освобождённые участки повторно
 // используются записями той же длины), индекс — открытая адресация по номерам слотов. Свободные
 // участки пула входят в предел; когда их становится много, пул уплотняется.
+// Давность — отметка последнего использования в слоте; порядок вытеснения строится, когда предел достигнут.
+//
+// Потоки: пока ни один поток не вставляет записи, поиск с закреплением pin_shared и снятие
+// unpin_shared можно звать из нескольких потоков сразу (расчёт движения), как и чтение закреплённых
+// записей. Остальные методы — только из одного потока без одновременных обращений.
 class PathCache {
 public:
 	// Предел по умолчанию — 1 ГиБ (решение автора по #44: регулярным поездкам всего региона нужно ~0,9 ГБ).
@@ -131,7 +186,12 @@ public:
 	uint32_t insert(const PathKey &key, const TransitPath &path);  // существующая запись не меняется
 	void pin(uint32_t slot);
 	void unpin(uint32_t slot);
-	uint32_t pins(uint32_t slot) const { return slots_[slot].pins; }
+	uint32_t pins(uint32_t slot) const { return slots_[slot].pins.get(); }
+	// Поиск с закреплением и снятие закрепления для нескольких потоков. Счётчики поток копит у себя
+	// (PathCacheDelta) и передаёт в merge после расчёта.
+	uint32_t pin_shared(const PathKey &key, PathCacheDelta &delta);
+	void unpin_shared(uint32_t slot, PathCacheDelta &delta);
+	void merge(PathCacheDelta &delta);
 	PathKey key(uint32_t slot) const;
 	TransitPath path(uint32_t slot) const;
 	uint32_t start_stop(uint32_t slot) const { return slots_[slot].start_stop; }
@@ -153,6 +213,18 @@ public:
 	static uint64_t entry_bytes(size_t rides);
 
 private:
+	// Атомарное число в копируемом слоте: массив слотов растёт только в одном потоке.
+	struct Shared {
+		std::atomic<uint32_t> value{ 0 };
+		Shared() = default;
+		Shared(const Shared &o) : value(o.get()) {}
+		Shared &operator=(const Shared &o) {
+			set(o.get());
+			return *this;
+		}
+		uint32_t get() const { return value.load(std::memory_order_relaxed); }
+		void set(uint32_t v) { value.store(v, std::memory_order_relaxed); }
+	};
 	struct Slot {
 		uint64_t origin = 0;
 		uint32_t end_stop = 0;
@@ -162,9 +234,8 @@ private:
 		uint8_t used = 0;
 		uint32_t start_stop = 0;
 		uint32_t core_s = 0;
-		uint32_t pins = 0;
-		uint32_t prev = kRouteNone;  // список использования: голова — недавние
-		uint32_t next = kRouteNone;
+		Shared pins;
+		Shared stamp;                // отметка последнего использования
 		uint32_t ride_at = 0;        // начало поездок в пуле
 	};
 
@@ -174,16 +245,16 @@ private:
 	std::vector<TransitRide> pool_;
 	std::vector<std::vector<uint32_t>> free_rides_;  // по числу поездок: свободные участки пула
 	std::vector<uint32_t> table_;                     // слот или kRouteNone; размер — степень двойки
-	uint32_t head_ = kRouteNone;
-	uint32_t tail_ = kRouteNone;
+	uint32_t clock_ = 0;                              // отметка использования, растёт с каждым обращением
+	std::vector<std::pair<uint32_t, uint32_t>> victims_;  // (отметка, слот) по убыванию: вытесняются с конца
 	PathCacheStats stats_;
 
 	bool same(uint32_t slot, const PathKey &key) const;
 	size_t lookup(const PathKey &key) const;  // позиция в таблице: слот с ключом или пустая
 	void grow_table();
 	void erase_index(uint32_t slot);
-	void unlink(uint32_t slot);
-	void push_front(uint32_t slot);
+	void touch(uint32_t slot);
+	void collect_victims();
 	void evict_to(uint64_t target);
 	void compact();
 

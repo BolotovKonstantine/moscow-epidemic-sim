@@ -33,6 +33,19 @@ Status SimClock::init(const ClockConfig &config, int64_t start_time) {
 	return Status::success();
 }
 
+Status SimClock::check_advance(int64_t time) const {
+	if (time < now_) {
+		return Status::error(StatusCode::invalid_state, "Часы: время продвижения раньше текущего");
+	}
+	if (!on_boundary(time)) {
+		return Status::error(StatusCode::invalid_argument, "Часы: время продвижения не на границе интервала");
+	}
+	if (time > kMaxSimTime) {
+		return Status::error(StatusCode::limit_exceeded, "Часы: время за пределом u32 секунд");
+	}
+	return Status::success();
+}
+
 Status SimClock::submit(const Command &command, int64_t &applied_at) {
 	if (command.time < now_) {
 		return Status::error(StatusCode::invalid_state, "Команда: время раньше текущего");

@@ -5,8 +5,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <functional>
-#include <queue>
 
 namespace mesim {
 
@@ -33,36 +33,100 @@ void transit_end_stops(const RouteNetwork &net, const RoutePoint &to, std::vecto
 
 // ---------- Дерево ----------
 
+namespace {
+
+uint32_t lowest_bit(uint64_t bits) {
+#if defined(__GNUC__) || defined(__clang__)
+	return uint32_t(__builtin_ctzll(bits));
+#else
+	uint32_t n = 0;
+	while (((bits >> n) & 1) == 0) {
+		++n;
+	}
+	return n;
+#endif
+}
+
+} // namespace
+
 TransitSearch::TransitSearch(const RouteNetwork &net) : net_(&net) {
-	const size_t nodes = 2 * size_t(net.stop_count()) + net.pos_count();
-	cost_.assign(nodes, kInf);
-	time_.assign(nodes, kInf);
-	pred_.assign(nodes, kRouteNone);
+	label_.assign(2 * size_t(net.stop_count()) + net.pos_count(), Label());
 	target_.assign(net.stop_count(), 0);
+	bucket_.resize(kBuckets);
+	filled_.assign(kBuckets / 64, 0);
 }
 
 void TransitSearch::run(const std::vector<TransitSeed> &seeds, uint32_t period, const std::vector<uint32_t> *targets,
 		const float *crowd, uint32_t skip_route) {
 	for (uint32_t v : touched_) {
-		cost_[v] = time_[v] = kInf;
-		pred_[v] = kRouteNone;
+		label_[v] = Label();
 	}
 	touched_.clear();
 	settled_ = 0;
 	const RouteNetwork &net = *net_;
 	const uint32_t S = net.stop_count();
-	using Item = std::pair<uint64_t, uint32_t>;
-	std::priority_queue<Item, std::vector<Item>, std::greater<Item>> heap;
+	uint64_t now = 0;       // текущая секунда стоимости
+	size_t waiting = 0;     // узлов в корзинах кольца
 	auto relax = [&](uint32_t v, uint64_t c, uint64_t t, uint32_t from) {
-		if (c < cost_[v]) {
-			if (cost_[v] == kInf) {
-				touched_.push_back(v);
-			}
-			cost_[v] = c;
-			time_[v] = t;
-			pred_[v] = from;
-			heap.push({ c, v });
+		Label &l = label_[v];
+		if (c >= l.cost) {
+			return;
 		}
+		if (l.cost == kInf) {
+			touched_.push_back(v);
+		}
+		l.cost = uint32_t(c);
+		l.time = uint32_t(t);  // время не больше стоимости
+		l.pred = from;
+		if (c == now) {
+			added_.push_back(v);
+			std::push_heap(added_.begin(), added_.end(), std::greater<uint32_t>());
+		} else if (c - now < kBuckets) {
+			const uint32_t b = uint32_t(c) % kBuckets;
+			bucket_[b].push_back(v);
+			filled_[b / 64] |= uint64_t(1) << (b % 64);
+			++waiting;
+		} else {
+			far_.push_back(c << 32 | v);
+			std::push_heap(far_.begin(), far_.end(), std::greater<uint64_t>());
+		}
+	};
+	// Следующая секунда с узлами; false — очередь пуста.
+	auto advance = [&]() {
+		current_.clear();
+		if (waiting == 0) {
+			if (far_.empty()) {
+				return false;
+			}
+			now = far_.front() >> 32;
+		} else {
+			uint32_t b = uint32_t(now + 1) % kBuckets;
+			uint32_t word = b / 64;
+			uint64_t bits = filled_[word] & (~uint64_t(0) << (b % 64));
+			while (bits == 0) {
+				word = (word + 1) % (kBuckets / 64);
+				bits = filled_[word];
+			}
+			b = word * 64 + lowest_bit(bits);
+			uint64_t next = now + 1 + (b + kBuckets - uint32_t(now + 1) % kBuckets) % kBuckets;
+			if (!far_.empty() && far_.front() >> 32 < next) {
+				next = far_.front() >> 32;
+			}
+			now = next;
+		}
+		const uint32_t b = uint32_t(now) % kBuckets;
+		if (!bucket_[b].empty()) {
+			current_.swap(bucket_[b]);
+			filled_[b / 64] &= ~(uint64_t(1) << (b % 64));
+			waiting -= current_.size();
+		}
+		while (!far_.empty() && far_.front() >> 32 == now) {
+			current_.push_back(uint32_t(far_.front()));
+			std::pop_heap(far_.begin(), far_.end(), std::greater<uint64_t>());
+			far_.pop_back();
+		}
+		std::sort(current_.begin(), current_.end());
+		return true;
 	};
 	// Стоимость перегона k: без штрафа — само время (побитово как эталон #39).
 	auto segment_cost = [&](uint32_t k) -> uint64_t {
@@ -81,11 +145,26 @@ void TransitSearch::run(const std::vector<TransitSeed> &seeds, uint32_t period, 
 	for (const TransitSeed &s : seeds) {
 		relax(s.stop, s.walk_s, s.walk_s, kRouteNone);
 	}
-	while (!heap.empty()) {
-		const auto [c, u] = heap.top();
-		heap.pop();
-		if (c > cost_[u]) {
+	size_t at = 0;
+	while (true) {
+		if (at == current_.size() && added_.empty()) {
+			at = 0;
+			if (!advance()) {
+				break;
+			}
 			continue;
+		}
+		uint32_t u;
+		if (!added_.empty() && (at == current_.size() || added_.front() < current_[at])) {
+			u = added_.front();
+			std::pop_heap(added_.begin(), added_.end(), std::greater<uint32_t>());
+			added_.pop_back();
+		} else {
+			u = current_[at++];
+		}
+		const uint64_t c = now;
+		if (label_[u].cost != c) {
+			continue;  // метка с тех пор стала меньше
 		}
 		++settled_;
 		if (u >= S && u < 2 * S && target_[u - S]) {
@@ -94,7 +173,7 @@ void TransitSearch::run(const std::vector<TransitSeed> &seeds, uint32_t period, 
 				break;
 			}
 		}
-		const uint64_t t = time_[u];
+		const uint64_t t = label_[u].time;
 		if (u < S) {  // A(s): посадка на позициях остановки, кроме последних
 			for (uint32_t i = net.board_first[u]; i < net.board_first[u + 1]; ++i) {
 				const uint32_t k = net.board_pos[i];
@@ -123,6 +202,18 @@ void TransitSearch::run(const std::vector<TransitSeed> &seeds, uint32_t period, 
 			}
 		}
 	}
+	// Поиск мог остановиться раньше: очередь очищается для следующего.
+	if (waiting > 0) {
+		for (uint32_t word = 0; word < kBuckets / 64; ++word) {
+			for (uint64_t bits = filled_[word]; bits != 0; bits &= bits - 1) {
+				bucket_[word * 64 + lowest_bit(bits)].clear();
+			}
+			filled_[word] = 0;
+		}
+	}
+	current_.clear();
+	added_.clear();
+	far_.clear();
 	if (remaining > 0) {
 		for (uint32_t s : *targets) {
 			target_[s] = 0;
@@ -135,13 +226,13 @@ bool TransitSearch::extract(uint32_t end_stop, TransitPath &out) const {
 	const uint32_t S = net.stop_count();
 	out.rides.clear();
 	std::vector<uint32_t> nodes;
-	for (uint32_t v = S + end_stop; v != kRouteNone; v = pred_[v]) {
+	for (uint32_t v = S + end_stop; v != kRouteNone; v = label_[v].pred) {
 		nodes.push_back(v);
 	}
 	std::reverse(nodes.begin(), nodes.end());
 	out.start_stop = nodes[0];
-	out.core_s = uint32_t(time_[S + end_stop] - time_[nodes[0]]);
-	bool fits = time_[S + end_stop] - time_[nodes[0]] <= 7 * 86400;
+	out.core_s = uint32_t(label_[S + end_stop].time - label_[nodes[0]].time);
+	bool fits = label_[S + end_stop].time - label_[nodes[0]].time <= 7 * 86400;
 	size_t i = 1;
 	while (i < nodes.size()) {
 		// nodes[i] — R(k + 1) после посадки на позиции k; дальше R до выхода B, затем A пересадки или конец.
@@ -153,7 +244,7 @@ bool TransitSearch::extract(uint32_t end_stop, TransitPath &out) const {
 		const uint32_t alight_k = nodes[j] - 2 * S;
 		uint64_t walk_after = 0;
 		if (j + 2 < nodes.size()) {
-			walk_after = time_[nodes[j + 2]] - time_[nodes[j + 1]];
+			walk_after = label_[nodes[j + 2]].time - label_[nodes[j + 1]].time;
 			i = j + 3;
 		} else {
 			i = j + 2;
@@ -166,6 +257,69 @@ bool TransitSearch::extract(uint32_t end_stop, TransitPath &out) const {
 				uint16_t(std::min<uint64_t>(walk_after, 0xFFFF)) });
 	}
 	return fits;
+}
+
+void TransitSearch::save(uint32_t period, bool seeded, StopTree &out) const {
+	const RouteNetwork &net = *net_;
+	const uint32_t S = net.stop_count();
+	out.net_ = net_;
+	out.period_ = period;
+	out.seeded_ = seeded;
+	out.stops_.assign(S, StopTree::Stop());
+	out.boarded_.assign((size_t(net.pos_count()) + 63) / 64, 0);
+	for (uint32_t v : touched_) {
+		const Label &l = label_[v];
+		if (v < S) {
+			out.stops_[v].from = l.pred == kRouteNone ? kRouteNone : l.pred - S;
+		} else if (v < 2 * S) {
+			out.stops_[v - S].cost = l.cost;
+			out.stops_[v - S].alight = l.pred - 2 * S;
+		} else if (l.pred < S) {
+			const uint32_t k = v - 2 * S;
+			out.boarded_[k / 64] |= uint64_t(1) << (k % 64);
+		}
+	}
+}
+
+bool StopTree::extract(uint32_t end_stop, TransitPath &out) const {
+	const RouteNetwork &net = *net_;
+	out.rides.clear();
+	bool fits = true;
+	uint64_t total = 0;
+	uint32_t walk_after = 0;
+	uint32_t stop = end_stop;
+	while (true) {
+		// От выхода назад до посадки, затем к выходу прежней поездки или к началу пути.
+		const uint32_t alight = stops_[stop].alight;
+		const uint32_t r = net.pos_route[alight];
+		uint32_t k = alight;
+		while (((boarded_[k / 64] >> (k % 64)) & 1) == 0) {
+			--k;
+			total += net.pos_ride_s[k];
+		}
+		--k;
+		total += net.pos_ride_s[k] + net.route_headway(r, period_) / 2;
+		fits = fits && walk_after <= 0xFFFF && out.rides.size() < 255;
+		out.rides.push_back(TransitRide{ r, uint8_t(net.pos_index[k]), uint8_t(net.pos_index[alight]),
+				uint16_t(std::min<uint32_t>(walk_after, 0xFFFF)) });
+		const uint32_t board = net.pos_stop[k];
+		const uint32_t from = stops_[board].from;
+		if (from == kRouteNone) {
+			out.start_stop = board;
+			break;
+		}
+		walk_after = 0;
+		if (from != board) {
+			const auto first = net.transfer_to.begin() + std::ptrdiff_t(net.transfer_first[from]);
+			const auto last = net.transfer_to.begin() + std::ptrdiff_t(net.transfer_first[from + 1]);
+			walk_after = net.transfer_s[size_t(std::lower_bound(first, last, board) - net.transfer_to.begin())];
+		}
+		total += walk_after;
+		stop = from;
+	}
+	std::reverse(out.rides.begin(), out.rides.end());
+	out.core_s = uint32_t(total);
+	return fits && total <= 7 * 86400;
 }
 
 // ---------- Ключи ----------
@@ -242,7 +396,8 @@ void PathCache::clear() {
 	pool_.clear();
 	free_rides_.clear();
 	table_.clear();
-	head_ = tail_ = kRouteNone;
+	clock_ = 0;
+	std::vector<std::pair<uint32_t, uint32_t>>().swap(victims_);
 	live_bytes_ = 0;
 	free_rides_count_ = 0;
 	const uint64_t peak = stats_.peak_bytes;
@@ -327,32 +482,15 @@ void PathCache::erase_index(uint32_t slot) {
 	}
 }
 
-void PathCache::unlink(uint32_t i) {
-	Slot &s = slots_[i];
-	if (s.prev != kRouteNone) {
-		slots_[s.prev].next = s.next;
-	} else {
-		head_ = s.next;
+void PathCache::touch(uint32_t slot) {
+	if (clock_ == 0xFFFFFFFFu) {  // отметки кончились: давность начинается заново
+		for (Slot &s : slots_) {
+			s.stamp.set(0);
+		}
+		victims_.clear();
+		clock_ = 0;
 	}
-	if (s.next != kRouteNone) {
-		slots_[s.next].prev = s.prev;
-	} else {
-		tail_ = s.prev;
-	}
-	s.prev = s.next = kRouteNone;
-}
-
-void PathCache::push_front(uint32_t i) {
-	Slot &s = slots_[i];
-	s.prev = kRouteNone;
-	s.next = head_;
-	if (head_ != kRouteNone) {
-		slots_[head_].prev = i;
-	}
-	head_ = i;
-	if (tail_ == kRouteNone) {
-		tail_ = i;
-	}
+	slots_[slot].stamp.set(++clock_);
 }
 
 uint32_t PathCache::find(const PathKey &key) {
@@ -364,33 +502,80 @@ uint32_t PathCache::find(const PathKey &key) {
 		return kRouteNone;
 	}
 	++stats_.hits;
-	unlink(slot);
-	push_front(slot);
+	touch(slot);
 	return slot;
 }
 
-void PathCache::evict_to(uint64_t target) {
-	uint32_t i = tail_;
-	while (live_bytes_ > target && i != kRouteNone) {
-		const uint32_t prev = slots_[i].prev;
-		if (slots_[i].pins == 0) {
-			Slot &s = slots_[i];
-			unlink(i);
-			erase_index(i);
-			live_bytes_ -= entry_bytes(s.rides);
-			free_rides_count_ += s.rides;
-			--stats_.entries;
-			++stats_.evictions;
-			if (s.rides > 0) {
-				if (free_rides_.size() <= s.rides) {
-					free_rides_.resize(size_t(s.rides) + 1);
-				}
-				free_rides_[s.rides].push_back(s.ride_at);
-			}
-			s = Slot();
-			free_slots_.push_back(i);
+uint32_t PathCache::pin_shared(const PathKey &key, PathCacheDelta &delta) {
+	if (table_.empty()) {
+		return kRouteNone;
+	}
+	const uint32_t slot = table_[lookup(key)];
+	if (slot == kRouteNone) {
+		return kRouteNone;
+	}
+	Slot &s = slots_[slot];
+	++delta.hits;
+	s.stamp.set(clock_);
+	delta.pinned += s.pins.value.fetch_add(1, std::memory_order_relaxed) == 0;
+	return slot;
+}
+
+void PathCache::unpin_shared(uint32_t slot, PathCacheDelta &delta) {
+	delta.pinned -= slots_[slot].pins.value.fetch_sub(1, std::memory_order_relaxed) == 1;
+}
+
+void PathCache::merge(PathCacheDelta &delta) {
+	stats_.hits += delta.hits;
+	stats_.pinned = uint64_t(int64_t(stats_.pinned) + delta.pinned);
+	delta = PathCacheDelta();
+}
+
+// Самая давняя четверть незакреплённых записей, от недавних к давним. Список действует, пока не
+// кончится: запись, которую с тех пор использовали или закрепили, пропускается по отметке, а
+// остальные всегда свежее списка.
+void PathCache::collect_victims() {
+	std::vector<std::pair<uint32_t, uint32_t>> all;
+	all.reserve(size_t(stats_.entries));
+	for (uint32_t i = 0; i < slots_.size(); ++i) {
+		if (slots_[i].used && slots_[i].pins.get() == 0) {
+			all.push_back({ slots_[i].stamp.get(), i });
 		}
-		i = prev;
+	}
+	const size_t keep = std::min(all.size(), all.size() / 4 + 64);
+	std::nth_element(all.begin(), all.begin() + std::ptrdiff_t(keep), all.end());
+	std::sort(all.begin(), all.begin() + std::ptrdiff_t(keep), std::greater<std::pair<uint32_t, uint32_t>>());
+	victims_.assign(all.begin(), all.begin() + std::ptrdiff_t(keep));
+	victims_.shrink_to_fit();
+}
+
+void PathCache::evict_to(uint64_t target) {
+	while (live_bytes_ > target) {
+		if (victims_.empty()) {
+			collect_victims();
+			if (victims_.empty()) {
+				return;  // остались только закреплённые
+			}
+		}
+		const auto [stamp, i] = victims_.back();
+		victims_.pop_back();
+		Slot &s = slots_[i];
+		if (!s.used || s.pins.get() != 0 || s.stamp.get() != stamp) {
+			continue;
+		}
+		erase_index(i);
+		live_bytes_ -= entry_bytes(s.rides);
+		free_rides_count_ += s.rides;
+		--stats_.entries;
+		++stats_.evictions;
+		if (s.rides > 0) {
+			if (free_rides_.size() <= s.rides) {
+				free_rides_.resize(size_t(s.rides) + 1);
+			}
+			free_rides_[s.rides].push_back(s.ride_at);
+		}
+		s = Slot();
+		free_slots_.push_back(i);
 	}
 }
 
@@ -400,7 +585,8 @@ uint64_t PathCache::allocated_bytes() const {
 		free_lists += f.capacity() * sizeof(uint32_t);
 	}
 	return slots_.capacity() * sizeof(Slot) + free_slots_.capacity() * sizeof(uint32_t) +
-			pool_.capacity() * sizeof(TransitRide) + table_.capacity() * sizeof(uint32_t) + free_lists;
+			pool_.capacity() * sizeof(TransitRide) + table_.capacity() * sizeof(uint32_t) +
+			victims_.capacity() * sizeof(victims_[0]) + free_lists;
 }
 
 uint32_t PathCache::insert(const PathKey &key, const TransitPath &path) {
@@ -461,9 +647,9 @@ uint32_t PathCache::insert(const PathKey &key, const TransitPath &path) {
 	s.used = 1;
 	s.start_stop = path.start_stop;
 	s.core_s = path.core_s;
-	s.pins = 0;
+	s.pins.set(0);
 	s.ride_at = at;
-	push_front(i);
+	touch(i);
 	table_[lookup(key)] = i;
 	++stats_.entries;
 	++stats_.inserts;
@@ -495,14 +681,16 @@ void PathCache::compact() {
 }
 
 void PathCache::pin(uint32_t slot) {
-	if (slots_[slot].pins++ == 0) {
-		++stats_.pinned;
-	}
+	Shared &pins = slots_[slot].pins;
+	pins.set(pins.get() + 1);
+	stats_.pinned += pins.get() == 1;
 }
 
 void PathCache::unpin(uint32_t slot) {
-	if (slots_[slot].pins > 0 && --slots_[slot].pins == 0) {
-		--stats_.pinned;
+	Shared &pins = slots_[slot].pins;
+	if (pins.get() > 0) {
+		pins.set(pins.get() - 1);
+		stats_.pinned -= pins.get() == 0;
 	}
 }
 

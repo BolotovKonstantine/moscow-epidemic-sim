@@ -318,7 +318,7 @@ int main(int argc, char **argv) {
 		for (uint32_t h = 1; h <= 24; ++h) {
 			const int64_t until = int64_t(d) * kSecondsPerDay + int64_t(h) * 3600;
 			for (int64_t t = clock.now() + kDefaultIntervalS; t <= until; t += kDefaultIntervalS) {
-				st = clock.advance_to(t, sim.queue(), sim);
+				st = clock.advance_to(t, sim);
 				if (!st.ok()) {
 					return fail(st);
 				}

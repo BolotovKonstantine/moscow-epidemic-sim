@@ -353,12 +353,17 @@ struct WeekResult {
 const uint32_t kCheckpoints[] = { 3 * 3600, 12 * 3600, 20 * 3600, 2 * kDay + 3 * 3600, 2 * kDay + 12 * 3600,
 	5 * kDay + 12 * 3600, 6 * kDay + 12 * 3600, 7 * kDay + 12 * 3600, 9 * kDay };
 
-WeekResult run_week(World &w, PathCache &cache, uint32_t step, bool reverse, bool clock) {
+WeekResult run_week(World &w, PathCache &cache, uint32_t step, bool reverse, bool clock, unsigned threads = 0,
+		uint32_t chunk = 0) {
 	WeekResult out;
 	MobilityOptions options;
 	options.horizon = 9 * kDay;
 	options.reverse_init = reverse;
 	options.journal_ids = { 0, 1, 2 };
+	options.threads = threads;
+	if (chunk > 0) {
+		options.resident_chunk = options.cluster_chunk = chunk;
+	}
 	MobilitySim sim;
 	const Status st = sim.init(w.planner, cache, w.fleet, kSeed, w.trips.pop, w.schedule, options);
 	CHECK(st.ok());
@@ -372,7 +377,7 @@ WeekResult run_week(World &w, PathCache &cache, uint32_t step, bool reverse, boo
 		while (sim.now() < t) {
 			const uint32_t to = std::min(t, sim.now() + step);
 			if (clock && to % kDefaultIntervalS == 0) {
-				CHECK(sc.advance_to(to, sim.queue(), sim).ok());
+				CHECK(sc.advance_to(to, sim).ok());
 			} else {
 				CHECK(sim.advance_to(to).ok());
 			}
@@ -463,6 +468,19 @@ void test_week(World &w) {
 		CHECK(r.hashes == base.hashes);
 		CHECK(r.stats.path_rebuilds > 0);
 		CHECK(r.violations == 0);
+	}
+	// Число потоков и порции по одному жителю и одной группе остановок (#49) — те же хеши и счётчики.
+	for (const auto &[threads, limit] : { std::make_pair(1u, uint64_t(1) << 28), std::make_pair(3u, uint64_t(1) << 28),
+				 std::make_pair(8u, uint64_t(1) << 28), std::make_pair(8u, uint64_t(4096)) }) {
+		PathCache c(limit);
+		const WeekResult r = run_week(w, c, 7200, false, false, threads, 1);
+		CHECK(r.hashes == base.hashes && r.counts == base.counts);
+		CHECK(r.violations == 0 && r.conserved);
+		CHECK(r.stats.trips == base.stats.trips && r.stats.boardings == base.stats.boardings &&
+				r.stats.resident_events == base.stats.resident_events && r.stats.run_events == base.stats.run_events &&
+				r.stats.rerouted == base.stats.rerouted && r.stats.cancelled == base.stats.cancelled &&
+				r.stats.max_queue == base.stats.max_queue && r.stats.max_onboard == base.stats.max_onboard &&
+				r.stats.left_behind == base.stats.left_behind && r.stats.groups == base.stats.groups);
 	}
 }
 

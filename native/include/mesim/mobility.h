@@ -14,13 +14,17 @@
 // Движение жителей (#43, docs/mobility.md): поездки по расписаниям, модельные рейсы с вместимостью и
 // вагонами, очереди на позициях маршрутов, предел ожидания и возвращение, внешнее состояние и группы
 // (рейс, вагон) с интервалами присутствия. Правила — эталон #39 (tests/scenarios/README.md#правила-
-// эталона), с которым ядро совпадает побитово на сценах mobility_*. События — очередь ядра (время, ID):
-// жители — свои ID, рейсы — 2³¹ + номер рейса в суточном расписании. Весь регион считается одним и
+// эталона), с которым ядро совпадает побитово на сценах mobility_*. События — в порядке (время, ID):
+// жители — свои ID, рейсы — 2³¹ + номер рейса в суточном расписании. Независимые события одной минуты
+// исполняются в нескольких потоках, результат от их числа не зависит
+// (docs/sim-core.md#движение-в-нескольких-потоках). Весь регион считается одним и
 // тем же алгоритмом: камера и видимость участков на него не влияют.
 
 namespace mesim {
 
 class CityData;
+class MinuteWheel;
+class WorkerPool;
 
 // Где житель: ровно одно значение в каждый момент.
 enum class Whereabouts : uint8_t { home, place, outside, visit, walk, car, wait, ride, back, count };
@@ -205,7 +209,14 @@ struct MobilityOptions {
 	// потоках: одно дерево на (позиция очереди, период). Результат от окна и числа потоков не зависит —
 	// путь зависит только от остановки, маршрута, периода и цели; без готового — тот же расчёт на месте.
 	uint32_t reroute_window_s = 300;
+	// Деревья новых путей хранятся по (позиция очереди, период): в следующих окнах ждут у тех же
+	// остановок. Предел памяти — за недавно нужными; на результат не влияет.
+	uint64_t reroute_tree_bytes = uint64_t(160) << 20;
 	unsigned threads = 0;  // 0 — по числу ядер
+	// Порции работы потоков внутри окна: события жителей и группы остановок. На результат не влияют;
+	// тесты берут 1, чтобы малые сцены тоже считались в нескольких потоках.
+	uint32_t resident_chunk = 128;
+	uint32_t cluster_chunk = 4;
 };
 
 struct MobilityStats {
@@ -220,7 +231,7 @@ struct MobilityStats {
 	uint64_t returned = 0;
 	uint64_t rerouted = 0;        // новый путь после предела ожидания (#44): всего
 	uint64_t rerouted_walk = 0;   // из них пешком
-	uint64_t reroute_trees = 0;   // деревьев новых путей (заранее и на месте)
+	uint64_t reroute_trees = 0;   // построено деревьев новых путей (заранее и на месте)
 	uint64_t reroute_ready = 0;   // взято готовых, посчитанных заранее
 	double reroute_s = 0.0;       // время расчёта новых путей заранее (замер, на результат не влияет)
 	uint64_t intervals = 0;
@@ -252,7 +263,7 @@ constexpr uint32_t kCommandJournalOff = 2;
 
 class MobilitySim {
 public:
-	MobilitySim() = default;
+	MobilitySim();
 	MobilitySim(const MobilitySim &) = delete;
 	MobilitySim &operator=(const MobilitySim &) = delete;
 	// Снимает закрепления путей кеша у поездок в пути: кеш общий и переживает симуляцию.
@@ -265,16 +276,11 @@ public:
 	// Исполнить события со временем строго меньше t (t ≥ now()).
 	Status advance_to(uint32_t t);
 
-	// Модель для SimClock::advance_to: начало интервала создаёт рейсы новых суток.
+	// Модель для SimClock::advance_to(время, модель): события интервала движение исполняет само.
 	void apply_command(const Command &command);
-	void begin_interval(int64_t begin);
-	void on_event(const Event &event);
-	// Посчитать заранее новые пути ждущих, чей предел ожидания в [begin, end) (#44); begin_interval и
-	// advance_to вызывают её сами по окну reroute_window_s.
-	void prepare_reroutes(uint32_t begin, uint32_t end);
-	void end_interval(int64_t end) { now_ = uint32_t(end); }
-	EventQueue &queue() { return queue_; }
-	const EventQueue &queue() const { return queue_; }
+	Status run_interval(int64_t begin, int64_t end);
+	// Время следующего события жителя (в очереди — предел ожидания) или kNoEvent.
+	uint32_t next_time(uint32_t id) const { return next_[id]; }
 
 	size_t persons() const { return pop_.persons; }
 	Whereabouts where(uint32_t id) const { return Whereabouts(loc_[id]); }
@@ -302,10 +308,18 @@ public:
 	// Численность сходится с числом жителей.
 	bool conserved() const;
 	uint64_t memory_bytes() const;
+	// Из них времена событий жителей и минутные колёса.
+	uint64_t event_bytes() const;
+	// Хеш времён следующих событий и последнего события — как EventQueue::state_hash общей очереди.
+	uint64_t event_hash() const;
 	// Хеш состояния: место и событие каждого жителя, рейсы и очереди; не зависит от раскладки памяти.
 	uint64_t state_hash() const;
 
 private:
+	// Поток расчёта, событие группы остановок и её входящие события — mobility.cpp.
+	struct Lane;
+	struct StopEvent;
+	struct Cluster;
 	struct Rider {
 		uint32_t id;
 		uint32_t board_t;
@@ -315,6 +329,8 @@ private:
 		uint32_t route = 0, day = 0, number = 0, depart = 0, next_time = 0;
 		uint32_t pos = 0;
 		bool active = false;
+		// Событие рейса прервано: этому жителю нужен путь, которого нет в кеше (номер следующей записи журнала).
+		uint32_t paused = kRouteNone, paused_seq = 0;
 		std::vector<Rider> onboard;
 		std::array<uint32_t, 16> wagon_riders{};  // пассажиров вагона за рейс (группа (рейс, вагон))
 	};
@@ -325,8 +341,21 @@ private:
 	};
 	struct Reroute {  // новый путь, посчитанный заранее: житель, позиция очереди, время предела
 		uint32_t id = 0, pos = 0, time = 0;
+		bool early = false;          // посчитан заранее, а не в событии предела
 		uint32_t slot = kRouteNone;  // закреплённая запись кеша для транспорта
 		TripPlan plan;
+	};
+	struct Waiting {  // житель в очереди: предел ожидания и позиция выхода его поездки
+		uint32_t id = 0;
+		uint32_t limit = 0;
+		uint8_t alight = 0;
+	};
+	struct StopQueue {  // очередь на позиции маршрута в порядке (время прихода, ID)
+		std::vector<Waiting> items;
+		uint32_t head = 0;     // первые head записей уже ушли
+		bool checked = false;  // позиция стоит в checks_ на предел одного из ждущих
+		size_t size() const { return items.size() - head; }
+		void drop(size_t n);   // убрать n первых
 	};
 	struct Journal {
 		uint32_t id = 0;
@@ -344,11 +373,29 @@ private:
 	MobilityPopulation pop_;
 	MobilityOptions options_;
 	uint64_t transit_key_ = 0;
-	std::unique_ptr<RouteWorkspace> ws_;
-	std::vector<std::unique_ptr<RouteWorkspace>> pool_;  // буферы потоков для новых путей
-	std::vector<Reroute> ready_;                         // по возрастанию ID
+	std::vector<Reroute> ready_;  // по возрастанию ID
+	struct KeptTree {  // дерево нового пути для (позиция очереди, период)
+		uint64_t key = 0;
+		uint32_t used = 0;  // последнее окно, где дерево понадобилось
+		std::unique_ptr<StopTree> tree;
+	};
+	std::vector<KeptTree> trees_;  // по возрастанию ключа
+	uint32_t tree_window_ = 0;
 
-	EventQueue queue_;
+	// Расчёт окна в нескольких потоках (docs/sim-core.md#движение-в-нескольких-потоках).
+	std::unique_ptr<WorkerPool> pool_;
+	std::vector<std::unique_ptr<Lane>> lanes_;       // по потоку пула
+	std::vector<uint32_t> pos_cluster_;              // позиция маршрута → группа остановок
+	std::unique_ptr<Cluster[]> clusters_;
+	uint32_t cluster_count_ = 0;
+	std::unique_ptr<MinuteWheel> residents_due_;     // ID жителей (кроме ждущих и едущих)
+	std::unique_ptr<MinuteWheel> runs_due_;          // слоты рейсов
+	std::unique_ptr<MinuteWheel> checks_due_;        // позиции маршрутов, где может сработать предел ожидания
+	std::vector<uint32_t> due_[3];                   // буферы текущей минуты
+	uint32_t window_end_ = 0;
+	uint64_t last_key_ = 0;                          // последнее исполненное событие (время, ID)
+	bool any_event_ = false;
+
 	uint32_t now_ = 0;
 	bool initializing_ = false;
 
@@ -364,6 +411,7 @@ private:
 	// wait — позиция очереди; ride — слот рейса; посещение — здание; после предела ожидания (новый
 	// путь или возвращение) — позиция очереди, где ждал (начало участка для положения в снимке).
 	Buffer<uint32_t> ref_;
+	Buffer<uint32_t> next_;     // время следующего события или kNoEvent
 	Buffer<uint32_t> path_;     // закреплённая запись кеша на время поездки транспортом
 	uint64_t counts_[kWhereabouts] = {};
 
@@ -373,9 +421,7 @@ private:
 	uint32_t numbers_ = 0;  // предел номеров рейса в сутках (сущности очереди)
 	std::vector<Run> runs_;
 	std::vector<uint32_t> free_runs_;
-	std::vector<std::vector<uint32_t>> number_runs_;  // номер → активные слоты рейсов (разные сутки)
-	std::vector<std::vector<uint32_t>> waiting_;      // позиция маршрута → ID по порядку прихода
-	std::vector<uint32_t> pending_;                   // буфер событий рейсов одного номера
+	std::vector<StopQueue> waiting_;  // по позиции маршрута
 
 	std::vector<LogRecord> log_;
 	std::vector<Journal> journals_;  // по возрастанию ID
@@ -385,39 +431,52 @@ private:
 	MobilityStats stats_;
 	MobilityViolations violations_;
 
-	void set_loc(uint32_t id, Whereabouts w);
-	void record(uint32_t id, LogEvent e, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0);
-	void schedule_resident(uint32_t id, uint32_t t);
-	void settle(uint32_t id, uint32_t t);
-	void after_arrival(uint32_t id, TripKind arrived);
+	void set_loc(Lane &lane, uint32_t id, Whereabouts w);
+	void record(Lane &lane, uint32_t id, LogEvent e, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0);
+	void schedule_resident(Lane &lane, uint32_t id, uint32_t t);
+	void settle(Lane &lane, uint32_t id, uint32_t t);
+	void after_arrival(Lane &lane, uint32_t id, TripKind arrived);
 	void plan_for(uint32_t id, TripPlan &plan, TripRequest &request) const;
-	void begin_trip(uint32_t id);
-	void after(uint32_t id, uint32_t secs);
-	void walk(uint32_t id, uint32_t secs, uint8_t leg);
-	void leg_done(uint32_t id);
-	void arrive(uint32_t id);
-	void enqueue(uint32_t id);
-	void resident_event(uint32_t id);
-	void release_path(uint32_t id);
+	void begin_trip(Lane &lane, uint32_t id);
+	void after(Lane &lane, uint32_t id, uint32_t secs);
+	void walk(Lane &lane, uint32_t id, uint32_t secs, uint8_t leg);
+	void leg_done(Lane &lane, uint32_t id);
+	void arrive(Lane &lane, uint32_t id);
+	void enqueue(Lane &lane, uint32_t id);
+	void resident_event(Lane &lane, uint32_t id);
+	void release_path(Lane &lane, uint32_t id);
 	void release_all_paths();
 	void reset();
-	uint32_t wait_since(uint32_t id) const { return queue_.next_time(id) - fleet_.max_wait_s; }
 	static constexpr uint8_t kRerouted = 0x80;  // у поездки уже был новый путь после предела ожидания
 	TripKind kind(uint32_t id) const { return TripKind(kind_[id] & ~kRerouted); }
 	uint32_t destination_endpoint(uint32_t id) const;
-	void wait_limit(uint32_t id);
-	bool take_reroute(uint32_t id, uint32_t pos, Reroute &out);
+	void wait_limit(Lane &lane, uint32_t id);
+	bool take_reroute(Lane &lane, uint32_t id, uint32_t pos, Reroute &out);
+	void insert_reroute(Reroute &r, const TransitPath &path);
 	void release_ready();
 	Whereabouts origin_of(uint32_t id) const;
 	Whereabouts destination_of(uint32_t id) const;
 	Whereabouts place_kind(uint32_t id) const;
 	uint32_t trip_endpoint(uint32_t id, bool origin) const;  // начало или цель текущей поездки
 
+	// Новые пути ждущих, чей предел ожидания в [begin, end), заранее (#44).
+	void prepare_reroutes(uint32_t begin, uint32_t end);
+	std::vector<const StopTree *> reroute_trees(const std::vector<uint64_t> &keys);
 	Status generate_day(uint32_t day);
-	void push_run(uint32_t slot, uint32_t t);
-	void run_number_event(uint32_t number);
-	void run_event(uint32_t slot);
-	void pop_until(uint32_t end);
+	void run_event(Lane &lane, const StopEvent &event);
+
+	Status build_clusters();
+	uint32_t boarding_pos(uint32_t id) const;  // позиция маршрута следующей посадки
+	void run_window(uint32_t end);
+	void run_resident(Lane &lane, uint32_t id);
+	void dispatch(Lane &lane, uint32_t id);
+	void forward(Lane &lane, uint32_t cluster, const StopEvent &event);
+	void check_queue(Lane &lane, uint32_t pos);
+	void run_cluster(Lane &lane, uint32_t cluster);
+	void run_stop_event(Lane &lane, const StopEvent &event);
+	bool resolve_blocked();
+	void prefetch(const std::vector<uint32_t> &ids, size_t i) const;
+	void merge_lanes();
 };
 
 } // namespace mesim

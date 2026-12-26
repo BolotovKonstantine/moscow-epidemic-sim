@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -290,7 +291,11 @@ struct Builder {
 			net.route_first.push_back(uint32_t(net.pos_stop.size()));
 		}
 		car_csr(net, arcs);
-		return finalize_route_network(net).ok();
+		const Status st = finalize_route_network(net);
+		if (!st.ok()) {
+			std::fprintf(stderr, "%s\n", st.message.c_str());
+		}
+		return st.ok();
 	}
 };
 
@@ -512,6 +517,141 @@ void test_ch_random() {
 		}
 		CHECK(again.shortcuts() == ch.shortcuts());
 	}
+}
+
+// Дерево остановок против простой Дейкстры на двоичной куче (стоимость, номер узла) — порядок эталона
+// #39: случайные сети со множеством равных стоимостей, перегонами от секунды до суток (дальше кольца
+// корзин), штрафом загрузки, исключённым маршрутом и ранней остановкой по целям; буферы — общие.
+void test_tree_against_heap() {
+	RngDraws d(rng_stream_key(49, RngStream::population), 0, 5, 0);
+	int bad = 0, compared = 0;
+	for (int graph = 0; graph < 12; ++graph) {
+		Builder b;
+		b.net.headway_s = { 600, 20 };
+		b.net.params.board_penalty_s = graph % 3 == 0 ? 0 : 180;
+		b.building(0, 0, b.node(0, 0));
+		const uint32_t stops = 60;
+		for (uint32_t i = 0; i < stops; ++i) {
+			b.stop(double(d.below(40)) * 25.0, double(d.below(40)) * 25.0);
+		}
+		for (int r = 0; r < 40; ++r) {
+			std::vector<uint32_t> line;
+			for (uint32_t n = 2 + d.below(8); n > 0; --n) {
+				const uint32_t x = d.below(stops - 1);
+				line.push_back(!line.empty() && x == line.back() ? stops - 1 : x);
+			}
+			const uint32_t kind = d.below(4);
+			b.route(uint8_t(r % 2), line, kind == 0 ? 1 + d.below(3) : kind == 1 ? 4000 + d.below(200) : kind == 2 ? 86400 : 60);
+		}
+		CHECK(b.finish());
+		const RouteNetwork &net = b.net;
+		const uint32_t S = net.stop_count();
+		std::vector<float> crowd(net.pos_count());
+		for (float &x : crowd) {
+			x = d.below(3) == 0 ? float(d.below(50)) / 10.0f : 0.0f;
+		}
+		TransitSearch search(net);
+		std::vector<TransitSeed> seeds;
+		for (int run = 0; run < 60; ++run) {
+			transit_seeds(net, net.stop_pos[d.below(S)], 300.0, seeds);
+			const float *penalty = run % 2 ? crowd.data() : nullptr;
+			const uint32_t skip = run % 3 ? kRouteNone : d.below(net.route_count());
+			std::vector<uint32_t> targets;
+			for (uint32_t i = 0; i < S; ++i) {
+				if (run % 4 != 0 || d.below(20) == 0) {
+					targets.push_back(i);
+				}
+			}
+			search.run(seeds, 0, run % 4 == 1 ? nullptr : &targets, penalty, skip);
+			StopTree tree;  // сжатое дерево отвечает так же
+			if (run % 4 == 1) {
+				search.save(0, true, tree);
+			}
+
+			std::vector<uint64_t> cost(2 * size_t(S) + net.pos_count(), ~uint64_t(0)), time(cost.size(), 0);
+			std::vector<uint32_t> pred(cost.size(), kRouteNone);
+			std::set<std::pair<uint64_t, uint32_t>> queue;
+			auto relax = [&](uint32_t v, uint64_t c, uint64_t t, uint32_t from) {
+				if (c < cost[v]) {
+					queue.erase({ cost[v], v });
+					cost[v] = c;
+					time[v] = t;
+					pred[v] = from;
+					queue.insert({ c, v });
+				}
+			};
+			for (const TransitSeed &x : seeds) {
+				relax(x.stop, x.walk_s, x.walk_s, kRouteNone);
+			}
+			while (!queue.empty()) {
+				const auto [c, u] = *queue.begin();
+				queue.erase(queue.begin());
+				const uint64_t t = time[u];
+				auto ride_cost = [&](uint32_t k) {
+					return penalty == nullptr ? uint64_t(net.pos_ride_s[k])
+											  : uint64_t(std::llround(double(net.pos_ride_s[k]) * (1.0 + double(penalty[k]))));
+				};
+				if (u < S) {
+					for (uint32_t k = 0; k < net.pos_count(); ++k) {
+						const uint32_t r = net.pos_route[k], h = net.route_headway(r, 0);
+						if (net.pos_stop[k] == u && r != skip && k + 1 < net.route_first[r + 1]) {
+							relax(2 * S + k + 1, c + h / 2 + ride_cost(k) + net.params.board_penalty_s, t + h / 2 + net.pos_ride_s[k], u);
+						}
+					}
+				} else if (u < 2 * S) {
+					relax(u - S, c, t, u);
+					for (uint32_t i = net.transfer_first[u - S]; i < net.transfer_first[u - S + 1]; ++i) {
+						relax(net.transfer_to[i], c + net.transfer_s[i], t + net.transfer_s[i], u);
+					}
+				} else {
+					const uint32_t k = u - 2 * S, r = net.pos_route[k];
+					if (k + 1 < net.route_first[r + 1]) {
+						relax(u + 1, c + ride_cost(k), t + net.pos_ride_s[k], u);
+					}
+					relax(S + net.pos_stop[k], c, t, u);
+				}
+			}
+			for (uint32_t x : targets) {
+				const uint32_t end = S + x;
+				if (search.reached(x) != (cost[end] != ~uint64_t(0)) || (run % 4 == 1 && tree.reached(x) != search.reached(x))) {
+					++bad;
+					continue;
+				}
+				if (!search.reached(x)) {
+					continue;
+				}
+				++compared;
+				TransitPath path;
+				const bool fits = search.extract(x, path);
+				bool same = search.alight_cost(x) == cost[end] && search.alight_time(x) == time[end];
+				if (run % 4 == 1) {
+					TransitPath packed;
+					same = same && tree.reached(x) && tree.alight_cost(x) == cost[end] && tree.extract(x, packed) == fits &&
+							packed.start_stop == path.start_stop && packed.core_s == path.core_s && packed.rides.size() == path.rides.size();
+					for (size_t i = 0; same && i < path.rides.size(); ++i) {
+						const TransitRide &p = path.rides[i], &q = packed.rides[i];
+						same = p.route == q.route && p.board == q.board && p.alight == q.alight && p.walk_after_s == q.walk_after_s;
+					}
+				}
+				// Те же посадки и выходы, что в цепочке предков: от конца к началу.
+				uint32_t v = end;
+				for (size_t i = path.rides.size(); same && i > 0; --i) {
+					const TransitRide &ride = path.rides[i - 1];
+					v = pred[v];
+					same = v == 2 * S + net.route_first[ride.route] + ride.alight;
+					while (same && v > 2 * S + net.route_first[ride.route] + ride.board + 1) {
+						same = pred[v] == v - 1;
+						v = pred[v];
+					}
+					v = pred[v];  // остановка посадки
+					same = same && v == net.pos_stop[net.route_first[ride.route] + ride.board];
+					v = i > 1 ? pred[v] : v;  // выход прежней поездки
+				}
+				bad += same && v == path.start_stop && pred[v] == kRouteNone ? 0 : 1;
+			}
+		}
+	}
+	CHECK(bad == 0 && compared > 10000);
 }
 
 // Ранняя остановка дерева по целям не меняет пути до целей.
@@ -809,6 +949,7 @@ int main(int argc, char **argv) {
 	test_scene(scenarios, "mobility_reroute");
 	test_demand_headways(scenarios);
 	test_reroute_group(scenarios);
+	test_tree_against_heap();
 	test_targeted_tree(scenarios);
 	test_cache_random();
 	test_cache_and_threads(scenarios);
