@@ -192,6 +192,16 @@ StageChange next_stage_change(const DiseaseParams &params, uint64_t key, uint32_
 DiseaseSim::DiseaseSim() = default;
 DiseaseSim::~DiseaseSim() = default;
 
+Stage DiseaseSim::stage_at(uint32_t id, uint32_t t) const {
+	Stage stage = this->stage(id);
+	uint32_t next = next_[id];
+	while (next <= t) {
+		stage = next_stage(params_, course_key_, id, health(id), stage);
+		next = next_stage_change(params_, course_key_, id, health(id), stage, next).time;
+	}
+	return stage;
+}
+
 Status DiseaseSim::init(const DiseaseParams &params, uint64_t seed, const uint8_t *health, size_t persons,
 		const DiseaseOptions &options) {
 	if (persons >= kOtherEntityBase) {

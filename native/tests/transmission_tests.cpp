@@ -2,21 +2,26 @@
 // в этом файле: кто, когда, где и от кого заразился. На сцене tests/scenarios/epidemic_mini поездки
 // считает ядро, а заражения и переходы обязаны совпасть с эталоном на GDScript. В мини-городе с
 // расписаниями и посещениями результат не зависит от числа потоков и порций, состав групп сходится с
-// движением, болезнь поездки не меняет, при нулевом риске заражений нет.
+// движением, без решений о поездках (#114) болезнь их не меняет, при нулевом риске заражений нет; с
+// решениями больные остаются дома в заданной доле, умершие не ездят, численность сходится.
 // Запуск: mesim_transmission_tests <каталог tests/scenarios> <каталог tests/fixtures/sim_mini>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <random>
+#include <set>
 #include <string>
 #include <tuple>
 #include <vector>
 
 #include "disease_scene.h"
 #include "mesim/disease.h"
+#include "mesim/illness_trips.h"
 #include "mesim/mobility.h"
 #include "mesim/rng.h"
 #include "mesim/session_trips.h"
@@ -383,6 +388,69 @@ void test_random(uint32_t seed) {
 	}
 }
 
+// ---------- Решения о поездках ----------
+
+// Все решения «не ехать» и выезды, как их видит движение.
+struct Recorder : TripGate {
+	const IllnessTrips *trips = nullptr;
+	mutable std::mutex mutex;
+	mutable std::set<std::tuple<uint32_t, uint32_t, int>> skipped, started;
+	TripDecision decide(uint32_t id, TripKind kind, uint32_t t) const override {
+		const TripDecision d = trips->decide(id, kind, t);
+		std::lock_guard<std::mutex> lock(mutex);
+		(d == TripDecision::go ? started : skipped).insert({ t, id, int(kind) });
+		return d;
+	}
+};
+
+StayHomeSettings scene_stay_home(const json::Value &data) {
+	StayHomeSettings s;
+	for (size_t i = 0; i < 4; ++i) {
+		s.behavior[i] = dnum(&data.get("stay_home")->get("behavior")->items[i]);
+		s.resources[i] = dnum(&data.get("stay_home")->get("resources")->items[i]);
+	}
+	return s;
+}
+
+// Доля решивших остаться дома — в пределах 4,5σ от настройки у каждой пары кодов.
+void test_stay_home_share() {
+	const size_t per_class = 20000, classes = size_t(kBehaviorLevels) * kSocioLevels, n = per_class * classes;
+	std::vector<uint16_t> profile(n);
+	for (size_t id = 0; id < n; ++id) {
+		ProfileCodes codes;
+		codes.behavior = uint8_t(id % classes / kSocioLevels);
+		codes.socio = uint8_t(id % kSocioLevels);
+		profile[id] = encode_profile(codes);
+	}
+	const std::vector<uint8_t> health(n, 0);
+	Case c;
+	make_case(1, 40, 1, c);
+	DiseaseSim disease;
+	CHECK(disease.init(c.params, 1, health.data(), n, DiseaseOptions()).ok());
+	StayHomeSettings settings;
+	IllnessTrips trips;
+	CHECK(trips.decide(0, TripKind::outbound, 0) == TripDecision::go);
+	CHECK(trips.init(disease, settings, 9, profile.data(), n).ok());
+	std::vector<uint32_t> stays(classes, 0);
+	for (uint32_t id = 0; id < n; ++id) {
+		stays[id % classes] += trips.stays_home(id);
+	}
+	for (size_t k = 0; k < classes; ++k) {
+		const double p = settings.behavior[k / kSocioLevels] * settings.resources[k % kSocioLevels];
+		CHECK(std::abs(stays[k] - p * per_class) <= 4.5 * std::sqrt(p * (1.0 - p) * per_class) + 1.0);
+	}
+	settings.behavior.fill(1.0);
+	settings.resources.fill(1.0);
+	CHECK(trips.init(disease, settings, 9, profile.data(), n).ok() && trips.stays_home(0) && trips.stays_home(uint32_t(n) - 1));
+	settings.behavior.fill(0.0);
+	CHECK(trips.init(disease, settings, 9, profile.data(), n).ok() && !trips.stays_home(0) && !trips.stays_home(uint32_t(n) - 1));
+	settings.behavior[2] = 1.1;
+	CHECK(trips.init(disease, settings, 9, profile.data(), n).code == StatusCode::invalid_argument);
+	CHECK(trips.init(disease, StayHomeSettings(), 9, profile.data(), n - 1).code == StatusCode::invalid_argument);
+	profile[5] = uint16_t(kProfileCount);
+	CHECK(trips.init(disease, StayHomeSettings(), 9, profile.data(), n).code == StatusCode::invalid_argument);
+}
+
 // ---------- Сцена epidemic_mini ----------
 
 void test_scene(const std::string &dir, unsigned threads, uint32_t step, uint32_t chunk) {
@@ -468,6 +536,18 @@ void test_scene(const std::string &dir, unsigned threads, uint32_t step, uint32_
 	TransmissionSim sim;
 	CHECK(sim.init(mobility, disease, params, seed, mobility.workers(), transmission_options).ok());
 	mobility.set_presence_observer(&sim);
+	std::vector<uint16_t> profile;
+	for (uint32_t id = 0; id < n; ++id) {
+		ProfileCodes codes;
+		codes.behavior = uint8_t(inum(&data.get("behavior")->items[id]));
+		codes.socio = uint8_t(inum(&data.get("resources")->items[id]));
+		profile.push_back(encode_profile(codes));
+	}
+	IllnessTrips trips;
+	CHECK(trips.init(disease, scene_stay_home(data), seed, profile.data(), n).ok());
+	Recorder gate;
+	gate.trips = &trips;
+	mobility.set_trip_gate(&gate);
 	for (const json::Value &p : data.get("initial")->items) {
 		CHECK(sim.infect(uint32_t(inum(p.get("person"))), p.get("stage")->string == "Ip").ok());
 	}
@@ -492,6 +572,19 @@ void test_scene(const std::string &dir, unsigned threads, uint32_t step, uint32_
 	}
 	advance(end);
 	CHECK(mobility.violation_count() == 0 && sim.stats().violations == 0);
+
+	const std::vector<json::Value> &skipped = expected.get("skipped")->items;
+	CHECK(gate.skipped.size() == skipped.size() && mobility.stats().skipped == skipped.size());
+	for (const json::Value &x : skipped) {
+		CHECK(gate.skipped.count({ uint32_t(inum(&x.items[0])), uint32_t(inum(&x.items[1])), int(inum(&x.items[2])) }) == 1);
+	}
+	std::vector<int64_t> departures(n, 0);
+	for (const auto &x : gate.started) {
+		++departures[std::get<1>(x)];
+	}
+	for (uint32_t id = 0; id < n; ++id) {
+		CHECK(departures[id] == inum(&expected.get("departures")->items[id]));
+	}
 
 	const std::vector<json::Value> &want = expected.get("infections")->items;
 	const std::vector<InfectionRecord> got = sim.log();
@@ -526,10 +619,38 @@ struct CityOutcome {
 	Outcome epidemic;
 	std::vector<uint64_t> movement;
 	TransmissionStats stats;
+	std::set<std::tuple<uint32_t, uint32_t, int>> skipped;
 };
 
+// Кто выехал и кто остался — по журналу переходов, независимо от stage_at.
+void check_trips(const Recorder &gate, const IllnessTrips &trips, const DiseaseSim &disease, uint32_t n) {
+	std::vector<std::vector<StageRecord>> history(n);
+	for (const StageRecord &r : disease.log()) {
+		history[r.id].push_back(r);
+	}
+	uint32_t kept[kStages] = {}, went_ill = 0;
+	bool right = true;
+	for (const auto *list : { &gate.started, &gate.skipped }) {
+		const bool started = list == &gate.started;
+		for (const auto &[t, id, kind] : *list) {
+			Stage stage = Stage::S;
+			for (const StageRecord &r : history[id]) {
+				stage = r.time <= t ? r.to : stage;
+			}
+			const bool from_home = kind == int(TripKind::outbound) || kind == int(TripKind::visit);
+			const bool stay = stage == Stage::D ||
+					(from_home && (stage == Stage::V || (stage == Stage::Is && trips.stays_home(id))));
+			right = right && started != stay;
+			kept[int(stage)] += !started;
+			went_ill += started && from_home && stage == Stage::Is;
+		}
+	}
+	CHECK(right);
+	CHECK(kept[int(Stage::Is)] > 0 && kept[int(Stage::V)] > 0 && kept[int(Stage::D)] > 0 && went_ill > 0);
+}
+
 CityOutcome run_city(mini_world::World &w, PathCache &cache, uint32_t days, unsigned threads, uint32_t step, double scale,
-		bool with_disease) {
+		bool with_disease, bool with_trips = false) {
 	CityOutcome out;
 	const uint32_t n = uint32_t(w.population.persons());
 	MobilityOptions options;
@@ -569,15 +690,24 @@ CityOutcome run_city(mini_world::World &w, PathCache &cache, uint32_t days, unsi
 	if (with_disease) {
 		CHECK(sim.init(mobility, disease, params, 3, mobility.workers(), transmission).ok());
 		mobility.set_presence_observer(&sim);
-		for (uint32_t id = 0; id < n; id += n / 5) {
+		for (uint32_t id = 0; id < n; id += n / (with_trips ? 200 : 5)) {
 			CHECK(sim.infect(id, true).ok());
 		}
 	}
+	IllnessTrips trips;
+	Recorder gate;
+	if (with_trips) {
+		CHECK(trips.init(disease, StayHomeSettings(), 3, w.population.profile.data(), n).ok());
+		gate.trips = &trips;
+		mobility.set_trip_gate(&gate);
+	}
+	bool conserved = true;
 	for (uint32_t t = 3 * 3600; t <= days * kDay; t += 3 * 3600) {
 		while (mobility.now() < t) {
 			CHECK(mobility.advance_to(std::min(t, mobility.now() + step)).ok());
 		}
 		out.movement.push_back(mobility.state_hash());
+		conserved = conserved && mobility.conserved();
 		if (with_disease) {
 			CHECK(disease.now() == t && disease.conserved() && sim.groups_consistent());
 			out.epidemic.hashes.push_back(disease.state_hash());
@@ -587,6 +717,12 @@ CityOutcome run_city(mini_world::World &w, PathCache &cache, uint32_t days, unsi
 	out.epidemic.infections = infections_of(sim);
 	out.epidemic.transitions = transitions_of(disease);
 	out.stats = sim.stats();
+	CHECK(conserved);
+	if (with_trips) {
+		out.skipped = gate.skipped;
+		CHECK(mobility.stats().skipped == gate.skipped.size());
+		check_trips(gate, trips, disease, n);
+	}
 	return out;
 }
 
@@ -613,6 +749,14 @@ void test_city(const std::string &fixture) {
 		CHECK(other.movement == base.movement);
 	}
 	CHECK(run_city(*w, cache, days, 2, kDay, 1.0, false).movement == base.movement);
+	const CityOutcome careful = run_city(*w, cache, days, 1, kDay, 1.0, true, true);
+	CHECK(careful.movement != base.movement);
+	for (const auto &mode : { std::pair<unsigned, uint32_t>{ 4, 300 }, { 8, 3601 }, { 3, 47 } }) {
+		const CityOutcome other = run_city(*w, cache, days, mode.first, mode.second, 1.0, true, true);
+		CHECK(other.epidemic.infections == careful.epidemic.infections);
+		CHECK(other.epidemic.transitions == careful.epidemic.transitions);
+		CHECK(other.movement == careful.movement && other.skipped == careful.skipped);
+	}
 	const CityOutcome none = run_city(*w, cache, days, 2, kDay, 0.0, true);
 	CHECK(none.epidemic.infections.size() == none.stats.seeds && none.stats.seeds > 0);
 	CHECK(none.movement == base.movement);
@@ -654,6 +798,7 @@ int main(int argc, char **argv) {
 		return 2;
 	}
 	test_rejects();
+	test_stay_home_share();
 	for (uint32_t seed : { 1u, 2u, 3u }) {
 		test_random(seed);
 	}

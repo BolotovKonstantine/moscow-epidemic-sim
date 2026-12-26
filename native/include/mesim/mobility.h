@@ -85,6 +85,17 @@ public:
 	}
 };
 
+// Начинать ли поездку в момент выезда (#114): go — да; skip — эта пропускается, следующая — по расписанию;
+// never — житель больше не ездит. Уже начатая поездка идёт до конца.
+enum class TripDecision : uint8_t { go, skip, never };
+
+class TripGate {
+public:
+	virtual ~TripGate() = default;
+	// Функция чистая: вызывается из разных потоков и может повториться с тем же ответом.
+	virtual TripDecision decide(uint32_t id, TripKind kind, uint32_t t) const = 0;
+};
+
 // Жители для движения. Концы — коды сети (здания, затем внешние входы). plan_index — первая из двух
 // записей (туда, обратно) в plans или kRouteNone, если регулярных поездок нет. Указатели не владеют
 // данными и должны жить, пока жив MobilitySim.
@@ -243,6 +254,7 @@ struct MobilityStats {
 	uint64_t cancelled_back = 0;  // из них обратных: житель остаётся на месте до следующей поездки
 	uint64_t cancelled_by_mode[16] = {};  // по виду транспорта очереди, где сработал предел
 	uint64_t returned = 0;
+	uint64_t skipped = 0;       // выездов отменено по решению TripGate
 	uint64_t rerouted = 0;        // новый путь после предела ожидания (#44): всего
 	uint64_t rerouted_walk = 0;   // из них пешком
 	uint64_t reroute_trees = 0;   // построено деревьев новых путей (заранее и на месте)
@@ -315,6 +327,8 @@ public:
 	// Группы присутствия (options.presence). Получатель вызывается после каждого окна движения из
 	// вызывающего потока; ставится после init, nullptr — отключить. Пул потоков общий с движением.
 	void set_presence_observer(PresenceObserver *observer) { observer_ = observer; }
+	// Решение о каждом выезде (nullptr — ездят все); задаётся до начала движения.
+	void set_trip_gate(const TripGate *gate) { gate_ = gate; }
 	WorkerPool &workers() { return *pool_; }
 	PresenceLayout presence_layout() const override { return layout_; }
 	void standing_groups(uint32_t first, uint32_t count, uint32_t *out) const override;
@@ -452,6 +466,7 @@ private:
 	// Группы присутствия. Рейсы суток занимают блок (сутки mod 2) подряд по номеру.
 	PresenceLayout layout_;
 	PresenceObserver *observer_ = nullptr;
+	const TripGate *gate_ = nullptr;
 	struct RideBlock {
 		uint32_t day = 0;
 		std::vector<uint32_t> first;  // по номеру рейса: первая группа внутри блока
