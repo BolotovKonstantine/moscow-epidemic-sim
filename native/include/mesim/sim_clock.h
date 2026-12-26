@@ -77,6 +77,11 @@ public:
 	template <typename Model>
 	Status advance_to(int64_t time, EventQueue &queue, Model &model);
 
+	// То же для модели, которая исполняет события интервала сама (движение #49): после команд границы b —
+	// Status model.run_interval(b, b + Δ). Ошибка прерывает продвижение на границе b.
+	template <typename Model>
+	Status advance_to(int64_t time, Model &model);
+
 private:
 	struct Pending {
 		uint64_t seq;
@@ -88,31 +93,35 @@ private:
 	uint64_t next_seq_ = 0;
 	std::vector<Pending> pending_;  // по (время, порядковый номер); применённые — до pending_first_
 	size_t pending_first_ = 0;
+
+	Status check_advance(int64_t time) const;
+	template <typename Model>
+	void apply_commands(Model &model);
 };
+
+// Команды со временем now() в порядке приёма.
+template <typename Model>
+void SimClock::apply_commands(Model &model) {
+	while (pending_first_ < pending_.size() && pending_[pending_first_].command.time == now_) {
+		model.apply_command(pending_[pending_first_].command);
+		++pending_first_;
+	}
+	if (pending_first_ == pending_.size()) {
+		pending_.clear();
+		pending_first_ = 0;
+	}
+}
 
 template <typename Model>
 Status SimClock::advance_to(int64_t time, EventQueue &queue, Model &model) {
-	if (time < now_) {
-		return Status::error(StatusCode::invalid_state, "Часы: время продвижения раньше текущего");
-	}
-	if (!on_boundary(time)) {
-		return Status::error(StatusCode::invalid_argument, "Часы: время продвижения не на границе интервала");
-	}
-	if (time > kMaxSimTime) {
-		return Status::error(StatusCode::limit_exceeded, "Часы: время за пределом u32 секунд");
+	const Status status = check_advance(time);
+	if (!status.ok()) {
+		return status;
 	}
 	while (now_ < time) {
-		const int64_t begin = now_;
-		while (pending_first_ < pending_.size() && pending_[pending_first_].command.time == begin) {
-			model.apply_command(pending_[pending_first_].command);
-			++pending_first_;
-		}
-		if (pending_first_ == pending_.size()) {
-			pending_.clear();
-			pending_first_ = 0;
-		}
-		model.begin_interval(begin);
-		const int64_t end = begin + config_.interval_s;
+		apply_commands(model);
+		model.begin_interval(now_);
+		const int64_t end = now_ + config_.interval_s;
 		Event event;
 		while (queue.pop(static_cast<uint32_t>(end), event)) {
 			model.on_event(event);
@@ -121,6 +130,20 @@ Status SimClock::advance_to(int64_t time, EventQueue &queue, Model &model) {
 		model.end_interval(end);
 	}
 	return Status::success();
+}
+
+template <typename Model>
+Status SimClock::advance_to(int64_t time, Model &model) {
+	Status status = check_advance(time);
+	while (status.ok() && now_ < time) {
+		apply_commands(model);
+		const int64_t end = now_ + config_.interval_s;
+		status = model.run_interval(now_, end);
+		if (status.ok()) {
+			now_ = end;
+		}
+	}
+	return status;
 }
 
 } // namespace mesim

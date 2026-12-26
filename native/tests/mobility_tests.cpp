@@ -262,6 +262,7 @@ struct RunMode {
 	uint64_t cache_limit = uint64_t(256) << 20;
 	uint32_t reroute_window = 300;  // окно новых путей (#44): от него и числа потоков выход не зависит
 	unsigned threads = 0;
+	uint32_t chunk = 0;  // порция работы потоков; 0 — обычная
 };
 
 Output run_scene(const Prepared &p, const RunMode &mode) {
@@ -277,6 +278,9 @@ Output run_scene(const Prepared &p, const RunMode &mode) {
 	options.journal_ids = { 2, 13 };
 	options.reroute_window_s = mode.reroute_window;
 	options.threads = mode.threads;
+	if (mode.chunk > 0) {
+		options.resident_chunk = options.cluster_chunk = mode.chunk;
+	}
 	MobilitySim sim;
 	const Status st = sim.init(p.planner, cache, p.scene.fleet, p.scene.seed, p.pop, schedule, options);
 	CHECK(st.ok());
@@ -400,7 +404,10 @@ void test_scene(const std::string &dir, const std::string &name) {
 	// потоков дают тот же выход.
 	for (const RunMode mode : { RunMode{ 1, false, uint64_t(256) << 20, 300, 0 },
 				 RunMode{ 977, true, uint64_t(256) << 20, 1, 4 }, RunMode{ 0, true, 1, 300, 1 },
-				 RunMode{ 0, false, uint64_t(256) << 20, 86400, 3 }, RunMode{ 61, false, uint64_t(256) << 20, 7, 2 } }) {
+				 RunMode{ 0, false, uint64_t(256) << 20, 86400, 3 }, RunMode{ 61, false, uint64_t(256) << 20, 7, 2 },
+				 // Каждый житель и каждая группа остановок — отдельная порция: малая сцена считается потоками (#49).
+				 RunMode{ 0, false, uint64_t(256) << 20, 300, 8, 1 }, RunMode{ 0, true, 1, 1, 3, 1 },
+				 RunMode{ 45, false, uint64_t(256) << 20, 300, 4, 1 } }) {
 		const Output other = run_scene(p, mode);
 		CHECK(other.checkpoints == out.checkpoints);
 		CHECK(other.log == out.log);
@@ -427,7 +434,7 @@ void test_scene(const std::string &dir, const std::string &name) {
 		ClockConfig config;
 		config.interval_s = interval;
 		CHECK(clock.init(config, 0).ok());
-		CHECK(clock.advance_to(p.scene.duration, sim.queue(), sim).ok());
+		CHECK(clock.advance_to(p.scene.duration, sim).ok());
 		CHECK(sim.now() == p.scene.duration && sim.conserved());
 		std::vector<std::string> log;
 		for (const LogRecord &r : sim.log()) {

@@ -137,6 +137,11 @@ public:
 	Status acquire_path(RouteWorkspace &ws, const TripRequest &request, const TripPlan &plan, PathCache &cache,
 			uint32_t &slot) const;
 
+	// Тот же путь поездки деревом, без кеша. false — не восстанавливается.
+	bool rebuild_path(RouteWorkspace &ws, const TripRequest &request, const TripPlan &plan, TransitPath &out) const {
+		return rebuild(ws, request, plan, out);
+	}
+
 	// Новый путь после предела ожидания (#44): житель ждёт на остановке stop куска маршрута
 	// skip_route; для целей to[0..n) (коды концов) в периоде period — одно дерево от остановок не дальше
 	// access_radius_m от stop (подход пешком от неё) без skip_route. Вид — правило выбора без машины:
