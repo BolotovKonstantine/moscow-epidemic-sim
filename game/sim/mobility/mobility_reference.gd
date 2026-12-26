@@ -27,6 +27,9 @@ const KINDS := [HOME, PLACE, OUTSIDE, WALK, CAR, WAIT, RIDE, RETURN]
 
 const OUTBOUND := 0
 const BACK := 1
+const GO := 0
+const SKIP := 1   # эта поездка пропускается
+const NEVER := 2  # житель больше не ездит
 const TO_STOP := 0  # пеший участок до очереди посадки
 const TO_DEST := 1  # последний участок до цели
 
@@ -58,6 +61,8 @@ var heap := MinHeap.new()
 var intervals: Array = []     # [сутки, номер рейса, маршрут, вагон, житель, позиция посадки, выхода, время посадки, выхода]
 var log: Array = []           # [время, житель, событие, подробности...]
 var violations: Array = []    # нарушения инвариантов, найденные по ходу
+# Начинать ли поездку (#114): (житель, OUTBOUND|BACK, время) → GO, SKIP или NEVER; пустой — ездят все.
+var gate := Callable()
 var initializing := true      # при регистрации поездки в момент 0 идут через очередь, а не сразу
 
 
@@ -261,7 +266,7 @@ func _settle(id: int, t: int) -> void:
 		if trip[0] < t or from_home != (loc[id] == HOME):
 			trip_cursor[id] += 1
 			continue
-		if trip[0] == t and not initializing:
+		if trip[0] == now and not initializing:
 			trip_cursor[id] += 1
 			_begin_trip(id, trip[1])
 		else:
@@ -275,6 +280,11 @@ func _plan(id: int) -> Dictionary:
 
 
 func _begin_trip(id: int, which: int) -> void:
+	var decision: int = gate.call(id, which, now) if gate.is_valid() else GO
+	if decision == SKIP:
+		_settle(id, now + 1)
+	if decision != GO:
+		return
 	trip_which[id] = which
 	trip_start[id] = now
 	waited[id] = 0
@@ -503,8 +513,9 @@ func runs_summary() -> Array:
 
 # Полный прогон сцены: контрольные состояния, интервалы присутствия, журнал. chunks — порции
 # продвижения в секундах; разная нарезка не должна менять результат.
-static func run_scene(scene_value: Dictionary, chunks := [], reverse_init := false) -> Dictionary:
+static func run_scene(scene_value: Dictionary, chunks := [], reverse_init := false, gate := Callable()) -> Dictionary:
 	var sim = load("res://sim/mobility/mobility_reference.gd").new(scene_value, reverse_init)
+	sim.gate = gate
 	var checkpoints := []
 	var chunk_i := 0
 	# Снимки на контрольных временах, затем расчёт до конца сценария: журнал и интервалы

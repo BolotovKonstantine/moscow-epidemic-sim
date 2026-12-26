@@ -111,6 +111,8 @@ public:
 
 	size_t persons() const { return state_.size(); }
 	Stage stage(uint32_t id) const { return Stage(state_[id] & 15); }
+	// Стадия в момент t ≥ now(), если до него не случится новых заражений: у заражённых переходы известны.
+	Stage stage_at(uint32_t id, uint32_t t) const;
 	uint32_t health(uint32_t id) const { return state_[id] >> 4; }
 	uint32_t next_change(uint32_t id) const { return next_[id]; }  // kNoEvent — нет
 	uint32_t infectiousness(uint32_t id) const { return params_.infectiousness[state_[id] & 15]; }

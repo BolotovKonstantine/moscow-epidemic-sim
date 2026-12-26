@@ -22,6 +22,7 @@
 #include "mesim/assignment.h"
 #include "mesim/city_data.h"
 #include "mesim/disease.h"
+#include "mesim/illness_trips.h"
 #include "mesim/mobility.h"
 #include "mesim/population.h"
 #include "mesim/route_network.h"
@@ -291,6 +292,7 @@ int main(int argc, char **argv) {
 	}
 	DiseaseSim disease;
 	TransmissionSim transmission;
+	IllnessTrips illness_trips;
 	if (with_disease) {
 		const auto ts = Clock::now();
 		DiseaseSettings settings;
@@ -323,10 +325,14 @@ int main(int argc, char **argv) {
 		for (uint32_t id = every / 2; st.ok() && id < health.size(); id += every) {
 			st = transmission.infect(id, true);
 		}
+		if (st.ok()) {
+			st = illness_trips.init(disease, StayHomeSettings(), session_seed, population.profile.data(), population.persons());
+		}
 		if (!st.ok()) {
 			return fail(st);
 		}
 		sim.set_presence_observer(&transmission);
+		sim.set_trip_gate(&illness_trips);
 		std::printf("  \"disease\": {\"ill_share\": %g, \"seeds\": %llu, \"init_s\": %.2f},\n", ill_share,
 				(unsigned long long)transmission.stats().seeds, seconds_since(ts));
 	}
@@ -419,7 +425,7 @@ int main(int argc, char **argv) {
 				std::printf("%s\"%s\": %llu", k ? ", " : "", presence_kind_name(PresenceKind(k)),
 						(unsigned long long)(x.infections[size_t(k)] - prev_ill.infections[size_t(k)]));
 			}
-			std::printf("}, \"disease_mb\": %.1f, \"transmission_mb\": %.1f}", disease.memory_bytes() / 1e6, transmission.memory_bytes() / 1e6);
+			std::printf("}, \"skipped_trips\": %llu, \"disease_mb\": %.1f, \"transmission_mb\": %.1f}", (unsigned long long)(s.skipped - prev.skipped), disease.memory_bytes() / 1e6, transmission.memory_bytes() / 1e6);
 			prev_ill = x;
 			conserved = conserved && disease.conserved();
 		}

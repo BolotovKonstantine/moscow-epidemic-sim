@@ -24,6 +24,7 @@ func _initialize() -> void:
 		_test_presences(loaded.scene)
 		var out := Reference.run_scene(loaded)
 		_test_infections(loaded, out)
+		_test_trips(loaded, out)
 		_test_independence(loaded.scene)
 		_test_expected(dir, out)
 	print("FAIL: %d" % failures if failures else "OK: все проверки эталона заражения в поездках пройдены")
@@ -62,6 +63,33 @@ func _test_infections(loaded: Dictionary, out: Dictionary) -> void:
 		check(c.counts.values().reduce(func(a, b): return a + b) == loaded.scene.persons.size(), "t=%d: численность" % c.t)
 
 
+# Болезнь меняет поездки (#114): кто и когда не поехал, выводится заново из стадий и журнала решений.
+func _test_trips(loaded: Dictionary, out: Dictionary) -> void:
+	var stage_at := func(id: int, t: int) -> String:
+		var stage := "S"
+		for x in out.transitions:
+			if x[1] == id and x[0] <= t:
+				stage = x[3]
+		return stage
+	var stages := {}
+	for x in out.skipped:
+		var stage: String = stage_at.call(x[1], x[0])
+		stages[stage] = stages.get(stage, 0) + 1
+		check(stage == "D" or (x[2] == 0 and (stage == "V" or (stage == "Is" and loaded.stays[x[1]]))),
+				"поездка %s пропущена в стадии %s" % [x, stage])
+	print("проходов: %d; пропущено поездок по стадиям: %s" % [loaded.rounds, stages])
+	for stage in ["Is", "V", "D"]:
+		check(stages.get(stage, 0) >= 1, "сцена: нет пропущенных поездок в стадии %s" % stage)
+	var worked := false
+	for x in out.transitions:
+		if x[3] == "Is" and not loaded.stays[x[1]]:
+			worked = true
+		if x[3] == "D":
+			for p in loaded.scene.presences[x[1]]:
+				check(p[0] <= x[0] or loaded.scene.groups[p[2]] != "collective", "умерший %d вышел на работу" % x[1])
+	check(worked, "сцена: все с симптомами остались дома")
+
+
 func _test_independence(scene: Dictionary) -> void:
 	var base := JSON.stringify(Disease.run_scene(scene), "", true)
 	check(JSON.stringify(Disease.run_scene(scene, [7001, 1, 90000], true), "", true) == base, "порции меняют результат")
@@ -77,7 +105,7 @@ func _test_independence(scene: Dictionary) -> void:
 
 func _test_expected(dir: String, out: Dictionary) -> void:
 	var parts := []
-	for key in ["checkpoints", "infections", "transitions", "violations"]:
+	for key in ["checkpoints", "departures", "infections", "skipped", "transitions", "violations"]:
 		var lines: Array = out[key].map(func(item): return "    " + JSON.stringify(item, "", true))
 		parts.append("  \"%s\": [\n%s\n  ]" % [key, ",\n".join(lines)])
 	var text := "{\n%s\n}\n" % ",\n".join(parts)

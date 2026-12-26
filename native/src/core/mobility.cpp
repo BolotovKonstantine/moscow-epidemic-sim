@@ -108,6 +108,7 @@ void add_stats(MobilityStats &a, const MobilityStats &b) {
 	a.left_behind += b.left_behind;
 	a.cancelled += b.cancelled;
 	a.cancelled_back += b.cancelled_back;
+	a.skipped += b.skipped;
 	for (int i = 0; i < 16; ++i) {
 		a.cancelled_by_mode[i] += b.cancelled_by_mode[i];
 	}
@@ -573,6 +574,7 @@ void MobilitySim::reset() {
 	waiting_.clear();
 	layout_ = PresenceLayout();
 	observer_ = nullptr;
+	gate_ = nullptr;
 	for (RideBlock &block : blocks_) {
 		block = RideBlock();
 	}
@@ -1095,7 +1097,7 @@ void MobilitySim::settle(Lane &lane, uint32_t id, uint32_t t) {
 	if (trip.kind == TripKind::visit || trip.kind == TripKind::visit_back) {
 		ref_[id] = trip.target;
 	}
-	if (trip.time == t && !initializing_) {
+	if (trip.time == lane.now && !initializing_) {
 		begin_trip(lane, id);
 	} else {
 		schedule_resident(lane, id, trip.time);
@@ -1146,6 +1148,16 @@ void MobilitySim::plan_for(uint32_t id, TripPlan &plan, TripRequest &request) co
 }
 
 void MobilitySim::begin_trip(Lane &lane, uint32_t id) {
+	if (gate_ != nullptr) {
+		const TripDecision decision = gate_->decide(id, kind(id), lane.now);
+		if (decision != TripDecision::go) {
+			++lane.stats.skipped;
+			if (decision == TripDecision::skip) {
+				settle(lane, id, lane.now + 1);
+			}
+			return;
+		}
+	}
 	TripPlan plan;
 	TripRequest request;
 	plan_for(id, plan, request);
