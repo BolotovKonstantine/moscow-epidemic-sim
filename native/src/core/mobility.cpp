@@ -180,7 +180,7 @@ struct alignas(128) MobilitySim::Lane {
 	unsigned index = 0;
 	uint32_t now = 0;                   // время исполняемого события
 	uint32_t cluster = kRouteNone;      // группа остановок; kRouteNone — события жителей
-	bool in_run = false;                // идёт событие рейса: остановить группу до его конца нельзя
+	bool in_run = false;                // идёт событие рейса: выезд без пути прерывает его, а не ждёт отдельно
 	int64_t counts[kWhereabouts] = {};
 	MobilityStats stats;
 	MobilityViolations violations;
@@ -816,9 +816,9 @@ void MobilitySim::run_cluster(Lane &lane, uint32_t cluster) {
 void MobilitySim::run_stop_event(Lane &lane, const StopEvent &e) {
 	const uint32_t id = key_id(e.key);
 	if (e.type == StopEvent::run) {
-		lane.start_event(e.key, e.day, false);
+		lane.start_event(e.key, e.day, e.counted);
 		lane.in_run = true;
-		run_event(lane, e.arg);
+		run_event(lane, e);
 		lane.in_run = false;
 		return;
 	}
@@ -1125,11 +1125,14 @@ void MobilitySim::begin_trip(Lane &lane, uint32_t id) {
 				found.key = key;
 				found.ok = planner_->rebuild_path(lane.workspace(*net_), request, plan, found.path);
 				lane.paths.push_back(std::move(found));
+				next_[id] = lane.now;
+				if (lane.in_run) {
+					return;  // продолжит событие рейса (run_event)
+				}
 				StopEvent e;
 				e.key = event_key(lane.now, id);
 				e.type = StopEvent::begin;
 				lane.blocked.push_back(e);
-				next_[id] = lane.now;
 				return;
 			}
 			if (cache_->ride_count(slot) == 0) {
@@ -1620,10 +1623,36 @@ Status MobilitySim::generate_day(uint32_t day) {
 	return Status::success();
 }
 
-void MobilitySim::run_event(Lane &lane, uint32_t slot) {
+void MobilitySim::run_event(Lane &lane, const StopEvent &event) {
 	const RouteNetwork &net = *net_;
+	const uint32_t slot = event.arg;
 	Run &run = runs_[slot];
-	++lane.stats.run_events;
+	// Вышедший мог сразу начать следующую поездку, пути которой нет в кеше. Тогда событие прерывается на
+	// нём: остальные выходы и посадка ждут вставки пути, иначе он опоздал бы на этот же рейс.
+	auto paused = [&](uint32_t id) {
+		if (next_[id] != lane.now) {
+			dispatch(lane, id);
+			return false;
+		}
+		run.paused = id;
+		run.paused_seq = lane.order_seq;
+		StopEvent rest = event;
+		rest.counted = true;
+		lane.blocked.push_back(rest);
+		return true;
+	};
+	if (run.paused != kRouteNone) {
+		const uint32_t id = run.paused;
+		run.paused = kRouteNone;
+		lane.order_seq = run.paused_seq;
+		next_[id] = kNoEvent;
+		begin_trip(lane, id);
+		if (paused(id)) {
+			return;
+		}
+	} else {
+		++lane.stats.run_events;
+	}
 	const uint32_t r = run.route;
 	const uint32_t k = net.route_first[r] + run.pos;
 	const bool last = k + 1 >= net.route_first[r + 1];
@@ -1678,8 +1707,9 @@ void MobilitySim::run_event(Lane &lane, uint32_t slot) {
 		}
 		ride_ix_[id] = uint8_t(ix + 1);
 		walk(lane, id, walk_after, ix + 1 < rides ? kToStop : kToDest);
-		if (next_[id] != lane.now) {  // иначе ждёт пути
-			dispatch(lane, id);
+		if (paused(id)) {
+			run.onboard.insert(run.onboard.end(), leaving.begin() + std::ptrdiff_t(i + 1), leaving.end());
+			return;
 		}
 	}
 	if (!last) {

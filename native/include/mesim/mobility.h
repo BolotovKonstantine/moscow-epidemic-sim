@@ -329,6 +329,8 @@ private:
 		uint32_t route = 0, day = 0, number = 0, depart = 0, next_time = 0;
 		uint32_t pos = 0;
 		bool active = false;
+		// Событие рейса прервано: этому жителю нужен путь, которого нет в кеше (номер следующей записи журнала).
+		uint32_t paused = kRouteNone, paused_seq = 0;
 		std::vector<Rider> onboard;
 		std::array<uint32_t, 16> wagon_riders{};  // пассажиров вагона за рейс (группа (рейс, вагон))
 	};
@@ -461,7 +463,7 @@ private:
 	void prepare_reroutes(uint32_t begin, uint32_t end);
 	std::vector<const StopTree *> reroute_trees(const std::vector<uint64_t> &keys);
 	Status generate_day(uint32_t day);
-	void run_event(Lane &lane, uint32_t slot);
+	void run_event(Lane &lane, const StopEvent &event);
 
 	Status build_clusters();
 	uint32_t boarding_pos(uint32_t id) const;  // позиция маршрута следующей посадки

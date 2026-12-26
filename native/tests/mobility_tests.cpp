@@ -993,6 +993,89 @@ void test_edge_coverage(const std::string &dir) {
 	CHECK(outside);
 }
 
+// Житель выходит из рейса и сразу начинает обратную поездку на нём же (маршрут A → B → A). Пути обратной
+// поездки может не быть в кеше: он успевает на этот рейс при любом размере кеша.
+void test_trip_in_run_event() {
+	const char *kScene = R"({"schema_version": 2, "name": "mobility_same_run", "seed": 1, "duration_s": 86400,
+		"checkpoints_s": [36000], "params": {"walk_speed_mps": 1.0, "walk_detour": 1.0, "parking_s": 60,
+		"attach_radius_m": 500, "access_radius_m": 1000, "access_stops_max": 8, "transfer_radius_m": 250,
+		"cell_size_m": 250, "board_penalty_s": 180, "max_wait_s": 1800, "walk_only_max_s": 2400,
+		"walk_fallback_max_s": 4800, "demand_load_bp": 0}, "periods": [{"name": "all", "start_s": 0}],
+		"modes": {"bus": {"speed_kmh": 36, "capacity": 100, "wagons": 2, "headway_s": [600], "min_headway_s": 60}},
+		"road_nodes": [[0, 0], [6000, 0]],
+		"road_edges": [{"from": 0, "to": 1, "length_m": 6000, "speed_kmh": 36, "oneway": false}],
+		"buildings": [[0, 0], [6000, 0]],
+		"stops": [{"x": 0, "y": 0, "outside": false}, {"x": 6000, "y": 0, "outside": false}], "stop_areas": [],
+		"routes": [{"mode": "bus", "stops": [0, 1, 0]}], "gateways": [], "residents": [)";
+	std::string text = kScene;
+	const uint32_t persons = 12;
+	for (uint32_t i = 0; i < persons; ++i) {
+		text += std::string(i ? "," : "") + "{\"home\": 0, \"profile\": \"other\", \"place\": {\"building\": 1}, \"arrive_by_s\": " +
+				num(32400 + i * 100) + ", \"leave_at_s\": 64800}";
+	}
+	text += "]}";
+	const std::string path = (std::filesystem::temp_directory_path() / "mesim-mobility-same-run.json").string();
+	{
+		std::FILE *f = std::fopen(path.c_str(), "wb");
+		CHECK(f != nullptr);
+		if (f == nullptr) {
+			return;
+		}
+		std::fwrite(text.data(), 1, text.size(), f);
+		std::fclose(f);
+	}
+	Prepared p;
+	const bool ok = prepare(path, p);
+	std::filesystem::remove(path);
+	CHECK(ok);
+	if (!ok) {
+		return;
+	}
+	auto run = [&](PathCache &cache, std::vector<LogRecord> &log) {
+		FixedSchedule schedule(p.pop, p.arrive_by.data(), p.leave_at.data(), p.scene.duration);
+		MobilityOptions options;
+		options.horizon = p.scene.duration;
+		options.log_all = true;
+		options.keep_intervals = true;
+		MobilitySim sim;
+		CHECK(sim.init(p.planner, cache, p.scene.fleet, p.scene.seed, p.pop, schedule, options).ok());
+		CHECK(sim.advance_to(p.scene.duration).ok());
+		CHECK(sim.violation_count() == 0 && sim.conserved());
+		log = sim.log();
+		return std::make_pair(sim.state_hash(), sim.stats());
+	};
+	// Уход с места — в момент прибытия туда; у приехавших раньше arrive_by уход остаётся вечерним.
+	std::vector<LogRecord> log;
+	PathCache filled, empty, tight(1);
+	run(filled, log);
+	std::vector<uint32_t> leave(persons, kRouteNone);
+	for (const LogRecord &r : log) {
+		if (r.event == LogEvent::arrive && leave[r.id] == kRouteNone && r.time >= p.arrive_by[r.id]) {
+			p.leave_at[r.id] = leave[r.id] = r.time;
+		}
+	}
+	std::vector<LogRecord> warm;
+	const auto a = run(filled, warm);
+	CHECK(a.second.path_rebuilds == 0);
+	uint32_t same_run = 0;
+	for (const LogRecord &r : warm) {
+		same_run += r.event == LogEvent::board && r.time == leave[r.id];
+	}
+	CHECK(same_run >= 2);
+	for (PathCache *cache : { &empty, &tight }) {
+		std::vector<LogRecord> other;
+		const auto b = run(*cache, other);
+		CHECK(a.first == b.first);
+		CHECK(a.second.run_events == b.second.run_events && a.second.resident_events == b.second.resident_events &&
+				a.second.boardings == b.second.boardings && a.second.trips == b.second.trips);
+		CHECK(b.second.path_rebuilds > 0);
+		CHECK(warm.size() == other.size());
+		for (size_t i = 0; i < std::min(warm.size(), other.size()); ++i) {
+			CHECK(log_json(p.scene, warm[i]) == log_json(p.scene, other[i]));
+		}
+	}
+}
+
 int main(int argc, char **argv) {
 	if (argc < 2) {
 		std::fprintf(stderr, "использование: mesim_mobility_tests <tests/scenarios>\n");
@@ -1014,6 +1097,7 @@ int main(int argc, char **argv) {
 	test_independent_groups(dir, "mobility_mini");
 	test_independent_groups(dir, "mobility_reroute");
 	test_edge_coverage(dir);
+	test_trip_in_run_event();
 	std::printf("%s: %d проверок, %d ошибок\n", g_failures ? "FAIL" : "OK", g_checks, g_failures);
 	return g_failures ? 1 : 0;
 }
