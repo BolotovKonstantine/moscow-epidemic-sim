@@ -18,6 +18,7 @@ namespace {
 
 constexpr uint32_t kShards = 64;
 constexpr uint32_t kHot = 0x80000000u;  // бит времени группы: в этом окне меняется заразность
+constexpr size_t kVisitorNode = 48;       // узел дерева заразных посетителей, оценка
 constexpr double kRiskSpan = 31.0;      // риск между проверками; int32 остатка вмещает 32
 
 Status bad(const char *what) {
@@ -82,15 +83,11 @@ void TransmissionSim::apply(Shard &s, Group &g, const Change &c) const {
 	if (c.sources == 0 || layout_.kind(c.group) != PresenceKind::visit) {
 		return;
 	}
-	// Смена стадии заразного на заразную список не меняет, её отличает present == 0 и запись уже в нём.
-	const auto it = std::find_if(s.visitors.begin(), s.visitors.end(),
-			[&c](const Visitor &v) { return v.id == c.id && v.group == c.group; });
-	const bool stays = c.present > 0 || (c.present == 0 && disease_->infectiousness(c.id) > 0);
-	if (stays && it == s.visitors.end()) {
-		s.visitors.push_back({ c.group, c.id });
-	} else if (!stays && it != s.visitors.end()) {
-		*it = s.visitors.back();
-		s.visitors.pop_back();
+	// Смена стадии (present == 0) оставляет в списке того, кто и теперь заразен.
+	if (c.present > 0 || (c.present == 0 && disease_->infectiousness(c.id) > 0)) {
+		s.visitors.insert({ c.group, c.id });
+	} else {
+		s.visitors.erase({ c.group, c.id });
 	}
 }
 
@@ -568,9 +565,9 @@ void TransmissionSim::resolve(Found &f, std::vector<uint32_t> &members) const {
 	std::vector<std::pair<uint32_t, int32_t>> parts = std::move(undone);
 	members.clear();
 	if (!view_->members(f.group, members)) {
-		for (const Visitor &v : s.visitors) {
-			if (v.group == f.group && view_->present_group(v.id) == f.group) {
-				members.push_back(v.id);
+		for (auto it = s.visitors.lower_bound({ f.group, 0 }); it != s.visitors.end() && it->first == f.group; ++it) {
+			if (view_->present_group(it->second) == f.group) {
+				members.push_back(it->second);
 			}
 		}
 	}
@@ -713,7 +710,7 @@ std::vector<InfectionRecord> TransmissionSim::log() const {
 uint64_t TransmissionSim::memory_bytes() const {
 	uint64_t bytes = groups_.capacity() * sizeof(Group) + persons_ * sizeof(uint32_t) + marks_.capacity() * sizeof(uint64_t);
 	for (const Shard &s : shards_) {
-		bytes += s.history.capacity() * sizeof(Past) + s.visitors.capacity() * sizeof(Visitor) + s.passages.capacity() * sizeof(Passage);
+		bytes += s.history.capacity() * sizeof(Past) + s.visitors.size() * kVisitorNode + s.passages.capacity() * sizeof(Passage);
 	}
 	for (const Lane &lane : lanes_) {
 		for (const auto &b : lane.bins) {

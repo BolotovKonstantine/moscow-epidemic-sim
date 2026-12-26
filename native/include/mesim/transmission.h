@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <set>
+#include <utility>
 #include <vector>
 
 #include "mesim/disease.h"
@@ -97,13 +99,10 @@ private:
 		bool enter = false;
 		uint64_t gain = 0;
 	};
-	struct Visitor {  // заразный в здании посещения
-		uint32_t group = 0, id = 0;
-	};
 	struct Shard {
 		std::vector<Past> history;
 		uint32_t base = 1;  // номер первой записи history
-		std::vector<Visitor> visitors;
+		std::set<std::pair<uint32_t, uint32_t>> visitors;  // (здание посещения, заразный в нём)
 		std::vector<Passage> passages;
 	};
 	struct Found {  // риск жителя дошёл до порога
