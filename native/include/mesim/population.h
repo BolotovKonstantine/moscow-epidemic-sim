@@ -86,7 +86,7 @@ struct PopulationParams {
 	int age_bands[kAgeBands] = { 0, 7, 18, 30, 45, 60, 75 };  // нижние границы возрастных полос профиля
 	double socio_p[kSocioLevels] = { 0.2, 0.45, 0.25, 0.1 };
 	double car_household[kTerritories] = { 0.45, 0.6 };  // доступ семьи к автомобилю: Москва, пояс
-	double car_mode_if_available = 0.6;  // взрослый из семьи с автомобилем ездит на нём
+	double car_mode_if_available = 0.85;  // взрослый из семьи с автомобилем ездит на нём (#69; было 0,6)
 	double contact_p[kAgeBands][kContactLevels] = {
 		{ 0.2, 0.5, 0.3 }, { 0.1, 0.4, 0.5 }, { 0.15, 0.45, 0.4 }, { 0.25, 0.5, 0.25 },
 		{ 0.3, 0.5, 0.2 }, { 0.4, 0.45, 0.15 }, { 0.55, 0.4, 0.05 },

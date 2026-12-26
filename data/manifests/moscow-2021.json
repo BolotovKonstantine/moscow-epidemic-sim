@@ -1,7 +1,7 @@
 {
   "config_version": 3,
   "package_id": "moscow-2021",
-  "package_version": "0.8.0",
+  "package_version": "0.9.0",
   "description": "Москва и пояс 30 км от внешнего края МКАД: здания, функции, население по зданиям и зонам, дорожный и транспортный граф. Срез данных около 2020–2021 годов (OSM на 1 января 2021, сетка населения GHS-POP эпохи 2020).",
   "sources": {
     "osm": "osm-geofabrik-cfd-20210101",
@@ -107,17 +107,17 @@
       }
     },
     "mobility": {
-      "note": "Параметры поездок (#35, принято автором 14 октября 2026; перенесены из benchmarks/mobility/params.json в #36). Скорость пешехода — transfer_walk_speed_mps. Калибровка — #43/#44: интервал маршрута по спросу (#44, решение автора 19 октября 2026) — не чаще min_headway_minutes вида, загрузка провозной способности периода — demand_load_factor.",
+      "note": "Параметры поездок (#35, принято автором 14 октября 2026; перенесены из benchmarks/mobility/params.json в #36). Скорость пешехода — transfer_walk_speed_mps. Калибровка — #43/#44: интервал маршрута по спросу (#44, решение автора 19 октября 2026) — не чаще min_headway_minutes вида, загрузка провозной способности периода — demand_load_factor; вместимость автобуса, маршрутки и электрички (#69, решение автора 25 декабря 2026) — средняя с учётом давки и машин большего класса, игровая настройка.",
       "car_speed_kmh": {"service": 12, "pedestrian": 0, "residential": 20, "tertiary": 28, "secondary": 33, "primary": 38, "trunk": 50, "motorway": 70},
       "transit_speed_kmh": {"bus": 16, "share_taxi": 20, "trolleybus": 15, "tram": 16, "light_rail": 25, "monorail": 20, "train": 45, "subway": 38},
       "vehicle_capacity": {
-        "bus":        {"capacity": 90,   "wagons": 1},
-        "share_taxi": {"capacity": 15,   "wagons": 1},
+        "bus":        {"capacity": 135,  "wagons": 1},
+        "share_taxi": {"capacity": 40,   "wagons": 1},
         "trolleybus": {"capacity": 90,   "wagons": 1},
         "tram":       {"capacity": 180,  "wagons": 1},
         "light_rail": {"capacity": 250,  "wagons": 2},
         "monorail":   {"capacity": 200,  "wagons": 4},
-        "train":      {"capacity": 1500, "wagons": 10},
+        "train":      {"capacity": 2000, "wagons": 10},
         "subway":     {"capacity": 1600, "wagons": 8}
       },
       "car_park_s": 180,

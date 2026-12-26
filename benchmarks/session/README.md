@@ -9,7 +9,7 @@ benchmarks/session/run.sh [каталог пакета] [сценарий] [ка
 godot --headless --path game --script ../benchmarks/session/transfer_bench.gd -- [--package=<каталог>] [--store=<каталог>] [--hour=8]
 ```
 
-По умолчанию — `data/packages/moscow-2021-0.8.0`, сценарий `game/scenarios/test_week.json` (seed 20261013, с понедельника), хранилище `data/processed/session-store` (вне Git), все ядра, 8:00. `run.sh` собирает release-сборку чистого ядра через CMake и печатает устройство, ОС, коммит, отчёт в JSON и вывод `/usr/bin/time -l`. Код возврата 1 — снимок изменил хеш состояния, итоги не равны населению или есть нарушения движения. `transfer_bench.gd` использует библиотеку, которую загружает запущенный Godot: у редактора это `template_debug`, поэтому числа передачи ориентировочные.
+По умолчанию — `data/packages/moscow-2021-0.9.0`, сценарий `game/scenarios/test_week.json` (seed 20261013, с понедельника), хранилище `data/processed/session-store` (вне Git), все ядра, 8:00. `run.sh` собирает release-сборку чистого ядра через CMake и печатает устройство, ОС, коммит, отчёт в JSON и вывод `/usr/bin/time -l`. Код возврата 1 — снимок изменил хеш состояния, итоги не равны населению или есть нарушения движения. `transfer_bench.gd` использует библиотеку, которую загружает запущенный Godot: у редактора это `template_debug`, поэтому числа передачи ориентировочные.
 
 Приложение с тем же хранилищем (`godot --path game -- --session --session-store=../data/processed/session-store`) читает места и планы с диска, а не считает их заново.
 

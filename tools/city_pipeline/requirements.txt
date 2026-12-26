@@ -1,13 +1,13 @@
 affine==3.0.1
 attrs==26.1.0
-certifi==2026.7.22
+certifi==2026.11.20
 charset-normalizer==3.5.2
-click==8.5.0
-idna==3.20
+click==8.5.1
+idna==3.22
 jsonschema==4.26.0
 jsonschema-specifications==2025.9.1
-numpy==2.5.3
-osmium==4.3.1
+numpy==2.5.5
+osmium==4.4.0
 pyparsing==3.3.3
 pyproj==3.8.0
 rasterio==1.5.2
@@ -15,5 +15,5 @@ referencing==0.37.0
 requests==2.34.2
 rpds-py==2026.9.1
 scipy==1.18.1
-shapely==2.1.2
+shapely==2.2.0
 urllib3==2.8.0

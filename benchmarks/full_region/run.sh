@@ -8,7 +8,8 @@
 #   NO_EXPORT=1 PART=app benchmarks/full_region/run.sh      # без повторного экспорта
 #   WINDOW=1600x1000 PART=app benchmarks/full_region/run.sh # окно в физических пикселях вместо развёрнутого
 #
-# Пакет — PACKAGE (по умолчанию data/packages/moscow-2021-0.8.0), сценарий — game/scenarios/test_week.json,
+# Пакет — PACKAGE (по умолчанию data/packages/moscow-2021-0.9.0), сценарий ядра и приложения — SCENARIO
+# (по умолчанию game/scenarios/test_week.json),
 # хранилище мест и планов — STORE (data/processed/session-store, вне Git; первый запуск без него считает
 # места и планы ~40 мин). Результаты — build/bench/full_region/<время>/ (вне Git): core-<n>.json и .csv
 # (ряд интервалов), app-<n>.json, app-headless.json, вывод /usr/bin/time -l, summary.json и summary.md.
@@ -18,18 +19,21 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 PART=${PART:-all}
 RUNS=${RUNS:-2}
 DAYS=${DAYS:-0}
-PACKAGE=${PACKAGE:-$ROOT/data/packages/moscow-2021-0.8.0}
+PACKAGE=${PACKAGE:-$ROOT/data/packages/moscow-2021-0.9.0}
 SCENARIO=${SCENARIO:-$ROOT/game/scenarios/test_week.json}
 STORE=${STORE:-$ROOT/data/processed/session-store}
 ROUTE="$ROOT/benchmarks/full_region/route.json"
 APP="$ROOT/build/exports/macos-release/MoscowEpidemicSim.app"
 BIN="$APP/Contents/MacOS/Moscow Epidemic Sim"
 STAMP="$APP.commit.json"
-PYTHON=${PYTHON:-/opt/homebrew/bin/python3.14}
+# Homebrew: Apple Silicon, затем Intel. Проверка сразу — чтобы не потерять сводку после полуторачасового прогона.
+[ -n "${PYTHON:-}" ] || for PYTHON in /opt/homebrew/bin/python3.14 /usr/local/bin/python3.14; do [ ! -x "$PYTHON" ] || break; done
+command -v "$PYTHON" >/dev/null || { echo "Нет Python: $PYTHON (задайте PYTHON=<путь к 3.14>)" >&2; exit 1; }
 GODOT=${GODOT:-godot}
 OUT=${OUT:-$ROOT/build/bench/full_region/$(date -u +%Y%m%dT%H%M%SZ)}
 
 mkdir -p "$OUT"
+OUT=$(cd "$OUT" && pwd)   # абсолютный: путь к копии сценария попадает в маршрут приложения
 # Память машины до замера: при нехватке (своп) сессия на ~3 ГБ упирается в подкачку, и числа недействительны.
 { sysctl vm.swapusage; memory_pressure | tail -1; } >"$OUT/memory-before.txt" 2>&1 || true
 cp "$SCENARIO" "$OUT/scenario.json"
@@ -65,7 +69,15 @@ if [ "$PART" = all ] || [ "$PART" = app ]; then
 		exit 1
 	fi
 	cp "$STAMP" "$OUT/app.commit.json"
-	cp "$ROUTE" "$OUT/route.json"
+	# Приложение берёт сценарий из маршрута: в копии он — тот же файл, что у ядра (SCENARIO), а не из экспорта.
+	"$PYTHON" -I -c 'import json, sys
+source, target, scenario = sys.argv[1:]
+with open(source, encoding="utf-8") as file:
+    route = json.load(file)
+route["session"]["scenario"] = scenario
+with open(target, "w", encoding="utf-8") as file:
+    json.dump(route, file, ensure_ascii=False, indent=2)
+    file.write("\n")' "$ROUTE" "$OUT/route.json" "$OUT/scenario.json"
 	MAP_DIR="$PACKAGE/map"
 	i=1
 	while [ "$i" -le "$RUNS" ]; do
