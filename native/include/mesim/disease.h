@@ -1,0 +1,147 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+#include "mesim/buffer.h"
+#include "mesim/status.h"
+
+// Состояние болезни каждого жителя и переходы между стадиями (#112, docs/infection.md): течение
+// разыгрывается от (житель, номер розыгрыша), поэтому план переходов не хранится — следующий переход
+// вычисляется при текущем. Кого и когда заразить, решает расчёт групп присутствия (#113); медицина и
+// стадия H — #117. На сцене tests/scenarios/infection_mini переходы совпадают с эталоном #111.
+
+namespace mesim {
+
+class MinuteWheel;
+class WorkerPool;
+
+enum class Stage : uint8_t { S, E, Ip, Ia, Is, V, H, R, D, count };
+constexpr int kStages = static_cast<int>(Stage::count);
+const char *stage_name(Stage stage);
+// Переход разрешён моделью (docs/model.md#состояния-болезни).
+bool stage_transition_allowed(Stage from, Stage to);
+
+constexpr int kDurationQuantiles = 11;  // 0, 10, …, 100 %
+constexpr int kHealthProfilesMax = 16;
+constexpr uint32_t kDiseaseUnit = 1024;  // заразность и восприимчивость 1,0
+
+enum class CourseDuration : uint8_t { latent, presymptomatic, asymptomatic, symptomatic, to_severe, severe, count };
+constexpr int kCourseDurations = static_cast<int>(CourseDuration::count);
+
+// Настройки болезни в единицах сценария — game_setting.
+struct DiseaseSettings {
+	std::array<std::array<double, kDurationQuantiles>, kCourseDurations> durations_h{};
+	std::array<double, kStages> infectiousness{};  // 0..4; ненулевая только у Ip, Ia, Is, V
+	struct Health {
+		double susceptibility = 1.0;  // 0..4
+		double p_symptomatic = 0.0;
+		double p_severe = 0.0;  // среди заболевших с симптомами
+		double p_death = 0.0;   // среди тяжёлых
+	};
+	std::vector<Health> health;  // 1..kHealthProfilesMax
+};
+
+// То же в целых единицах ядра.
+struct DiseaseParams {
+	std::array<std::array<uint32_t, kDurationQuantiles>, kCourseDurations> duration_s{};
+	std::array<uint16_t, kStages> infectiousness{};
+	struct Health {
+		uint32_t susceptibility = kDiseaseUnit;
+		uint64_t symptomatic = 0, severe = 0, death = 0;  // пороги ⌊P·2³²⌋
+	};
+	std::array<Health, kHealthProfilesMax> health{};
+	uint32_t health_count = 0;
+};
+
+// Проверка диапазонов и перевод; min_latent_s — период проверки порога заражения (#113): латентный
+// период не может быть короче.
+Status make_disease_params(const DiseaseSettings &settings, uint32_t min_latent_s, DiseaseParams &out);
+
+// Личный порог риска −ln((r + 1) / 2³²) в единицах 2⁻²⁶, целыми числами; не меньше 1.
+uint32_t infection_risk_limit(uint32_t r);
+uint32_t infection_risk_limit(uint64_t transmission_key, uint32_t id);
+
+// Стадия после stage: ветки течения не зависят от времени. У S, R, D и H (до #117) — та же стадия.
+Stage next_stage(const DiseaseParams &params, uint64_t course_key, uint32_t id, uint32_t health, Stage stage);
+
+struct StageChange {
+	Stage to = Stage::S;
+	uint32_t time = 0xFFFFFFFFu;  // kNoEvent — переходов больше нет
+};
+
+// Следующий переход жителя, вошедшего в стадию stage в момент t. Чистая функция.
+StageChange next_stage_change(const DiseaseParams &params, uint64_t course_key, uint32_t id, uint32_t health,
+		Stage stage, uint32_t t);
+
+struct StageRecord {
+	uint32_t time = 0, id = 0;
+	Stage from = Stage::S, to = Stage::S;
+};
+
+struct DiseaseOptions {
+	unsigned threads = 0;  // 0 — по числу ядер; результат от числа потоков не зависит
+	bool log_all = false;  // все переходы (малые сцены)
+};
+
+class DiseaseSim {
+public:
+	DiseaseSim();
+	~DiseaseSim();
+	DiseaseSim(const DiseaseSim &) = delete;
+	DiseaseSim &operator=(const DiseaseSim &) = delete;
+
+	// health — номер профиля каждого из persons жителей; копируется.
+	Status init(const DiseaseParams &params, uint64_t seed, const uint8_t *health, size_t persons,
+			const DiseaseOptions &options);
+
+	// Заразить восприимчивого в момент t ≤ now(): S → E, а с without_latent (нулевой пациент) сразу
+	// и E → Ip. Заражение находится при проверке позже момента t, но до конца латентного периода.
+	// invalid_state — житель не в S или его следующий переход уже должен был случиться.
+	Status infect(uint32_t id, uint32_t t, bool without_latent = false);
+
+	uint32_t now() const { return now_; }
+	// Исполнить переходы со временем строго меньше t (t ≥ now()).
+	Status advance_to(uint32_t t);
+
+	size_t persons() const { return state_.size(); }
+	Stage stage(uint32_t id) const { return Stage(state_[id] & 15); }
+	uint32_t health(uint32_t id) const { return state_[id] >> 4; }
+	uint32_t next_change(uint32_t id) const { return next_[id]; }  // kNoEvent — нет
+	uint32_t infectiousness(uint32_t id) const { return params_.infectiousness[state_[id] & 15]; }
+	const std::array<uint64_t, kStages> &counts() const { return counts_; }
+	uint64_t transitions() const { return transitions_; }
+	bool conserved() const;  // счётчики стадий сходятся с жителями
+	std::vector<StageRecord> log() const;  // по (время, житель, стадия)
+	uint64_t memory_bytes() const;
+	uint64_t state_hash() const;  // не зависит от числа потоков и порций
+
+private:
+	struct alignas(128) Lane {
+		std::array<int64_t, kStages> delta{};
+		uint64_t transitions = 0;
+		std::vector<StageRecord> log;
+	};
+	DiseaseParams params_;
+	DiseaseOptions options_;
+	uint64_t course_key_ = 0;
+	uint32_t now_ = 0;
+	Buffer<uint8_t> state_;   // стадия | профиль здоровья << 4
+	Buffer<uint32_t> next_;   // время следующего перехода
+	std::array<uint64_t, kStages> counts_{};
+	uint64_t transitions_ = 0;
+	std::vector<Lane> lanes_;
+	std::unique_ptr<MinuteWheel> wheel_;
+	std::unique_ptr<WorkerPool> pool_;
+	std::vector<uint32_t> due_;
+
+	// Время у переходов одного жителя растёт, поэтому next_ — это и время текущей записи в колесе.
+	void enter(Lane &lane, uint32_t id, Stage to, uint32_t t);
+	void run_until(unsigned lane, uint32_t id, uint32_t end);
+	void collect();
+};
+
+} // namespace mesim
