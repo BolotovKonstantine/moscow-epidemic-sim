@@ -30,6 +30,7 @@ struct TransmissionOptions {
 	uint32_t sweep_s = 3600;            // проверка порога у присутствующих; кратно минуте, не длиннее суток
 	size_t history_limit = size_t(4) << 20;  // записей истории, после которых проверка идёт раньше срока
 	bool log_all = false;               // все заражения (малые сцены)
+	uint32_t watch = kNoSource;         // в журнал — заражение этого жителя и все, где источник он
 };
 
 struct InfectionRecord {

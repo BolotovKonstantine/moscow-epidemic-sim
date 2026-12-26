@@ -96,6 +96,7 @@ Dictionary selected_dict(const mesim::SelectedPerson &p) {
 	Dictionary d;
 	d["id"] = int64_t(p.id);
 	d["age"] = int64_t(p.age);
+	d["stage"] = String(mesim::stage_name(mesim::Stage(p.stage)));
 	d["role"] = String(mesim::role_name(mesim::Role(p.role)));
 	d["flags"] = int64_t(p.flags);
 	d["profile"] = int64_t(p.profile);
@@ -599,6 +600,43 @@ void SimSession::set_snapshot_period_ms(int period_ms) {
 	snapshot_period_ms_ = uint32_t(std::clamp(period_ms, 0, 60000));
 }
 
+namespace {
+
+// Болезнь в снимке (#115): истинные числа и журнал нулевого пациента.
+void add_disease(const mesim::Snapshot &s, Dictionary &out) {
+	Dictionary stages, infections;
+	for (int k = 0; k < mesim::kStages; ++k) {
+		stages[String(mesim::stage_name(mesim::Stage(k)))] = int64_t(s.stages[k]);
+	}
+	for (int k = 0; k < mesim::kPresenceKinds; ++k) {
+		infections[String(mesim::presence_kind_name(mesim::PresenceKind(k)))] = int64_t(s.infections[k]);
+	}
+	out["stages"] = stages;
+	out["infections"] = infections;
+	out["patient_zero"] = int64_t(s.patient_zero);
+	Array course, infected;
+	for (const mesim::StageRecord &r : s.patient_stages) {
+		Dictionary d;
+		d["time"] = int64_t(r.time);
+		d["stage"] = String(mesim::stage_name(r.to));
+		course.push_back(d);
+	}
+	for (const mesim::InfectionRecord &r : s.patient_infected) {
+		if (r.source != s.patient_zero) {
+			continue;  // запись о нём самом: источника нет
+		}
+		Dictionary d;
+		d["time"] = int64_t(r.time);
+		d["id"] = int64_t(r.id);
+		d["kind"] = String(mesim::presence_kind_name(r.place.kind));
+		infected.push_back(d);
+	}
+	out["patient_stages"] = course;
+	out["patient_infected"] = infected;
+}
+
+} // namespace
+
 Dictionary SimSession::get_snapshot(bool force) {
 	Dictionary out;
 	int index = -1;
@@ -662,6 +700,10 @@ Dictionary SimSession::get_snapshot(bool force) {
 	out["journals"] = int64_t(s.journals);
 	out["journal_refused"] = int64_t(s.journal_refused);
 	out["journal_limit"] = int64_t(mesim::kMaxJournalIds);
+	out["has_disease"] = s.has_disease;
+	if (s.has_disease) {
+		add_disease(s, out);
+	}
 	if (s.has_hash) {
 		out["state_hash"] = hex64(s.state_hash);
 	}

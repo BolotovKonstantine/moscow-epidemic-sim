@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -7,9 +8,12 @@
 #include <string>
 #include <vector>
 
+#include "mesim/disease.h"
+#include "mesim/illness_trips.h"
 #include "mesim/mobility.h"
 #include "mesim/sim_clock.h"
 #include "mesim/status.h"
+#include "mesim/transmission.h"
 
 // Сессия ядра (#45, docs/sim-core.md#интерфейс-ядра): сценарий, подготовка всего региона из пакета
 // (жители, места, расписания, регулярные поездки — с диска, если уже посчитаны), продвижение часами
@@ -19,9 +23,26 @@
 namespace mesim {
 
 // Сценарий — JSON с версией схемы (docs/sim-core.md#сценарий). Значения — game_setting.
-constexpr uint32_t kScenarioSchemaVersion = 1;
+constexpr uint32_t kScenarioSchemaVersion = 2;  // 1 — без болезни, читается по-прежнему
 constexpr size_t kMaxScenarioBytes = 1 << 20;
 constexpr size_t kMaxJournalIds = 64;
+
+// Нулевой пациент (#115): конкретный житель — по ID или розыгрышем среди подходящих.
+struct PatientZero {
+	bool without_latent = false;  // начальная стадия Ip вместо E
+	bool by_id = true;
+	uint32_t id = 0;
+	uint8_t min_age = 0, max_age = kMaxAge;  // розыгрыш: возраст включительно
+	bool regular_trips = false;              // розыгрыш: только с регулярными поездками
+};
+
+// Вымышленная болезнь сценария; все числа — game_setting.
+struct DiseaseScenario {
+	DiseaseSettings settings;  // health — по кодам kHealthLevels
+	std::array<double, kPresenceKinds> contact_rate_per_h{};
+	StayHomeSettings stay_home;
+	PatientZero patient;
+};
 
 struct ScenarioConfig {
 	std::string name;
@@ -31,6 +52,8 @@ struct ScenarioConfig {
 	ClockConfig clock;
 	uint32_t days = 7;            // длительность: поездки и рейсы только раньше days суток
 	std::vector<uint32_t> journal_ids;  // полный журнал этих жителей (до kMaxJournalIds)
+	bool has_disease = false;           // без болезни — только движение
+	DiseaseScenario disease;
 };
 
 // Строгий разбор: неизвестные поля, неверные типы и значения вне диапазона — format_error с сообщением.
@@ -75,6 +98,7 @@ struct SnapshotRequest {
 // с номером куска, внешний вход «gateway:<номер>».
 struct SelectedPerson {
 	uint32_t id = 0;
+	uint8_t stage = 0;            // Stage: истинная стадия
 	uint8_t age = 0, role = 0, flags = 0;
 	uint16_t profile = 0;
 	uint32_t household = 0, home = 0;
@@ -134,6 +158,13 @@ struct Snapshot {
 	std::vector<SelectedPerson> selected;  // в порядке запроса; ID вне населения пропускаются
 	uint32_t journals = 0;            // журналов ведётся
 	uint64_t journal_refused = 0;     // включений журнала сверх предела
+	// Болезнь — истинные числа, не наблюдения мэра (#118). Без болезни в сценарии has_disease == false.
+	bool has_disease = false;
+	uint64_t stages[kStages] = {};             // сумма равна persons
+	uint64_t infections[kPresenceKinds] = {};  // заражений с начала по виду группы, без нулевого пациента
+	uint32_t patient_zero = kNoSource;
+	std::vector<StageRecord> patient_stages;        // все его переходы
+	std::vector<InfectionRecord> patient_infected;  // кого заразил он; первая запись — он сам
 	bool has_hash = false;
 	uint64_t state_hash = 0;
 	uint64_t fill_usec = 0;  // время заполнения (замер, на состояние не влияет)
@@ -153,6 +184,7 @@ struct SessionMemory {
 	uint64_t event_queue = 0;      // очередь событий
 	uint64_t runs_queues = 0;      // рейсы, очереди на остановках, журналы
 	uint64_t path_cache = 0;       // общий кеш путей
+	uint64_t disease = 0;          // стадии, риск групп, решения о поездках
 	uint64_t snapshot_index = 0;   // точки привязки и внешние ID для снимков
 	uint64_t total = 0;
 };
@@ -189,6 +221,8 @@ public:
 	bool conserved() const;
 	uint64_t violation_count() const;
 	const MobilitySim &mobility() const;
+	const DiseaseSim &disease() const;  // без болезни в сценарии — пустой
+	uint32_t patient_zero() const;      // kNoSource — болезни нет
 	uint64_t memory_bytes() const;
 	SessionMemory memory_parts() const;
 

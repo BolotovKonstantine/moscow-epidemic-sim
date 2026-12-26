@@ -2,7 +2,7 @@
 
 Как ядро считает передачу вымышленной инфекции между конкретными жителями и ход болезни у каждого. Общая модель — [model.md](model.md), группы поездок — [mobility.md](mobility.md#группы-совместного-присутствия). Медицина, изоляция и госпитализация — отдельное решение ([#110](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/110)).
 
-**Статус.** 26 декабря 2026 года автор выбрал расчёт точно по событиям при условии, что он не ухудшит производительность ([#109](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/109)). Остальные правила этого документа автор принял в тот же день. Они проверены эталоном на GDScript ([#111](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/111)). Стадии, переходы и течение есть в ядре ([#112](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/112), `native/include/mesim/disease.h`) и совпадают с эталоном. Риск по группам в настоящих поездках считает `native/include/mesim/transmission.h` ([#113](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/113)), заражения тоже совпадают с эталоном. Болезнь меняет поездки ([#114](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/114), [ниже](#болезнь-и-поездки)). В игровой сессии болезни ещё нет ([#115](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/115)).
+**Статус.** 26 декабря 2026 года автор выбрал расчёт точно по событиям при условии, что он не ухудшит производительность ([#109](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/109)). Остальные правила этого документа автор принял в тот же день. Они проверены эталоном на GDScript ([#111](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/111)). Стадии, переходы и течение есть в ядре ([#112](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/112), `native/include/mesim/disease.h`) и совпадают с эталоном. Риск по группам в настоящих поездках считает `native/include/mesim/transmission.h` ([#113](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/113)), заражения тоже совпадают с эталоном. Болезнь меняет поездки ([#114](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/114), [ниже](#болезнь-и-поездки)). Болезнь и нулевого пациента задаёт [сценарий](sim-core.md#сценарий), сессия считает их вместе с движением ([#115](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/115)).
 
 ## Где люди заражаются
 
@@ -84,7 +84,7 @@
 | `V` (и `H` до #117) | Не едет | Едет |
 | `D` | Не едет | Не едет |
 
-- **Решение при симптомах** разыгрывается один раз на всю болезнь: `P = склонность соблюдать меры × возможность по ресурсам семьи`. Числа — `game_setting`, не статистика и не выбор автора: их меняют калибровка #120 и сценарий #115.
+- **Решение при симптомах** разыгрывается один раз на всю болезнь: `P = склонность соблюдать меры × возможность по ресурсам семьи`. Числа — `game_setting`, не статистика и не выбор автора: их задаёт [сценарий](sim-core.md#сценарий), калибровка — #120.
 
 | Поведение | беспечное | среднее | осторожное | строгое |
 | --- | --- | --- | --- | --- |

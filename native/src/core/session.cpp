@@ -15,7 +15,9 @@
 #include "mesim/session_trips.h"
 #include "mesim/trip_planner.h"
 #include "mesim/version.h"
+#include "mesim/rng.h"
 #include "parallel.h"
+#include "scenario_disease.h"
 
 // Сессия ядра (#45): та же цепочка подготовки, что у замера benchmarks/schedules (#43, #44), но с
 // параметрами из сценария, ходом подготовки и отменой, затем часы сессии и снимки только для чтения.
@@ -60,7 +62,7 @@ Status parse_scenario(const std::string &text, ScenarioConfig &out) {
 		return scenario_error("ожидается объект");
 	}
 	static const char *const kKnown[] = { "format", "schema_version", "name", "package", "seed", "start_weekday",
-		"interval_s", "days", "journal_ids" };
+		"interval_s", "days", "journal_ids", "disease" };
 	for (const auto &member : root.members) {
 		if (std::find_if(std::begin(kKnown), std::end(kKnown), [&](const char *k) { return member.first == k; }) ==
 				std::end(kKnown)) {
@@ -75,8 +77,8 @@ Status parse_scenario(const std::string &text, ScenarioConfig &out) {
 	if (schema == nullptr || !schema->is_integer()) {
 		return scenario_error("нет schema_version");
 	}
-	if (!schema->unsigned_in(kScenarioSchemaVersion, kScenarioSchemaVersion)) {
-		return Status::error(StatusCode::version_mismatch, "Сценарий: версия схемы не поддерживается (ожидается " +
+	if (!schema->unsigned_in(1, kScenarioSchemaVersion)) {
+		return Status::error(StatusCode::version_mismatch, "Сценарий: версия схемы не поддерживается (ожидается 1–" +
 						std::to_string(kScenarioSchemaVersion) + ")");
 	}
 	if (const json::Value *name = root.get("name")) {
@@ -142,6 +144,13 @@ Status parse_scenario(const std::string &text, ScenarioConfig &out) {
 			out.journal_ids.push_back(uint32_t(id.magnitude));
 		}
 	}
+	if (const json::Value *disease = root.get("disease")) {
+		if (schema->magnitude < 2) {
+			return scenario_error("disease — с версии схемы 2");
+		}
+		out.has_disease = true;
+		return parse_disease(*disease, out.disease);
+	}
 	return Status::success();
 }
 
@@ -185,6 +194,7 @@ uint64_t Snapshot::memory_bytes() const {
 	uint64_t b = sizeof(Snapshot);
 	b += (tile_present.capacity() + tile_moving.capacity()) * sizeof(uint32_t);
 	b += point_xy.capacity() * sizeof(float) + point_id.capacity() * sizeof(uint32_t) + point_where.capacity();
+	b += patient_stages.capacity() * sizeof(StageRecord) + patient_infected.capacity() * sizeof(InfectionRecord);
 	for (const SelectedPerson &p : selected) {
 		b += sizeof(SelectedPerson) + p.journal.capacity() * sizeof(LogRecord) +
 				p.trip.geometry.points.capacity() * sizeof(RoutePoint) + p.trip.geometry.legs.capacity() * sizeof(TripLeg) +
@@ -211,6 +221,11 @@ struct Session::State {
 	TemplateSchedule schedule;
 	std::unique_ptr<PathCache> cache;
 	MobilitySim sim;
+	// Болезнь считается в пуле потоков движения, поэтому уничтожается раньше него.
+	DiseaseSim disease;
+	IllnessTrips illness;
+	TransmissionSim transmission;
+	uint32_t patient = kNoSource;
 	SimClock clock;
 	unsigned threads = 0;
 	// Точки привязки для снимков: метры плоскости и клетка сетки участков 2 км.
@@ -262,6 +277,8 @@ struct Session::State {
 																					: kRouteNone;
 	}
 	void build_grid();
+	Status choose_patient();
+	Status start_disease();
 };
 
 void Session::State::build_grid() {
@@ -299,6 +316,73 @@ void Session::State::build_grid() {
 	};
 	fill(net.endpoint_pos, endpoint_xy, endpoint_tile);
 	fill(net.stop_pos, stop_xy, stop_tile);
+}
+
+// Нулевой пациент: ID сценария или один розыгрыш среди подходящих по возрасту и поездкам.
+Status Session::State::choose_patient() {
+	const PatientZero &p = scenario.disease.patient;
+	const uint32_t n = uint32_t(population.persons());
+	if (p.by_id) {
+		if (p.id >= n) {
+			return scenario_error("disease.patient_zero.id: нет жителя " + std::to_string(p.id) + " (жителей " + std::to_string(n) + ")");
+		}
+		patient = p.id;
+		return Status::success();
+	}
+	auto fits = [&](uint32_t id) {
+		return population.age[id] >= p.min_age && population.age[id] <= p.max_age &&
+				(!p.regular_trips || has_regular_trips(trips.pop, id));
+	};
+	uint32_t count = 0;
+	for (uint32_t id = 0; id < n; ++id) {
+		count += fits(id);
+	}
+	if (count == 0) {
+		return scenario_error("disease.patient_zero.draw: подходящих жителей нет");
+	}
+	RngDraws draws(rng_stream_key(scenario.seed, RngStream::patient_zero), 0, 0, 0);
+	uint32_t left = uint32_t(draws.below(count));
+	for (uint32_t id = 0; id < n; ++id) {
+		if (fits(id) && left-- == 0) {
+			patient = id;
+			break;
+		}
+	}
+	return Status::success();
+}
+
+Status Session::State::start_disease() {
+	const DiseaseScenario &d = scenario.disease;
+	TransmissionOptions transmission_options;
+	transmission_options.rate_per_h = d.contact_rate_per_h;
+	transmission_options.watch = patient;
+	DiseaseParams params;
+	Status st = make_disease_params(d.settings, transmission_options.sweep_s, params);
+	const size_t n = population.persons();
+	if (st.ok()) {
+		std::vector<uint8_t> health(n);
+		for (size_t id = 0; id < n; ++id) {
+			health[id] = decode_profile(population.profile[id]).health;
+		}
+		DiseaseOptions options;
+		options.keep_changes = true;
+		options.pool = &sim.workers();
+		st = disease.init(params, scenario.seed, health.data(), n, options);
+	}
+	if (st.ok()) {
+		st = illness.init(disease, d.stay_home, scenario.seed, population.profile.data(), n);
+	}
+	if (st.ok()) {
+		st = transmission.init(sim, disease, params, scenario.seed, sim.workers(), transmission_options);
+	}
+	if (st.ok()) {
+		st = transmission.infect(patient, d.patient.without_latent);
+	}
+	if (st.ok()) {
+		sim.set_presence_observer(&transmission);
+		sim.set_trip_gate(&illness);
+	}
+	return st;
 }
 
 Session::Session() = default;
@@ -562,11 +646,26 @@ Status Session::create(const std::string &package_dir, const ScenarioConfig &sce
 	mo.horizon = horizon;
 	mo.journal_ids = scenario.journal_ids;
 	mo.journal_limit = uint32_t(kMaxJournalIds);
+	if (scenario.has_disease) {
+		st = s->choose_patient();
+		if (!st.ok()) {
+			return fail(st);
+		}
+		// Журнал нулевого пациента — сверх предела остальных.
+		mo.journal_ids.push_back(s->patient);
+		++mo.journal_limit;
+		mo.presence = PresenceGroups{ s->population.household.data(), s->population.household_first.data(),
+			uint32_t(s->population.households()), s->places.person_group.data(), s->places.group_first.data(),
+			s->places.group_members.data(), uint32_t(s->places.groups()) };
+	}
 	mo.threads = options.threads;
 	mo.reroute_window_s = options.reroute_window_s;
 	st = s->sim.init(s->planner, *s->cache, s->fleet, scenario.seed, s->trips.pop, s->schedule, mo);
 	if (st.ok()) {
 		st = s->clock.init(scenario.clock, 0);
+	}
+	if (st.ok() && scenario.has_disease) {
+		st = s->start_disease();
 	}
 	if (!st.ok()) {
 		return fail(st);
@@ -633,16 +732,32 @@ Status Session::advance_to(int64_t time) {
 }
 
 bool Session::conserved() const {
-	return s_ && s_->sim.conserved();
+	if (!s_ || !s_->sim.conserved()) {
+		return false;
+	}
+	uint64_t total = 0;
+	for (uint64_t count : s_->disease.counts()) {
+		total += count;
+	}
+	return !s_->scenario.has_disease || total == persons();
 }
 
 uint64_t Session::violation_count() const {
-	return s_ ? s_->sim.violation_count() : 0;
+	return s_ ? s_->sim.violation_count() + s_->transmission.stats().violations : 0;
 }
 
 const MobilitySim &Session::mobility() const {
 	static const MobilitySim empty;
 	return s_ ? s_->sim : empty;
+}
+
+const DiseaseSim &Session::disease() const {
+	static const DiseaseSim empty;
+	return s_ ? s_->disease : empty;
+}
+
+uint32_t Session::patient_zero() const {
+	return s_ ? s_->patient : kNoSource;
 }
 
 uint64_t Session::state_hash() const {
@@ -651,6 +766,9 @@ uint64_t Session::state_hash() const {
 	}
 	// Движение (места, события, рейсы, очереди), очередь событий и часы.
 	uint64_t h = s_->sim.state_hash() ^ (s_->sim.event_hash() * 0x9E3779B97F4A7C15ull);
+	if (s_->scenario.has_disease) {
+		h ^= s_->disease.state_hash() * 0xD6E8FEB86659FD93ull;
+	}
 	return h ^ (uint64_t(s_->clock.now()) * 0xC2B2AE3D27D4EB4Full);
 }
 
@@ -674,12 +792,15 @@ SessionMemory Session::memory_parts() const {
 	m.event_queue = s.sim.event_bytes();
 	m.runs_queues = s.sim.memory_bytes() - m.residents - m.event_queue;
 	m.path_cache = s.cache ? s.cache->allocated_bytes() : 0;
+	if (s.scenario.has_disease) {
+		m.disease = s.disease.memory_bytes() + s.transmission.memory_bytes() + s.illness.memory_bytes();
+	}
 	m.snapshot_index = (s.endpoint_xy.capacity() + s.stop_xy.capacity()) * sizeof(float) +
 			(s.endpoint_tile.capacity() + s.stop_tile.capacity()) * sizeof(uint32_t) +
 			(s.building_osm.capacity() + s.stop_osm.capacity() + s.route_osm.capacity()) * sizeof(uint64_t) +
 			s.route_piece.capacity() * sizeof(uint16_t);
 	m.total = m.population + m.network + m.car_ch + m.places + m.visits + m.trips + m.residents + m.event_queue +
-			m.runs_queues + m.path_cache + m.snapshot_index;
+			m.runs_queues + m.path_cache + m.disease + m.snapshot_index;
 	return m;
 }
 
@@ -701,6 +822,12 @@ void Session::fill_snapshot(const SnapshotRequest &request, Snapshot &out) const
 	out.selected.clear();
 	out.journals = 0;
 	out.journal_refused = 0;
+	out.has_disease = false;
+	std::fill(std::begin(out.stages), std::end(out.stages), 0);
+	std::fill(std::begin(out.infections), std::end(out.infections), 0);
+	out.patient_zero = kNoSource;
+	out.patient_stages.clear();
+	out.patient_infected.clear();
 	out.has_hash = false;
 	out.state_hash = 0;
 	if (!s_) {
@@ -714,6 +841,15 @@ void Session::fill_snapshot(const SnapshotRequest &request, Snapshot &out) const
 	out.weekday = weekday(s.clock.config(), out.time);
 	for (int w = 0; w < kWhereabouts; ++w) {
 		out.counts[w] = sim.counts()[w];
+	}
+	if (s.scenario.has_disease) {
+		out.has_disease = true;
+		std::copy(s.disease.counts().begin(), s.disease.counts().end(), out.stages);
+		const auto &infections = s.transmission.stats().infections;
+		std::copy(infections.begin(), infections.end(), out.infections);
+		out.patient_zero = s.patient;
+		out.patient_stages = s.disease.course(s.patient, 0, s.scenario.disease.patient.without_latent);
+		out.patient_infected = s.transmission.log();
 	}
 	out.tile_x0 = s.tile_x0;
 	out.tile_y0 = s.tile_y0;
@@ -803,6 +939,7 @@ void Session::fill_snapshot(const SnapshotRequest &request, Snapshot &out) const
 		}
 		SelectedPerson p;
 		p.id = id;
+		p.stage = s.scenario.has_disease ? uint8_t(s.disease.stage(id)) : 0;
 		p.age = s.population.age[id];
 		p.role = s.population.role[id];
 		p.flags = s.population.flags[id];
@@ -846,7 +983,7 @@ void Session::fill_snapshot(const SnapshotRequest &request, Snapshot &out) const
 		}
 		const uint32_t since = sim.journal_since(id);
 		p.journaled = since != kNoEvent;
-		p.journal_pinned = std::find(journal_ids.begin(), journal_ids.end(), id) != journal_ids.end();
+		p.journal_pinned = id == s.patient || std::find(journal_ids.begin(), journal_ids.end(), id) != journal_ids.end();
 		if (p.journaled) {
 			p.journal_since = since;
 			p.journal = sim.journal(id);
