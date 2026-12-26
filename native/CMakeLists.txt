@@ -76,6 +76,10 @@ add_executable(mesim_event_queue ../benchmarks/event_queue/event_queue.cpp)
 target_compile_options(mesim_event_queue PRIVATE ${MESIM_FLAGS})
 target_link_libraries(mesim_event_queue PRIVATE mesim_core)
 
+add_executable(mesim_disease_bench ../benchmarks/disease_contacts/disease_contacts.cpp)
+target_compile_options(mesim_disease_bench PRIVATE ${MESIM_FLAGS})
+target_link_libraries(mesim_disease_bench PRIVATE mesim_core)
+
 add_executable(mesim_route_bench ../benchmarks/routes/route_bench.cpp)
 target_compile_options(mesim_route_bench PRIVATE ${MESIM_FLAGS})
 target_link_libraries(mesim_route_bench PRIVATE mesim_core)
