@@ -96,6 +96,28 @@
 
 Болезнь, нулевой пациент и медицина относятся к этапу 4; меры и кордоны — к этапу 5; полное сохранение и завершённая партия — к последующим игровым этапам. Подробные реальные рейсы и пробки — после MVP. Пробный iOS #18 остаётся отложенным; Windows и эталонные ПК/iPhone требуют отдельных решений о устройствах и сборках. Финальные сезон и длительность партии остаются открытыми: тестовая неделя движения их не выбирает. Измерения этапа 3 на Mac не подтверждают готовность Windows/iOS.
 
+## План этапа 4
+
+План составлен 26 декабря 2026 года. Общая задача — [#123](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/123), milestone — [«4. Болезнь и медицина»](https://github.com/BolotovKonstantine/moscow-epidemic-sim/milestone/5). Приёмка этапа 3 ([#49](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/49)) идёт отдельно.
+
+| Issue | Отдельно проверяемый результат | Зависимости |
+| --- | --- | --- |
+| [#109](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/109) | Согласовать модель заражения и течения болезни | Решение автора |
+| [#110](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/110) | Согласовать модель медицины и наблюдения | #109, решение автора |
+| [#111](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/111) | Создать эталон заражения на малых сценах | #109 |
+| [#112](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/112) | Добавить состояния болезни и переходы в ядро C++ | #109, #111 |
+| [#113](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/113) | Считать риск заражения по группам присутствия всего региона | #112 |
+| [#114](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/114) | Менять поездки жителей из-за болезни | #113 |
+| [#115](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/115) | Задать болезнь и нулевого пациента в сценарии | #112 |
+| [#116](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/116) | Реализовать обращение, поликлинику и диагностику | #110, #114 |
+| [#117](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/117) | Реализовать госпитализацию и исходы | #110, #116 |
+| [#118](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/118) | Показать мэру выявленные случаи и отдельно истинные ряды | #116 |
+| [#119](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/119) | Показать болезнь на карте и в карточке жителя | #113, #115 |
+| [#120](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/120) | Откалибровать распространение в полном регионе | #113, #114, #115 |
+| [#122](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/122) | Проверить инварианты болезни, замерить регион и принять этап 4 | Остальные задачи |
+
+Меры мэра — этап 5, игровые свойства болезни и автоматические противники — этап 6.
+
 ## CI и безопасность технической основы
 
 Автоматизация входит в этап 0: на PR и push в main запускаются Python unit-тесты (с этапа 1 — включая сборку синтетического мини-города), полная проверка синтетического пакета, CodeQL Python/Actions и проверка новых зависимостей; с этапа 3 (#37) — ещё тесты чистого C++ ядра без godot-cpp, с #48 — в них сквозные инварианты движения, а Godot для Linux без нативной библиотеки прогоняет эталоны `game/sim` и тесты карты на синтетических участках. Все автоматические задания используют Ubuntu; расписаний Actions нет. Сборка и дымовой тест macOS (с тестами сессии и независимости расчёта от камеры, FPS и слоёв) запускаются вручную через CI (`run_macos=true`), CodeQL C++ — через `Native security (manual)`. Это сокращает число тяжёлых прогонов; каждый PR автоматически не проверяет сборку GDExtension. Стандартные runners, включая macOS, бесплатны для публичного репозитория.
