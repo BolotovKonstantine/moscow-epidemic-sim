@@ -563,6 +563,10 @@ void test_tree_against_heap() {
 				}
 			}
 			search.run(seeds, 0, run % 4 == 1 ? nullptr : &targets, penalty, skip);
+			StopTree tree;  // сжатое дерево отвечает так же
+			if (run % 4 == 1) {
+				search.save(0, true, tree);
+			}
 
 			std::vector<uint64_t> cost(2 * size_t(S) + net.pos_count(), ~uint64_t(0)), time(cost.size(), 0);
 			std::vector<uint32_t> pred(cost.size(), kRouteNone);
@@ -609,7 +613,7 @@ void test_tree_against_heap() {
 			}
 			for (uint32_t x : targets) {
 				const uint32_t end = S + x;
-				if (search.reached(x) != (cost[end] != ~uint64_t(0))) {
+				if (search.reached(x) != (cost[end] != ~uint64_t(0)) || (run % 4 == 1 && tree.reached(x) != search.reached(x))) {
 					++bad;
 					continue;
 				}
@@ -618,8 +622,17 @@ void test_tree_against_heap() {
 				}
 				++compared;
 				TransitPath path;
-				search.extract(x, path);
+				const bool fits = search.extract(x, path);
 				bool same = search.alight_cost(x) == cost[end] && search.alight_time(x) == time[end];
+				if (run % 4 == 1) {
+					TransitPath packed;
+					same = same && tree.reached(x) && tree.alight_cost(x) == cost[end] && tree.extract(x, packed) == fits &&
+							packed.start_stop == path.start_stop && packed.core_s == path.core_s && packed.rides.size() == path.rides.size();
+					for (size_t i = 0; same && i < path.rides.size(); ++i) {
+						const TransitRide &p = path.rides[i], &q = packed.rides[i];
+						same = p.route == q.route && p.board == q.board && p.alight == q.alight && p.walk_after_s == q.walk_after_s;
+					}
+				}
 				// Те же посадки и выходы, что в цепочке предков: от конца к началу.
 				uint32_t v = end;
 				for (size_t i = path.rides.size(); same && i > 0; --i) {

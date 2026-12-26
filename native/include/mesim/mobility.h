@@ -209,6 +209,9 @@ struct MobilityOptions {
 	// потоках: одно дерево на (позиция очереди, период). Результат от окна и числа потоков не зависит —
 	// путь зависит только от остановки, маршрута, периода и цели; без готового — тот же расчёт на месте.
 	uint32_t reroute_window_s = 300;
+	// Деревья новых путей хранятся по (позиция очереди, период): в следующих окнах ждут у тех же
+	// остановок. Предел памяти — за недавно нужными; на результат не влияет.
+	uint64_t reroute_tree_bytes = uint64_t(160) << 20;
 	unsigned threads = 0;  // 0 — по числу ядер
 	// Порции работы потоков внутри окна: события жителей и группы остановок. На результат не влияют;
 	// тесты берут 1, чтобы малые сцены тоже считались в нескольких потоках.
@@ -228,7 +231,7 @@ struct MobilityStats {
 	uint64_t returned = 0;
 	uint64_t rerouted = 0;        // новый путь после предела ожидания (#44): всего
 	uint64_t rerouted_walk = 0;   // из них пешком
-	uint64_t reroute_trees = 0;   // деревьев новых путей (заранее и на месте)
+	uint64_t reroute_trees = 0;   // построено деревьев новых путей (заранее и на месте)
 	uint64_t reroute_ready = 0;   // взято готовых, посчитанных заранее
 	double reroute_s = 0.0;       // время расчёта новых путей заранее (замер, на результат не влияет)
 	uint64_t intervals = 0;
@@ -369,6 +372,13 @@ private:
 	MobilityOptions options_;
 	uint64_t transit_key_ = 0;
 	std::vector<Reroute> ready_;  // по возрастанию ID
+	struct KeptTree {  // дерево нового пути для (позиция очереди, период)
+		uint64_t key = 0;
+		uint32_t used = 0;  // последнее окно, где дерево понадобилось
+		std::unique_ptr<StopTree> tree;
+	};
+	std::vector<KeptTree> trees_;  // по возрастанию ключа
+	uint32_t tree_window_ = 0;
 
 	// Расчёт окна в нескольких потоках (docs/sim-core.md#движение-в-нескольких-потоках).
 	std::unique_ptr<WorkerPool> pool_;
@@ -449,6 +459,7 @@ private:
 
 	// Новые пути ждущих, чей предел ожидания в [begin, end), заранее (#44).
 	void prepare_reroutes(uint32_t begin, uint32_t end);
+	std::vector<const StopTree *> reroute_trees(const std::vector<uint64_t> &keys);
 	Status generate_day(uint32_t day);
 	void run_event(Lane &lane, uint32_t slot);
 

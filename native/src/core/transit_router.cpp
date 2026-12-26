@@ -259,6 +259,69 @@ bool TransitSearch::extract(uint32_t end_stop, TransitPath &out) const {
 	return fits;
 }
 
+void TransitSearch::save(uint32_t period, bool seeded, StopTree &out) const {
+	const RouteNetwork &net = *net_;
+	const uint32_t S = net.stop_count();
+	out.net_ = net_;
+	out.period_ = period;
+	out.seeded_ = seeded;
+	out.stops_.assign(S, StopTree::Stop());
+	out.boarded_.assign((size_t(net.pos_count()) + 63) / 64, 0);
+	for (uint32_t v : touched_) {
+		const Label &l = label_[v];
+		if (v < S) {
+			out.stops_[v].from = l.pred == kRouteNone ? kRouteNone : l.pred - S;
+		} else if (v < 2 * S) {
+			out.stops_[v - S].cost = l.cost;
+			out.stops_[v - S].alight = l.pred - 2 * S;
+		} else if (l.pred < S) {
+			const uint32_t k = v - 2 * S;
+			out.boarded_[k / 64] |= uint64_t(1) << (k % 64);
+		}
+	}
+}
+
+bool StopTree::extract(uint32_t end_stop, TransitPath &out) const {
+	const RouteNetwork &net = *net_;
+	out.rides.clear();
+	bool fits = true;
+	uint64_t total = 0;
+	uint32_t walk_after = 0;
+	uint32_t stop = end_stop;
+	while (true) {
+		// От выхода назад до посадки, затем к выходу прежней поездки или к началу пути.
+		const uint32_t alight = stops_[stop].alight;
+		const uint32_t r = net.pos_route[alight];
+		uint32_t k = alight;
+		while (((boarded_[k / 64] >> (k % 64)) & 1) == 0) {
+			--k;
+			total += net.pos_ride_s[k];
+		}
+		--k;
+		total += net.pos_ride_s[k] + net.route_headway(r, period_) / 2;
+		fits = fits && walk_after <= 0xFFFF && out.rides.size() < 255;
+		out.rides.push_back(TransitRide{ r, uint8_t(net.pos_index[k]), uint8_t(net.pos_index[alight]),
+				uint16_t(std::min<uint32_t>(walk_after, 0xFFFF)) });
+		const uint32_t board = net.pos_stop[k];
+		const uint32_t from = stops_[board].from;
+		if (from == kRouteNone) {
+			out.start_stop = board;
+			break;
+		}
+		walk_after = 0;
+		if (from != board) {
+			const auto first = net.transfer_to.begin() + std::ptrdiff_t(net.transfer_first[from]);
+			const auto last = net.transfer_to.begin() + std::ptrdiff_t(net.transfer_first[from + 1]);
+			walk_after = net.transfer_s[size_t(std::lower_bound(first, last, board) - net.transfer_to.begin())];
+		}
+		total += walk_after;
+		stop = from;
+	}
+	std::reverse(out.rides.begin(), out.rides.end());
+	out.core_s = uint32_t(total);
+	return fits && total <= 7 * 86400;
+}
+
 // ---------- Ключи ----------
 
 bool PathKey::operator<(const PathKey &o) const {

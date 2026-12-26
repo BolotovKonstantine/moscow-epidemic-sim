@@ -46,6 +46,33 @@ void transit_seeds(const RouteNetwork &net, const RoutePoint &from, double radiu
 // ближайших (расстояние, номер).
 void transit_end_stops(const RouteNetwork &net, const RoutePoint &to, std::vector<std::pair<uint32_t, double>> &out);
 
+// Готовое полное дерево в сжатом виде — чтобы брать из него новые пути ещё раз (#49), без поиска: у
+// остановки — стоимость выхода и последний шаг пути, у позиции маршрута — сел ли здесь или едет дальше.
+// Ответы те же, что у TransitSearch сразу после поиска без целей.
+class StopTree {
+public:
+	bool reached(uint32_t stop) const { return stops_[stop].cost != kUnreached; }
+	uint64_t alight_cost(uint32_t stop) const { return stops_[stop].cost; }
+	bool extract(uint32_t end_stop, TransitPath &out) const;
+	bool seeded() const { return seeded_; }  // были ли остановки в затравке
+	uint64_t memory_bytes() const { return bytes(stops_.size(), boarded_.size() * 64); }
+	static uint64_t bytes(size_t stops, size_t positions) { return stops * sizeof(Stop) + (positions + 63) / 64 * 8; }
+
+private:
+	friend class TransitSearch;
+	static constexpr uint32_t kUnreached = ~uint32_t(0);
+	struct Stop {
+		uint32_t cost = kUnreached;   // выход на остановке
+		uint32_t alight = 0;          // позиция маршрута, на которой вышел
+		uint32_t from = kRouteNone;   // остановка выхода, с которой пришёл к посадке; kRouteNone — начало пути
+	};
+	const RouteNetwork *net_ = nullptr;
+	uint32_t period_ = 0;
+	bool seeded_ = false;
+	std::vector<Stop> stops_;
+	std::vector<uint64_t> boarded_;  // бит позиции k: сел на позиции k − 1, а не приехал с неё
+};
+
 // Дерево по графу остановок; буферы на поток.
 class TransitSearch {
 public:
@@ -68,6 +95,8 @@ public:
 	// (пересадка длиннее 65 535 с); тогда он отклоняется, а не обрезается.
 	bool extract(uint32_t end_stop, TransitPath &out) const;
 	uint64_t settled() const { return settled_; }
+	// Сохранить дерево последнего поиска; он должен быть без целей.
+	void save(uint32_t period, bool seeded, StopTree &out) const;
 
 private:
 	// Стоимость и время — u32: пути длиннее 136 лет не бывает, метка с такой стоимостью не ставится.

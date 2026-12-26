@@ -137,7 +137,8 @@ TripPlanner::Car TripPlanner::car_trip(CarQuery &q, const TripRequest &r) const 
 	return c;
 }
 
-bool TripPlanner::path_from_tree(RouteWorkspace &ws, const RoutePoint &to, uint32_t &end_stop, uint32_t &egress_s,
+template <typename Tree>
+bool TripPlanner::path_from_tree(const Tree &tree, RouteWorkspace &ws, const RoutePoint &to, uint32_t &end_stop, uint32_t &egress_s,
 		uint8_t &reasons) const {
 	transit_end_stops(*net_, to, ws.ends);
 	if (ws.ends.empty()) {
@@ -147,11 +148,11 @@ bool TripPlanner::path_from_tree(RouteWorkspace &ws, const RoutePoint &to, uint3
 	uint64_t best = 0;
 	end_stop = kRouteNone;
 	for (const auto &[stop, d] : ws.ends) {
-		if (!ws.transit.reached(stop)) {
+		if (!tree.reached(stop)) {
 			continue;
 		}
 		const uint32_t egress = route_walk_s(net_->params, d);
-		const uint64_t total = ws.transit.alight_cost(stop) + egress;
+		const uint64_t total = tree.alight_cost(stop) + egress;
 		if (end_stop == kRouteNone || total < best || (total == best && stop < end_stop)) {
 			best = total;
 			end_stop = stop;
@@ -226,13 +227,13 @@ TripPlan TripPlanner::plan_one(RouteWorkspace &ws, const TripRequest &r) const {
 		ws.targets.clear();
 		add_targets(ws, net, dest);
 		ws.transit.run(ws.seeds, r.period, &ws.targets, crowd_row(r.period));
-		ok = path_from_tree(ws, dest, end_stop, egress, reasons) && ws.transit.extract(end_stop, path);
+		ok = path_from_tree(ws.transit, ws, dest, end_stop, egress, reasons) && ws.transit.extract(end_stop, path);
 		if (ok && route_distance(origin, net.stop_pos[path.start_stop]) > net.params.access_radius_m) {
 			tree = TransitTree::origin;
 			reasons |= trip_origin_tree;
 			transit_seeds(net, origin, net.params.access_radius_m, ws.seeds);
 			ws.transit.run(ws.seeds, r.period, &ws.targets, crowd_row(r.period));
-			ok = path_from_tree(ws, dest, end_stop, egress, reasons) && ws.transit.extract(end_stop, path);
+			ok = path_from_tree(ws.transit, ws, dest, end_stop, egress, reasons) && ws.transit.extract(end_stop, path);
 		}
 	}
 	if (!ok && end_stop != kRouteNone) {
@@ -249,8 +250,7 @@ TripPlan TripPlanner::plan_one(RouteWorkspace &ws, const TripRequest &r) const {
 void TripPlanner::reroute(RouteWorkspace &ws, uint32_t stop, uint32_t skip_route, uint8_t period, const uint32_t *to,
 		size_t n, TripPlan *plans, TransitPath *paths) const {
 	const RouteNetwork &net = *net_;
-	const RoutePoint &from = net.stop_pos[stop];
-	transit_seeds(net, from, net.params.access_radius_m, ws.seeds);
+	transit_seeds(net, net.stop_pos[stop], net.params.access_radius_m, ws.seeds);
 	ws.targets.clear();
 	if (!ws.seeds.empty()) {
 		for (size_t i = 0; i < n; ++i) {
@@ -260,6 +260,27 @@ void TripPlanner::reroute(RouteWorkspace &ws, uint32_t stop, uint32_t skip_route
 			ws.transit.run(ws.seeds, period, &ws.targets, crowd_row(period), skip_route);
 		}
 	}
+	reroute_plans(ws.transit, !ws.seeds.empty(), ws, stop, period, to, n, plans, paths);
+}
+
+void TripPlanner::reroute_tree(RouteWorkspace &ws, uint32_t stop, uint32_t skip_route, uint8_t period, StopTree &out) const {
+	const RouteNetwork &net = *net_;
+	transit_seeds(net, net.stop_pos[stop], net.params.access_radius_m, ws.seeds);
+	ws.transit.run(ws.seeds, period, nullptr, crowd_row(period), skip_route);
+	ws.transit.save(period, !ws.seeds.empty(), out);
+}
+
+void TripPlanner::reroute(RouteWorkspace &ws, const StopTree &tree, uint32_t stop, uint8_t period, const uint32_t *to,
+		size_t n, TripPlan *plans, TransitPath *paths) const {
+	reroute_plans(tree, tree.seeded(), ws, stop, period, to, n, plans, paths);
+}
+
+// Планы новых путей от остановки stop по готовому дереву.
+template <typename Tree>
+void TripPlanner::reroute_plans(const Tree &tree, bool seeded, RouteWorkspace &ws, uint32_t stop, uint8_t period,
+		const uint32_t *to, size_t n, TripPlan *plans, TransitPath *paths) const {
+	const RouteNetwork &net = *net_;
+	const RoutePoint &from = net.stop_pos[stop];
 	for (size_t i = 0; i < n; ++i) {
 		const RoutePoint &dest = net.endpoint_pos[to[i]];
 		TransitPath &path = paths[i];
@@ -267,11 +288,11 @@ void TripPlanner::reroute(RouteWorkspace &ws, uint32_t stop, uint32_t skip_route
 		uint8_t reasons = 0;
 		uint32_t end_stop = kRouteNone, egress = 0, access = 0, total = 0;
 		bool ok = false;
-		if (ws.seeds.empty()) {
+		if (!seeded) {
 			reasons |= trip_no_access_stop;
 		} else {
 			// Без целей дерево не строилось: path_from_tree тогда отвечает «нет остановки у цели».
-			ok = path_from_tree(ws, dest, end_stop, egress, reasons) && ws.transit.extract(end_stop, path);
+			ok = path_from_tree(tree, ws, dest, end_stop, egress, reasons) && tree.extract(end_stop, path);
 			if (!ok && end_stop != kRouteNone) {
 				reasons |= trip_transit_unreachable;  // путь не помещается в запись
 			}
@@ -434,7 +455,7 @@ Status TripPlanner::plan(const TripRequest *requests, size_t n, TripPlan *out, P
 				bool ok = false;
 				if (!seeded) {
 					reasons |= trip_no_access_stop;
-				} else if (path_from_tree(s, net.endpoint_pos[r.to], end_stop, egress, reasons)) {
+				} else if (path_from_tree(s.transit, s, net.endpoint_pos[r.to], end_stop, egress, reasons)) {
 					memo = memo_path(s, end_stop);
 					path = &s.memo[memo];
 					ok = path->start_stop != kRouteNone;
@@ -504,7 +525,7 @@ Status TripPlanner::plan(const TripRequest *requests, size_t n, TripPlan *out, P
 				const TripRequest &r = requests[i];
 				uint8_t reasons = trip_origin_tree;
 				uint32_t end_stop = kRouteNone, egress = 0, memo = kRouteNone;
-				bool ok = path_from_tree(s, net.endpoint_pos[r.to], end_stop, egress, reasons);
+				bool ok = path_from_tree(s.transit, s, net.endpoint_pos[r.to], end_stop, egress, reasons);
 				if (ok) {
 					memo = memo_path(s, end_stop);
 					if (s.memo[memo].start_stop == kRouteNone) {

@@ -151,6 +151,12 @@ public:
 	void reroute(RouteWorkspace &ws, uint32_t stop, uint32_t skip_route, uint8_t period, const uint32_t *to, size_t n,
 			TripPlan *plans, TransitPath *paths) const;
 
+	// То же двумя шагами: полное дерево от остановки stop сохраняется и служит любым целям, пока не
+	// меняется штраф загрузки (set_crowding). Планы и пути — те же, что у reroute по целям.
+	void reroute_tree(RouteWorkspace &ws, uint32_t stop, uint32_t skip_route, uint8_t period, StopTree &out) const;
+	void reroute(RouteWorkspace &ws, const StopTree &tree, uint32_t stop, uint8_t period, const uint32_t *to, size_t n,
+			TripPlan *plans, TransitPath *paths) const;
+
 	// Штраф загрузки перегонов для выбора пути транспорта (учёт загрузки, docs/mobility.md): по
 	// периоду × позиции маршрута, пустой — без штрафа. Меняет пути, поэтому кеш, заполненный при
 	// другом штрафе, нужно очистить; восстановление вытесненных путей идёт с текущим штрафом.
@@ -182,8 +188,12 @@ private:
 	};
 	Car car_trip(CarQuery &q, const TripRequest &r) const;
 	// Путь от дерева: лучшая конечная остановка цели по стоимости + отходу.
-	bool path_from_tree(RouteWorkspace &ws, const RoutePoint &to, uint32_t &end_stop, uint32_t &egress_s,
+	template <typename Tree>
+	bool path_from_tree(const Tree &tree, RouteWorkspace &ws, const RoutePoint &to, uint32_t &end_stop, uint32_t &egress_s,
 			uint8_t &reasons) const;
+	template <typename Tree>
+	void reroute_plans(const Tree &tree, bool seeded, RouteWorkspace &ws, uint32_t stop, uint8_t period, const uint32_t *to,
+			size_t n, TripPlan *plans, TransitPath *paths) const;
 	TripPlan choose(const TripRequest &r, const Car &car, bool transit, uint32_t transit_s, uint32_t access_s,
 			uint32_t egress_s, uint32_t end_stop, TransitTree tree, uint8_t reasons) const;
 	bool rebuild(RouteWorkspace &ws, const TripRequest &request, const TripPlan &plan, TransitPath &out) const;

@@ -239,6 +239,9 @@ void MobilitySim::StopQueue::drop(size_t n) {
 	head += uint32_t(n);
 	if (head == items.size()) {
 		items.clear();
+		if (items.capacity() > kRecycleCapacity) {
+			std::vector<Waiting>().swap(items);  // память пика очереди не держится до следующего
+		}
 		head = 0;
 	} else if (head >= 64 && head * size_t(2) >= items.size()) {
 		items.erase(items.begin(), items.begin() + std::ptrdiff_t(head));
@@ -521,6 +524,8 @@ void MobilitySim::reset() {
 	options_ = MobilityOptions();
 	transit_key_ = 0;
 	ready_.clear();
+	trees_.clear();
+	tree_window_ = 0;
 	pool_.reset();
 	lanes_.clear();
 	pos_cluster_.clear();
@@ -801,7 +806,7 @@ void MobilitySim::run_cluster(Lane &lane, uint32_t cluster) {
 		lane.stalled.push_back(cluster);
 	} else {
 		c.active = false;
-		if (events.capacity() <= 4 * kRecycleCapacity) {
+		if (events.capacity() <= kRecycleCapacity / 2) {
 			events.clear();
 			c.inbox.swap(events);  // буфер группы остаётся ей
 		}
@@ -1432,15 +1437,19 @@ void MobilitySim::prepare_reroutes(uint32_t begin, uint32_t end) {
 	for (size_t i = 0; i < jobs.size(); ++i) {
 		to[i] = jobs[i].to;
 	}
+	std::vector<uint64_t> keys(groups);
+	for (size_t g = 0; g < groups; ++g) {
+		keys[g] = uint64_t(jobs[first[g]].pos) << 8 | jobs[first[g]].period;
+	}
+	const std::vector<const StopTree *> trees = reroute_trees(keys);
 	pool_->run(groups, 1, [&](size_t g0, size_t g1, unsigned w) {
 		for (size_t g = g0; g < g1; ++g) {
 			const size_t a = first[g];
 			const Job &j = jobs[a];
-			planner_->reroute(lanes_[w]->workspace(net), net.pos_stop[j.pos], net.pos_route[j.pos], uint8_t(j.period),
-					to.data() + a, first[g + 1] - a, plans.data() + a, paths.data() + a);
+			planner_->reroute(lanes_[w]->workspace(net), *trees[g], net.pos_stop[j.pos], uint8_t(j.period), to.data() + a,
+					first[g + 1] - a, plans.data() + a, paths.data() + a);
 		}
 	});
-	stats_.reroute_trees += groups;
 	ready_.reserve(jobs.size());
 	for (size_t i = 0; i < jobs.size(); ++i) {
 		Reroute r;
@@ -1453,6 +1462,82 @@ void MobilitySim::prepare_reroutes(uint32_t begin, uint32_t end) {
 		ready_.push_back(r);
 	}
 	std::sort(ready_.begin(), ready_.end(), [](const Reroute &a, const Reroute &b) { return a.id < b.id; });
+}
+
+// Деревья для ключей (позиция << 8 | период, по возрастанию): сохранённые с прошлых окон и построенные
+// сейчас в нескольких потоках. Сверх предела памяти уходят деревья, которые дольше всех не нужны, но не
+// нужные сейчас.
+std::vector<const StopTree *> MobilitySim::reroute_trees(const std::vector<uint64_t> &keys) {
+	const RouteNetwork &net = *net_;
+	++tree_window_;
+	std::vector<size_t> missing;
+	for (size_t g = 0, i = 0; g < keys.size(); ++g) {
+		while (i < trees_.size() && trees_[i].key < keys[g]) {
+			++i;
+		}
+		if (i < trees_.size() && trees_[i].key == keys[g]) {
+			trees_[i].used = tree_window_;
+		} else {
+			missing.push_back(g);
+		}
+	}
+	const size_t limit = std::max<size_t>(keys.size(),
+			size_t(options_.reroute_tree_bytes / StopTree::bytes(net.stop_count(), net.pos_count())));
+	std::vector<std::unique_ptr<StopTree>> spare;
+	if (trees_.size() + missing.size() > limit) {
+		const size_t drop = trees_.size() + missing.size() - limit;
+		std::vector<std::pair<uint32_t, uint64_t>> age;
+		for (const KeptTree &t : trees_) {
+			age.push_back({ t.used, t.key });
+		}
+		std::nth_element(age.begin(), age.begin() + std::ptrdiff_t(drop - 1), age.end());
+		const std::pair<uint32_t, uint64_t> last = age[drop - 1];
+		size_t keep = 0;
+		for (KeptTree &t : trees_) {
+			if (std::make_pair(t.used, t.key) <= last) {
+				spare.push_back(std::move(t.tree));
+			} else if (&trees_[keep] != &t) {
+				trees_[keep++] = std::move(t);
+			} else {
+				++keep;
+			}
+		}
+		trees_.resize(keep);
+	}
+	for (size_t g : missing) {
+		KeptTree t;
+		t.key = keys[g];
+		t.used = tree_window_;
+		if (!spare.empty()) {
+			t.tree = std::move(spare.back());
+			spare.pop_back();
+		} else {
+			t.tree.reset(new StopTree());
+		}
+		trees_.push_back(std::move(t));
+	}
+	std::sort(trees_.begin(), trees_.end(), [](const KeptTree &a, const KeptTree &b) { return a.key < b.key; });
+	std::vector<const StopTree *> out;
+	std::vector<StopTree *> build;
+	for (size_t g = 0, i = 0, m = 0; g < keys.size(); ++g) {
+		while (trees_[i].key < keys[g]) {
+			++i;
+		}
+		out.push_back(trees_[i].tree.get());
+		if (m < missing.size() && missing[m] == g) {
+			build.push_back(trees_[i].tree.get());
+			++m;
+		}
+	}
+	pool_->run(build.size(), 1, [&](size_t a, size_t b, unsigned w) {
+		for (size_t m = a; m < b; ++m) {
+			const uint32_t pos = uint32_t(keys[missing[m]] >> 8);
+			planner_->reroute_tree(lanes_[w]->workspace(net), net.pos_stop[pos], net.pos_route[pos], uint8_t(keys[missing[m]]),
+					*build[m]);
+		}
+	});
+	stats_.reroute_trees += build.size();
+	return out;
 }
 
 // ---------- Рейсы ----------
@@ -1979,6 +2064,9 @@ uint64_t MobilitySim::memory_bytes() const {
 	}
 	for (uint32_t c = 0; c < cluster_count_; ++c) {
 		bytes += sizeof(Cluster) + clusters_[c].inbox.capacity() * sizeof(StopEvent);
+	}
+	for (const KeptTree &t : trees_) {
+		bytes += sizeof(KeptTree) + t.tree->memory_bytes();
 	}
 	bytes += gen_.capacity() * sizeof(RouteGen) + free_runs_.capacity() * sizeof(uint32_t);
 	for (const Journal &j : journals_) {
