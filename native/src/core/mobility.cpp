@@ -207,6 +207,7 @@ struct alignas(128) MobilitySim::Lane {
 	std::vector<StopEvent> events;      // события группы: по порядку и добавленные по ходу (куча)
 	std::vector<StopEvent> late;
 	std::vector<Rider> leaving;
+	std::vector<PresenceEvent> presence;
 	std::unique_ptr<RouteWorkspace> ws;
 	// Порядок записей журнала и интервалов (только малые сцены).
 	uint64_t order_key = 0;
@@ -379,14 +380,27 @@ Status MobilitySim::init(const TripPlanner &planner, PathCache &cache, const Fle
 		wheel->reset(new MinuteWheel());
 		(*wheel)->init(pool_->size());
 	}
-	uint64_t numbers = 0;
+	uint64_t numbers = 0, wagons = 0;
 	for (uint32_t r = 0; r < net.route_count(); ++r) {
-		numbers += runs_per_day_bound(net, r);
+		const uint64_t n = runs_per_day_bound(net, r);
+		numbers += n;
+		wagons += n * fleet.wagons[net.route_mode[r]];
 	}
 	if (numbers >= kOtherEntityBase) {
 		return Status::error(StatusCode::limit_exceeded, "движение: рейсов в сутках больше пространства ID событий");
 	}
 	numbers_ = uint32_t(numbers);
+	const PresenceGroups &groups = options.presence;
+	if (groups.household != nullptr) {
+		if (groups.household_first == nullptr || groups.collective == nullptr || groups.collective_first == nullptr ||
+				(groups.collectives > 0 && groups.collective_members == nullptr)) {
+			return Status::error(StatusCode::invalid_argument, "движение: неполные группы присутствия");
+		}
+		if (uint64_t(groups.households) + groups.collectives + net.buildings + 2 * wagons >= kOtherEntityBase) {
+			return Status::error(StatusCode::limit_exceeded, "движение: слишком много групп присутствия");
+		}
+		layout_ = PresenceLayout{ groups.households, groups.collectives, net.buildings, uint32_t(wagons) };
+	}
 	st = build_clusters();
 	if (!st.ok()) {
 		return st;
@@ -557,6 +571,11 @@ void MobilitySim::reset() {
 	runs_.clear();
 	free_runs_.clear();
 	waiting_.clear();
+	layout_ = PresenceLayout();
+	observer_ = nullptr;
+	for (RideBlock &block : blocks_) {
+		block = RideBlock();
+	}
 	log_.clear();
 	journals_.clear();
 	journal_refused_ = 0;
@@ -583,7 +602,10 @@ Status MobilitySim::advance_to(uint32_t t) {
 		if (end > now_) {
 			prepare_reroutes(now_, end);
 			while (now_ < end) {
-				run_window(uint32_t(std::min<uint64_t>(end, (uint64_t(now_) / kSecondsPerMinute + 1) * kSecondsPerMinute)));
+				const Status st = run_window(uint32_t(std::min<uint64_t>(end, (uint64_t(now_) / kSecondsPerMinute + 1) * kSecondsPerMinute)));
+				if (!st.ok()) {
+					return st;
+				}
 			}
 		}
 		if (uint64_t(days_generated_) * kDay == now_ && now_ < t && uint64_t(now_) < options_.horizon) {
@@ -609,7 +631,8 @@ Status MobilitySim::run_interval(int64_t begin, int64_t end) {
 // Окно [now_, end) внутри одной минуты. Фаза 1 — жители вне очередей и рейсов: каждый зависит только
 // от себя, порядок между ними не важен; приходящие в очередь передаются группе остановок вместе с
 // рейсами и пределами ожидания. Фаза 2 — группы: каждая исполняет свои события в порядке (время, ID).
-void MobilitySim::run_window(uint32_t end) {
+Status MobilitySim::run_window(uint32_t end) {
+	const uint32_t begin = now_;
 	const uint32_t minute = now_ / kSecondsPerMinute;
 	const uint32_t day = minute / kMinutesPerDay;
 	window_end_ = end;
@@ -697,6 +720,18 @@ void MobilitySim::run_window(uint32_t end) {
 		append_ordered(intervals_, lanes_, [](Lane &lane) -> auto & { return lane.intervals; });
 	}
 	now_ = end;
+	if (observer_ == nullptr) {
+		return Status::success();
+	}
+	std::vector<const std::vector<PresenceEvent> *> events;
+	for (auto &lane : lanes_) {
+		events.push_back(&lane->presence);
+	}
+	const Status st = observer_->on_window(begin, end, events);
+	for (auto &lane : lanes_) {
+		lane->presence.clear();
+	}
+	return st;
 }
 
 // События жителя в этом окне — до очереди на остановке или первого события после окна.
@@ -1149,6 +1184,7 @@ void MobilitySim::begin_trip(Lane &lane, uint32_t id) {
 			return;
 		}
 	}
+	report(lane, id, standing_group(id), false);
 	moved_[id] = lane.now;
 	++lane.stats.trips;
 	++lane.stats.by_mode[size_t(plan.mode)];
@@ -1203,6 +1239,7 @@ void MobilitySim::release_path(Lane &lane, uint32_t id) {
 void MobilitySim::leg_done(Lane &lane, uint32_t id) {
 	if (loc_[id] == uint8_t(Whereabouts::back)) {
 		set_loc(lane, id, origin_of(id));
+		report(lane, id, standing_group(id), true);
 		record(lane, id, LogEvent::returned);
 		++lane.stats.returned;
 		settle(lane, id, lane.now);
@@ -1216,6 +1253,7 @@ void MobilitySim::leg_done(Lane &lane, uint32_t id) {
 void MobilitySim::arrive(Lane &lane, uint32_t id) {
 	const Whereabouts w = destination_of(id);
 	set_loc(lane, id, w);
+	report(lane, id, standing_group(id), true);
 	record(lane, id, LogEvent::arrive, uint32_t(w));
 	++lane.stats.arrivals;
 	release_path(lane, id);
@@ -1595,6 +1633,19 @@ Status MobilitySim::generate_day(uint32_t day) {
 	if (all.size() > numbers_) {
 		return Status::error(StatusCode::limit_exceeded, "движение: рейсов в сутках больше предела номеров");
 	}
+	RideBlock &block = blocks_[day & 1];
+	const bool presence = layout_.rides > 0;
+	if (presence) {
+		for (const Run &run : runs_) {
+			if (run.active && run.day + 2 <= day) {
+				return Status::error(StatusCode::limit_exceeded, "движение: рейс дольше суток");
+			}
+		}
+		block.day = day;
+		block.first.clear();
+		block.slot.clear();
+	}
+	uint32_t next_group = 0;
 	for (uint32_t number = 0; number < all.size(); ++number) {
 		uint32_t slot;
 		if (!free_runs_.empty()) {
@@ -1613,6 +1664,12 @@ Status MobilitySim::generate_day(uint32_t day) {
 		run.active = true;
 		run.onboard.clear();
 		run.wagon_riders.fill(0);
+		if (presence) {
+			run.first_group = layout_.first_ride(day) + next_group;
+			block.first.push_back(next_group);
+			block.slot.push_back(slot);
+			next_group += fleet_.wagons[net.route_mode[run.route]];
+		}
 		if (options_.keep_runs) {
 			run_list_.push_back(RunInfo{ day, number, run.route, run.depart });
 		}
@@ -1687,6 +1744,7 @@ void MobilitySim::run_event(Lane &lane, const StopEvent &event) {
 			lane.intervals.push_back({ lane.order_key, lane.order_day, lane.order_seq++, PresenceInterval{ run.day, run.number, r, rider.wagon, id, rider.board_pos, run.pos,
 					rider.board_t, lane.now } });
 		}
+		report(lane, id, run.first_group + rider.wagon, false);
 		++lane.stats.intervals;
 		ref_[id] = kRouteNone;
 		record(lane, id, LogEvent::alight, run.day, run.number, rider.wagon);
@@ -1732,6 +1790,7 @@ void MobilitySim::run_event(Lane &lane, const StopEvent &event) {
 			// Вагон — розыгрыш по (житель, n, время посадки, 0).
 			const uint32_t wagon = RngDraws(transit_key_, id, lane.now, 0).below(wagons);
 			run.onboard.push_back(Rider{ id, lane.now, w.alight, uint8_t(wagon), uint8_t(run.pos) });
+			report(lane, id, run.first_group + wagon, true);
 			++run.wagon_riders[wagon];
 			moved_[id] += lane.now - (w.limit - fleet_.max_wait_s);
 			ref_[id] = slot;
@@ -1772,6 +1831,120 @@ void MobilitySim::run_event(Lane &lane, const StopEvent &event) {
 		run.onboard.clear();
 		run.onboard.shrink_to_fit();
 		lane.free_runs.push_back(slot);
+	}
+}
+
+// ---------- Группы присутствия (#113) ----------
+
+uint32_t MobilitySim::standing_group(uint32_t id) const {
+	const PresenceGroups &groups = options_.presence;
+	if (groups.household == nullptr) {
+		return kNoGroup;
+	}
+	switch (Whereabouts(loc_[id])) {
+		case Whereabouts::home:
+			return groups.household[id];
+		case Whereabouts::place:
+			return groups.collective[id] == kNoGroup ? kNoGroup : layout_.households + groups.collective[id];
+		case Whereabouts::visit:
+			return layout_.first_visit() + ref_[id];
+		default:
+			return kNoGroup;
+	}
+}
+
+void MobilitySim::report(Lane &lane, uint32_t id, uint32_t group, bool enter) {
+	if (observer_ != nullptr && group != kNoGroup) {
+		lane.presence.push_back(PresenceEvent::make(lane.now, id, group, enter));
+	}
+}
+
+void MobilitySim::standing_groups(uint32_t first, uint32_t count, uint32_t *out) const {
+	for (uint32_t i = 0; i < count; ++i) {
+		out[i] = standing_group(first + i);
+	}
+}
+
+uint32_t MobilitySim::present_group(uint32_t id) const {
+	if (loc_[id] != uint8_t(Whereabouts::ride) || layout_.rides == 0) {
+		return standing_group(id);
+	}
+	const Run &run = runs_[ref_[id]];
+	for (const Rider &rider : run.onboard) {
+		if (rider.id == id) {
+			return run.first_group + rider.wagon;
+		}
+	}
+	return kNoGroup;
+}
+
+void MobilitySim::riders(size_t carrier, std::vector<PresentRider> &out) const {
+	out.clear();
+	const Run &run = runs_[carrier];
+	for (const Rider &rider : run.onboard) {
+		out.push_back({ rider.id, run.first_group + rider.wagon });
+	}
+}
+
+PresencePlace MobilitySim::describe(uint32_t group) const {
+	PresencePlace out;
+	out.kind = layout_.kind(group);
+	switch (out.kind) {
+		case PresenceKind::household:
+			out.a = group;
+			break;
+		case PresenceKind::collective:
+			out.a = group - layout_.households;
+			break;
+		case PresenceKind::visit:
+			out.a = group - layout_.first_visit();
+			break;
+		default: {
+			const uint32_t in_rides = group - layout_.first_ride(0);
+			const RideBlock &block = blocks_[in_rides / layout_.rides];
+			const uint32_t at = in_rides % layout_.rides;
+			out.a = block.day;
+			out.b = uint32_t(std::upper_bound(block.first.begin(), block.first.end(), at) - block.first.begin()) - 1;
+			out.c = at - block.first[out.b];
+			break;
+		}
+	}
+	return out;
+}
+
+bool MobilitySim::members(uint32_t group, std::vector<uint32_t> &out) const {
+	out.clear();
+	const PresenceGroups &groups = options_.presence;
+	const PresencePlace place = describe(group);
+	auto add = [&](uint32_t id) {
+		if (standing_group(id) == group) {
+			out.push_back(id);
+		}
+	};
+	switch (place.kind) {
+		case PresenceKind::household:
+			for (uint32_t id = groups.household_first[place.a]; id < groups.household_first[place.a + 1]; ++id) {
+				add(id);
+			}
+			return true;
+		case PresenceKind::collective:
+			for (uint32_t i = groups.collective_first[place.a]; i < groups.collective_first[place.a + 1]; ++i) {
+				add(groups.collective_members[i]);
+			}
+			return true;
+		case PresenceKind::visit:
+			return false;
+		default: {
+			const Run &run = runs_[blocks_[place.a & 1].slot[place.b]];
+			if (run.active && run.day == place.a && run.number == place.b) {
+				for (const Rider &rider : run.onboard) {
+					if (rider.wagon == place.c) {
+						out.push_back(rider.id);
+					}
+				}
+			}
+			return true;
+		}
 	}
 }
 

@@ -3,6 +3,9 @@
 // населения часами сессии по 300 с. Печатает время этапов, память, итоги по часам и нарушения.
 // Повторный запуск с тем же пакетом, seed и параметрами читает места и планы с диска.
 // Запуск: mesim_sched_bench <каталог пакета> [seed] [потоки] [суток] [каталог хранилища] [предел кеша путей, МиБ]
+//   [окно новых путей, с] [доля заразных]
+// С долей заразных (#113) к движению добавляется расчёт заражения; 0 — один нулевой пациент. Числа болезни —
+// только для замера: заразный период длиннее прогона, поэтому доля заразных почти постоянна.
 
 #include <chrono>
 #include <cstdio>
@@ -18,12 +21,14 @@
 
 #include "mesim/assignment.h"
 #include "mesim/city_data.h"
+#include "mesim/disease.h"
 #include "mesim/mobility.h"
 #include "mesim/population.h"
 #include "mesim/route_network.h"
 #include "mesim/schedule.h"
 #include "mesim/session_trips.h"
 #include "mesim/sim_clock.h"
+#include "mesim/transmission.h"
 #include "mesim/trip_planner.h"
 #include "mesim/version.h"
 
@@ -84,6 +89,8 @@ int main(int argc, char **argv) {
 	const std::string store = argc > 5 ? argv[5] : "data/processed/session-store";
 	const uint64_t cache_mib = argc > 6 ? std::strtoull(argv[6], nullptr, 10) : 1024;
 	const uint32_t reroute_window = argc > 7 ? uint32_t(std::strtoul(argv[7], nullptr, 10)) : 300;
+	const bool with_disease = argc > 8;
+	const double ill_share = with_disease ? std::strtod(argv[8], nullptr) : 0.0;
 	std::setvbuf(stdout, nullptr, _IOLBF, 0);
 	const uint64_t session_seed = seed + 6;  // места, расписания и рейсы (разные потоки RNG)
 	std::printf("{\n  \"core\": \"%s\", \"seed\": %llu, \"session_seed\": %llu, \"threads\": %u, \"days\": %u, "
@@ -272,11 +279,58 @@ int main(int argc, char **argv) {
 	options.journal_ids = { 0 };
 	options.threads = threads;
 	options.reroute_window_s = reroute_window;
+	if (with_disease) {
+		options.presence = PresenceGroups{ population.household.data(), population.household_first.data(),
+			uint32_t(population.households()), places.person_group.data(), places.group_first.data(),
+			places.group_members.data(), uint32_t(places.groups()) };
+	}
 	MobilitySim sim;
 	st = sim.init(planner, cache, fleet, session_seed, trips.pop, schedule, options);
 	if (!st.ok()) {
 		return fail(st);
 	}
+	DiseaseSim disease;
+	TransmissionSim transmission;
+	if (with_disease) {
+		const auto ts = Clock::now();
+		DiseaseSettings settings;
+		for (auto &q : settings.durations_h) {
+			q.fill(24.0 * 30);
+		}
+		settings.durations_h[int(CourseDuration::latent)].fill(24.0);
+		for (Stage stage : { Stage::Ip, Stage::Ia, Stage::Is, Stage::V }) {
+			settings.infectiousness[int(stage)] = 1.0;
+		}
+		settings.health.assign(kHealthLevels, { 1.0, 0.5, 0.1, 0.1 });
+		DiseaseParams params;
+		TransmissionOptions transmission_options;
+		transmission_options.rate_per_h = { { 0.02, 0.03, 0.1, 0.1 } };
+		st = make_disease_params(settings, transmission_options.sweep_s, params);
+		std::vector<uint8_t> health(population.persons());
+		for (size_t id = 0; id < health.size(); ++id) {
+			health[id] = decode_profile(population.profile[id]).health;
+		}
+		DiseaseOptions disease_options;
+		disease_options.keep_changes = true;
+		disease_options.pool = &sim.workers();
+		if (st.ok()) {
+			st = disease.init(params, session_seed, health.data(), health.size(), disease_options);
+		}
+		if (st.ok()) {
+			st = transmission.init(sim, disease, params, session_seed, sim.workers(), transmission_options);
+		}
+		const uint32_t every = ill_share > 0.0 ? uint32_t(1.0 / ill_share) : uint32_t(health.size());
+		for (uint32_t id = every / 2; st.ok() && id < health.size(); id += every) {
+			st = transmission.infect(id, true);
+		}
+		if (!st.ok()) {
+			return fail(st);
+		}
+		sim.set_presence_observer(&transmission);
+		std::printf("  \"disease\": {\"ill_share\": %g, \"seeds\": %llu, \"init_s\": %.2f},\n", ill_share,
+				(unsigned long long)transmission.stats().seeds, seconds_since(ts));
+	}
+	TransmissionStats prev_ill = transmission.stats();
 	SimClock clock;
 	st = clock.init(ClockConfig(), 0);
 	if (!st.ok()) {
@@ -354,19 +408,39 @@ int main(int argc, char **argv) {
 		for (uint32_t m = 0; m < net.mode_count && m < 16; ++m) {
 			std::printf("%s%llu", m ? ", " : "", (unsigned long long)(s.cancelled_by_mode[m] - prev.cancelled_by_mode[m]));
 		}
-		std::printf("]}%s\n", d + 1 < days ? "," : "");
+		std::printf("]");
+		if (with_disease) {
+			const TransmissionStats &x = transmission.stats();
+			std::printf(", \"disease\": {\"events_s\": %.2f, \"sweep_s\": %.2f, \"resolve_s\": %.2f, \"sweeps\": %llu, \"events\": %llu, "
+						"\"infections\": {",
+					x.events_s - prev_ill.events_s, x.sweep_s - prev_ill.sweep_s, x.resolve_s - prev_ill.resolve_s,
+					(unsigned long long)(x.sweeps - prev_ill.sweeps), (unsigned long long)(x.events - prev_ill.events));
+			for (int k = 0; k < kPresenceKinds; ++k) {
+				std::printf("%s\"%s\": %llu", k ? ", " : "", presence_kind_name(PresenceKind(k)),
+						(unsigned long long)(x.infections[size_t(k)] - prev_ill.infections[size_t(k)]));
+			}
+			std::printf("}, \"disease_mb\": %.1f, \"transmission_mb\": %.1f}", disease.memory_bytes() / 1e6, transmission.memory_bytes() / 1e6);
+			prev_ill = x;
+			conserved = conserved && disease.conserved();
+		}
+		std::printf("}%s\n", d + 1 < days ? "," : "");
 		prev = s;
 		std::fflush(stdout);
 	}
 	const MobilityViolations &v = sim.violations();
+	const bool ill_ok = !with_disease || (transmission.stats().violations == 0 && transmission.groups_consistent());
 	std::printf("  ],\n  \"hours_columns\": [\"час\", \"home\", \"place\", \"visit\", \"walk\", \"car\", \"wait\", \"ride\", \"return\"],\n");
 	std::printf("  \"cache\": {\"entries\": %llu, \"bytes_mb\": %.1f, \"peak_mb\": %.1f, \"evictions\": %llu, \"over_limit\": %llu},\n",
 			(unsigned long long)cache.stats().entries, cache.stats().bytes / 1e6, cache.stats().peak_bytes / 1e6,
 			(unsigned long long)cache.stats().evictions, (unsigned long long)cache.stats().over_limit);
+	if (with_disease) {
+		std::printf("  \"disease_ok\": %s, \"disease_hash\": \"%016llx\",\n", ill_ok ? "true" : "false",
+				(unsigned long long)disease.state_hash());
+	}
 	std::printf("  \"conserved\": %s, \"violations\": {\"schedule\": %llu, \"terminus\": %llu, \"capacity\": %llu, \"state\": %llu, "
 				"\"path\": %llu},\n  \"state_hash\": \"%016llx\", \"peak_rss_mb\": %.1f\n}\n",
 			conserved ? "true" : "false", (unsigned long long)v.schedule, (unsigned long long)v.terminus,
 			(unsigned long long)v.capacity, (unsigned long long)v.state, (unsigned long long)v.path,
 			(unsigned long long)sim.state_hash(), peak_rss_mb());
-	return conserved && sim.violation_count() == 0 ? 0 : 1;
+	return conserved && ill_ok && sim.violation_count() == 0 ? 0 : 1;
 }
