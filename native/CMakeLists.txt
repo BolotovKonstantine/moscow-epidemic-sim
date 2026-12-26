@@ -69,6 +69,11 @@ target_include_directories(mesim_disease_tests PRIVATE src/core)
 target_compile_options(mesim_disease_tests PRIVATE ${MESIM_FLAGS})
 target_link_libraries(mesim_disease_tests PRIVATE mesim_core)
 
+add_executable(mesim_transmission_tests tests/transmission_tests.cpp)
+target_include_directories(mesim_transmission_tests PRIVATE src/core)
+target_compile_options(mesim_transmission_tests PRIVATE ${MESIM_FLAGS})
+target_link_libraries(mesim_transmission_tests PRIVATE mesim_core)
+
 add_executable(mesim_load_city ../benchmarks/city_load/load_city.cpp)
 target_compile_options(mesim_load_city PRIVATE ${MESIM_FLAGS})
 target_link_libraries(mesim_load_city PRIVATE mesim_core)
@@ -118,4 +123,5 @@ add_test(NAME schedule_tests COMMAND mesim_schedule_tests ${CMAKE_CURRENT_SOURCE
 add_test(NAME assignment_tests COMMAND mesim_assignment_tests ${CMAKE_CURRENT_SOURCE_DIR}/../tests/fixtures/sim_mini)
 add_test(NAME session_tests COMMAND mesim_session_tests ${CMAKE_CURRENT_SOURCE_DIR}/../tests/fixtures/sim_mini ${CMAKE_CURRENT_BINARY_DIR})
 add_test(NAME disease_tests COMMAND mesim_disease_tests ${CMAKE_CURRENT_SOURCE_DIR}/../tests/scenarios)
+add_test(NAME transmission_tests COMMAND mesim_transmission_tests ${CMAKE_CURRENT_SOURCE_DIR}/../tests/scenarios ${CMAKE_CURRENT_SOURCE_DIR}/../tests/fixtures/sim_mini)
 add_test(NAME population_tests COMMAND mesim_population_tests ${CMAKE_CURRENT_SOURCE_DIR}/../tests/fixtures/sim_mini)

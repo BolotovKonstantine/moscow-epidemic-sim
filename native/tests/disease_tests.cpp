@@ -14,11 +14,12 @@
 #include "mesim/disease.h"
 #include "mesim/event_queue.h"
 #include "mesim/rng.h"
+#include "disease_scene.h"
 #include "scene_loader.h"
 
 using namespace mesim;
-using scene_test::dnum;
 using scene_test::inum;
+using scene_test::scene_settings;
 
 namespace {
 
@@ -219,26 +220,6 @@ uint64_t run_burst(unsigned threads) {
 	CHECK(sim.counts()[int(Stage::R)] + sim.counts()[int(Stage::D)] == persons);
 	CHECK(sim.log().size() == sim.transitions());
 	return hash;
-}
-
-DiseaseSettings scene_settings(const json::Value &scene) {
-	static const char *const kDurationNames[kCourseDurations] = { "latent", "presymptomatic", "asymptomatic", "symptomatic",
-		"to_severe", "severe" };
-	DiseaseSettings s;
-	for (int d = 0; d < kCourseDurations; ++d) {
-		const json::Value *q = scene.get("durations_h")->get(kDurationNames[d]);
-		CHECK(q != nullptr && q->items.size() == size_t(kDurationQuantiles));
-		for (int i = 0; q != nullptr && i < kDurationQuantiles; ++i) {
-			s.durations_h[d][i] = dnum(&q->items[i]);
-		}
-	}
-	for (Stage stage : { Stage::Ip, Stage::Ia, Stage::Is, Stage::V }) {
-		s.infectiousness[int(stage)] = dnum(scene.get("infectiousness")->get(stage_name(stage)));
-	}
-	for (const json::Value &h : scene.get("health")->items) {
-		s.health.push_back({ dnum(h.get("susceptibility")), dnum(h.get("p_symptomatic")), dnum(h.get("p_severe")), dnum(h.get("p_death")) });
-	}
-	return s;
 }
 
 void test_scene(const std::string &dir, unsigned threads, uint32_t chunk) {

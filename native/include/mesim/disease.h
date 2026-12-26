@@ -85,6 +85,8 @@ struct StageRecord {
 struct DiseaseOptions {
 	unsigned threads = 0;  // 0 — по числу ядер; результат от числа потоков не зависит
 	bool log_all = false;  // все переходы (малые сцены)
+	bool keep_changes = false;  // хранить переходы последнего advance_to (changes())
+	WorkerPool *pool = nullptr;  // общий пул потоков (threads не нужен); должен жить, пока жив расчёт
 };
 
 class DiseaseSim {
@@ -116,6 +118,14 @@ public:
 	uint64_t transitions() const { return transitions_; }
 	bool conserved() const;  // счётчики стадий сходятся с жителями
 	std::vector<StageRecord> log() const;  // по (время, житель, стадия)
+	std::vector<StageRecord> changes() const;  // переходы последнего advance_to, порядок любой
+	void prefetch(uint32_t id) const {
+#if defined(__GNUC__) || defined(__clang__)
+		__builtin_prefetch(state_.data() + id);
+#else
+		(void)id;
+#endif
+	}
 	uint64_t memory_bytes() const;
 	uint64_t state_hash() const;  // не зависит от числа потоков и порций
 
@@ -124,6 +134,7 @@ private:
 		std::array<int64_t, kStages> delta{};
 		uint64_t transitions = 0;
 		std::vector<StageRecord> log;
+		std::vector<StageRecord> changes;
 	};
 	DiseaseParams params_;
 	DiseaseOptions options_;
@@ -135,7 +146,8 @@ private:
 	uint64_t transitions_ = 0;
 	std::vector<Lane> lanes_;
 	std::unique_ptr<MinuteWheel> wheel_;
-	std::unique_ptr<WorkerPool> pool_;
+	std::unique_ptr<WorkerPool> own_pool_;
+	WorkerPool *pool_ = nullptr;
 	std::vector<uint32_t> due_;
 
 	// Время у переходов одного жителя растёт, поэтому next_ — это и время текущей записи в колесе.

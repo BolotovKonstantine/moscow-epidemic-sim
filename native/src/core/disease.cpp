@@ -221,7 +221,8 @@ Status DiseaseSim::init(const DiseaseParams &params, uint64_t seed, const uint8_
 	counts_ = {};
 	counts_[int(Stage::S)] = persons;
 	transitions_ = 0;
-	pool_ = std::make_unique<WorkerPool>(worker_threads(options.threads));
+	own_pool_.reset(options.pool != nullptr ? nullptr : new WorkerPool(worker_threads(options.threads)));
+	pool_ = options.pool != nullptr ? options.pool : own_pool_.get();
 	lanes_ = std::vector<Lane>(pool_->size());
 	wheel_ = std::make_unique<MinuteWheel>();
 	wheel_->init(pool_->size());
@@ -235,6 +236,9 @@ void DiseaseSim::enter(Lane &lane, uint32_t id, Stage to, uint32_t t) {
 	++lane.transitions;
 	if (options_.log_all) {
 		lane.log.push_back({ t, id, from, to });
+	}
+	if (options_.keep_changes) {
+		lane.changes.push_back({ t, id, from, to });
 	}
 	state_[id] = uint8_t((state_[id] & 0xF0) | uint8_t(to));
 }
@@ -277,6 +281,9 @@ void DiseaseSim::run_until(unsigned lane, uint32_t id, uint32_t end) {
 Status DiseaseSim::advance_to(uint32_t t) {
 	if (t < now_ || t >= kMaxTime) {
 		return Status::error(StatusCode::invalid_argument, "Болезнь: время назад или за пределом");
+	}
+	for (Lane &lane : lanes_) {
+		lane.changes.clear();
 	}
 	while (now_ < t) {
 		const uint32_t minute = now_ / kSecondsPerMinute;
@@ -326,6 +333,14 @@ std::vector<StageRecord> DiseaseSim::log() const {
 	std::sort(out.begin(), out.end(), [](const StageRecord &a, const StageRecord &b) {
 		return std::tie(a.time, a.id, a.to) < std::tie(b.time, b.id, b.to);
 	});
+	return out;
+}
+
+std::vector<StageRecord> DiseaseSim::changes() const {
+	std::vector<StageRecord> out;
+	for (const Lane &lane : lanes_) {
+		out.insert(out.end(), lane.changes.begin(), lane.changes.end());
+	}
 	return out;
 }
 
