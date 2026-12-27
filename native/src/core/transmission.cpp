@@ -205,7 +205,7 @@ Status TransmissionSim::infect(uint32_t id, bool without_latent) {
 		apply(s, g, c);
 	}
 	++stats_.seeds;
-	if (options_.log_all) {
+	if (options_.log_all || id == options_.watch) {
 		log_.push_back({ now_, id, kNoSource, PresencePlace() });
 	}
 	return Status::success();
@@ -635,7 +635,7 @@ Status TransmissionSim::infect_found(bool passed) {
 		}
 		const PresencePlace place = view_->describe(f.group);
 		++stats_.infections[int(place.kind)];
-		if (options_.log_all) {
+		if (options_.log_all || f.id == options_.watch || f.source == options_.watch) {
 			log_.push_back({ f.t, f.id, f.source, place });
 		}
 	}

@@ -120,6 +120,9 @@ public:
 	uint64_t transitions() const { return transitions_; }
 	bool conserved() const;  // счётчики стадий сходятся с жителями
 	std::vector<StageRecord> log() const;  // по (время, житель, стадия)
+	// Переходы жителя раньше now(), если он заражён через infect(id, t, without_latent): течение
+	// вычисляется заново, журнал для этого не нужен.
+	std::vector<StageRecord> course(uint32_t id, uint32_t t, bool without_latent) const;
 	std::vector<StageRecord> changes() const;  // переходы последнего advance_to, порядок любой
 	void prefetch(uint32_t id) const {
 #if defined(__GNUC__) || defined(__clang__)

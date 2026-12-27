@@ -149,9 +149,9 @@ void print_span(const char *indent, const Span &span, const Counters &c) {
 void print_memory(const SessionMemory &m) {
 	std::printf("{\"population\": %.1f, \"network\": %.1f, \"car_ch\": %.1f, \"places\": %.1f, \"visits\": %.1f, "
 				"\"trips\": %.1f, \"residents\": %.1f, \"event_queue\": %.1f, \"runs_queues\": %.1f, \"path_cache\": %.1f, "
-				"\"snapshot_index\": %.1f, \"total\": %.1f}",
+				"\"disease\": %.1f, \"snapshot_index\": %.1f, \"total\": %.1f}",
 			m.population / 1e6, m.network / 1e6, m.car_ch / 1e6, m.places / 1e6, m.visits / 1e6, m.trips / 1e6,
-			m.residents / 1e6, m.event_queue / 1e6, m.runs_queues / 1e6, m.path_cache / 1e6, m.snapshot_index / 1e6,
+			m.residents / 1e6, m.event_queue / 1e6, m.runs_queues / 1e6, m.path_cache / 1e6, m.disease / 1e6, m.snapshot_index / 1e6,
 			m.total / 1e6);
 }
 

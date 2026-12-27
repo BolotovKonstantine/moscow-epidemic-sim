@@ -2,13 +2,16 @@
 // планов, продвижение по интервалам и порциями с одинаковым состоянием, снимок не меняет состояние,
 // итоги снимка равны населению, предел точек, выбранные жители и журнал, команды на границах,
 // конец сценария, отмена подготовки и повторный старт; интервалы 5, 10 и 15 минут дают одно состояние (#48).
-// Аргументы: каталог tests/fixtures/sim_mini и временный каталог.
+// Болезнь (#115): отказы разбора, один нулевой пациент, его журнал, независимость от потоков и порций.
+// Аргументы: каталог tests/fixtures/sim_mini, временный каталог и game/scenarios.
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -65,7 +68,7 @@ void test_parse() {
 	CHECK(code(scenario_text("", "\"id\": \"x\", \"hash\": \"y\"")) == StatusCode::format_error);
 	CHECK(code(scenario_text("", "\"id\": \"\"")) == StatusCode::format_error);
 	CHECK(code("{\"format\": \"other\", \"schema_version\": 1}") == StatusCode::format_error);
-	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 2}") == StatusCode::version_mismatch);
+	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 3}") == StatusCode::version_mismatch);
 	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 1, \"package\": {\"id\": \"x\"}, \"seed\": -1, \"days\": 1}") ==
 			StatusCode::format_error);
 	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 1, \"package\": {\"id\": \"x\"}, \"seed\": 1, \"days\": 0}") ==
@@ -387,17 +390,176 @@ void test_interval_portions(const std::string &fixture, const std::string &tmp) 
 	CHECK(moving > 0);
 }
 
+// ---------- Болезнь (#115) ----------
+
+std::string epidemic_text(const std::string &scenarios, const std::string &from = "", const std::string &to = "") {
+	std::ifstream in(scenarios + "/test_epidemic.json");
+	std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+	const size_t at = text.find(from);
+	CHECK(!text.empty() && at != std::string::npos);
+	return at == std::string::npos ? text : text.replace(at, from.size(), to);
+}
+
+void test_parse_disease(const std::string &scenarios) {
+	ScenarioConfig sc;
+	CHECK(parse_scenario(scenario_text(), sc).ok() && !sc.has_disease);
+	const Status st = parse_scenario(epidemic_text(scenarios), sc);
+	CHECK(st.ok());
+	if (!st.ok()) {
+		std::fprintf(stderr, "%s\n", st.message.c_str());
+		return;
+	}
+	const DiseaseScenario &d = sc.disease;
+	CHECK(sc.has_disease && !d.patient.by_id && !d.patient.without_latent && d.patient.regular_trips);
+	CHECK(d.patient.min_age == 25 && d.patient.max_age == 60);
+	CHECK(d.settings.health.size() == 4 && d.settings.health[3].p_death == 0.35 && d.settings.infectiousness[int(Stage::Ia)] == 0.5);
+	CHECK(d.contact_rate_per_h[int(PresenceKind::ride)] == 0.2 && d.stay_home.behavior[3] == 0.95 && d.stay_home.resources[0] == 0.6);
+	CHECK(d.settings.durations_h[int(CourseDuration::severe)][10] == 480.0);
+	// Каждая порча — отказ с путём поля.
+	struct Case {
+		const char *from, *to, *field;
+	};
+	const Case cases[] = {
+		{ "\"schema_version\": 2", "\"schema_version\": 1", "disease" },
+		{ "\"value_kind\": \"game_setting\"", "\"value_kind\": \"observed\"", "value_kind" },
+		{ "\"value_kind\": \"game_setting\",", "", "value_kind" },
+		{ "\"ride\": 0.2", "\"ride\": 11", "contact_rate_per_h.ride" },
+		{ "\"ride\": 0.2", "\"ride\": 0.2, \"walk\": 1", "walk" },
+		{ "\"ride\": 0.2", "\"ride\": \"0.2\"", "contact_rate_per_h.ride" },
+		{ "\"Ia\": 0.5", "\"Ia\": -0.5", "infectiousness.Ia" },
+		{ "\"latent\": [24", "\"latent\": [0.5", "латентный" },
+		{ "\"latent\": [24", "\"latent\": [2400", "durations_h.latent" },
+		{ "\"latent\": [24,", "\"latent\": [", "durations_h.latent" },
+		{ "\"p_symptomatic\": 0.6", "\"p_symptomatic\": 1.6", "health.typical.p_symptomatic" },
+		{ "\"robust\"", "\"strong\"", "strong" },
+		{ "\"strict\": 0.95", "\"strict\": 2", "stay_home.behavior.strict" },
+		{ "\"stage\": \"E\"", "\"stage\": \"Is\"", "patient_zero.stage" },
+		{ "[25, 60]", "[60, 25]", "patient_zero.draw.age" },
+		{ "[25, 60]", "[25, 200]", "patient_zero.draw.age" },
+		{ "\"regular_trips\": true", "\"regular_trips\": 1", "regular_trips" },
+		{ "\"draw\": {", "\"id\": 1, \"draw\": {", "draw" },
+		{ "\"draw\": {\"age\": [25, 60], \"regular_trips\": true}", "\"id\": -1", "patient_zero.id" },
+	};
+	for (const Case &c : cases) {
+		const Status bad = parse_scenario(epidemic_text(scenarios, c.from, c.to), sc);
+		CHECK(bad.code == StatusCode::format_error && bad.message.find(c.field) != std::string::npos);
+		if (bad.message.find(c.field) == std::string::npos) {
+			std::fprintf(stderr, "  %s → %s\n", c.to, bad.message.c_str());
+		}
+	}
+}
+
+void test_disease(const std::string &fixture, const std::string &tmp, const std::string &scenarios) {
+	ScenarioConfig sc;
+	CHECK(parse_scenario(epidemic_text(scenarios, "\"moscow-2021\"", "\"synthetic-mini-city\""), sc).ok());
+	sc.days = 12;
+	sc.journal_ids = { 0 };
+	for (double &x : sc.disease.contact_rate_per_h) {
+		x *= 4.0;  // мини-город мал: иначе вспышка гаснет
+	}
+	SessionOptions opt;
+	opt.store_dir = tmp + "/store";
+	Session a;
+	Status st = a.create(fixture, sc, opt);
+	CHECK(st.ok());
+	if (!st.ok()) {
+		std::fprintf(stderr, "%s\n", st.message.c_str());
+		return;
+	}
+	const uint32_t zero = a.patient_zero();
+	SnapshotRequest r;
+	r.selected = { zero, 0 };
+	Snapshot snap;
+	a.fill_snapshot(r, snap);
+	// Ровно один существующий житель в начальной стадии, население прежнее.
+	CHECK(snap.has_disease && zero < a.persons() && snap.patient_zero == zero);
+	CHECK(snap.stages[int(Stage::E)] == 1 && snap.stages[int(Stage::S)] == a.persons() - 1 && snap.persons == a.persons());
+	CHECK(snap.selected.size() == 2 && snap.selected[0].stage == uint8_t(Stage::E) && snap.selected[0].journal_pinned);
+	CHECK(snap.selected[0].age >= 25 && snap.selected[0].age <= 60 && snap.selected[0].regular);
+	CHECK(snap.patient_stages.size() == 1 && snap.patient_stages[0].to == Stage::E && snap.patient_infected.size() == 1);
+
+	std::vector<uint64_t> hashes;
+	bool conserved = true;
+	Stage before = Stage::E;
+	bool followed = true;
+	for (int64_t t = 3600; t <= 12 * kDay; t += 3600) {
+		CHECK(a.advance_to(t).ok());
+		conserved = conserved && a.conserved() && a.violation_count() == 0 && a.disease().conserved();
+		const std::vector<StageRecord> course = a.disease().course(zero, 0, false);
+		const Stage now = a.disease().stage(zero);
+		followed = followed && course.back().to == now && (now == before || course[course.size() - 2].to == before);
+		before = now;
+		if (t % kDay == 0) {
+			hashes.push_back(a.state_hash());
+		}
+	}
+	CHECK(conserved && followed);
+	a.fill_snapshot(r, snap);
+	uint64_t total = 0, infections = 0;
+	for (uint64_t x : snap.stages) {
+		total += x;
+	}
+	for (uint64_t x : snap.infections) {
+		infections += x;
+	}
+	CHECK(total == a.persons() && infections == a.persons() - snap.stages[int(Stage::S)] - 1);
+	CHECK(infections > 0 && snap.patient_infected.size() > 1);
+	CHECK(snap.patient_infected[0].id == zero && snap.patient_infected[0].source == kNoSource);
+	for (size_t i = 1; i < snap.patient_infected.size(); ++i) {
+		CHECK(snap.patient_infected[i].source == zero && a.disease().stage(snap.patient_infected[i].id) != Stage::S);
+	}
+	CHECK(!snap.selected[0].journal.empty() && snap.selected[0].journal_since == 0);
+	std::printf("болезнь: нулевой пациент %u, заражений %llu, из них им %zu\n", zero, (unsigned long long)infections,
+			snap.patient_infected.size() - 1);
+
+	// Другие потоки и порции — то же состояние и тот же пациент.
+	SessionOptions plain = opt;
+	plain.threads = 1;
+	Session b;
+	CHECK(b.create(fixture, sc, plain).ok() && b.patient_zero() == zero);
+	for (size_t d = 0; d < hashes.size(); ++d) {
+		CHECK(b.advance_to(int64_t(d + 1) * kDay).ok() && b.state_hash() == hashes[d]);
+	}
+
+	// По ID: сразу заразный. Нет такого жителя или подходящих — отказ.
+	ScenarioConfig by_id = sc;
+	by_id.disease.patient = PatientZero();
+	by_id.disease.patient.id = 7;
+	by_id.disease.patient.without_latent = true;
+	CHECK(b.create(fixture, by_id, opt).ok() && b.patient_zero() == 7 && b.disease().stage(7) == Stage::Ip);
+	b.fill_snapshot(r, snap);
+	CHECK(snap.stages[int(Stage::Ip)] == 1 && snap.patient_stages.size() == 2 && snap.patient_stages[1].to == Stage::Ip);
+	by_id.disease.patient.id = uint32_t(b.persons());
+	CHECK(b.create(fixture, by_id, opt).code == StatusCode::format_error && !b.ready());
+	ScenarioConfig nobody = sc;
+	nobody.disease.patient.min_age = nobody.disease.patient.max_age = uint8_t(kMaxAge);
+	CHECK(b.create(fixture, nobody, opt).code == StatusCode::format_error);
+
+	// Нулевой риск: болен только нулевой пациент; без болезни снимок её не показывает.
+	ScenarioConfig safe = sc;
+	safe.disease.contact_rate_per_h.fill(0.0);
+	CHECK(b.create(fixture, safe, opt).ok() && b.advance_to(12 * kDay).ok());
+	CHECK(b.disease().counts()[int(Stage::S)] == b.persons() - 1);
+	ScenarioConfig healthy = sc;
+	healthy.has_disease = false;
+	CHECK(b.create(fixture, healthy, opt).ok() && b.advance_to(kDay).ok() && b.conserved() && b.patient_zero() == kNoSource);
+	b.fill_snapshot(r, snap);
+	CHECK(!snap.has_disease && snap.stages[0] == 0 && snap.patient_stages.empty());
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
-	if (argc < 3) {
-		std::fprintf(stderr, "usage: session_tests <tests/fixtures/sim_mini> <tmp>\n");
+	if (argc < 4) {
+		std::fprintf(stderr, "usage: session_tests <tests/fixtures/sim_mini> <tmp> <game/scenarios>\n");
 		return 2;
 	}
 	test_parse();
 	test_failures(argv[1], argv[2]);
 	test_session(argv[1], argv[2]);
 	test_interval_portions(argv[1], argv[2]);
+	test_parse_disease(argv[3]);
+	test_disease(argv[1], argv[2], argv[3]);
 	std::printf("session_tests: %d checks, %d failures\n", g_checks, g_failures);
 	return g_failures == 0 ? 0 : 1;
 }

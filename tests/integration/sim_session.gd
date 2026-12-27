@@ -6,7 +6,8 @@ extends SceneTree
 # границы; снимки целы при чтении во время расчёта (итоги равны населению, время на границах и не
 # убывает); три сессии с разной скоростью, частотой и составом снимков дают один хеш на одно игровое
 # время (расчёт не зависит от отображения); конец сценария; повторный старт и остановка во время
-# подготовки освобождают сессию; клиент и панель показывают ход, время, итоги и ошибку.
+# подготовки освобождают сессию; болезнь сценария (#115) — один нулевой пациент, истинные числа стадий и
+# его журнал в снимке; клиент и панель показывают ход, время, итоги и ошибку.
 # Печатает размер снимка и стоимость его заполнения и передачи.
 # Запуск: godot --headless --path game --script ../tests/integration/sim_session.gd
 
@@ -31,6 +32,7 @@ func _initialize() -> void:
 	_test_same_state()
 	_test_concurrent_snapshots()
 	_test_end_and_restart()
+	_test_disease()
 	await _test_client_and_panel()
 	print("FAIL: %d" % failures if failures else "OK: все проверки сессии пройдены")
 	quit(1 if failures else 0)
@@ -113,6 +115,31 @@ func _test_errors() -> void:
 	s.stop()
 	check(s.get_status().state == "idle", "stop возвращает idle")
 	print("OK: ошибки сценария и пакета")
+
+
+## Болезнь (#115): сценарий res://scenarios/test_epidemic.json на мини-городе.
+func _test_disease() -> void:
+	var text := FileAccess.get_file_as_string("res://scenarios/test_epidemic.json").replace("moscow-2021", "synthetic-mini-city")
+	var s := new_session()
+	var bad: Dictionary = s.start(fixture, text.replace("\"Is\": 1.0", "\"Is\": 9"), store)
+	check(not bad.ok and String(bad.message).contains("infectiousness.Is"), "неверная заразность: %s" % bad)
+	check(s.start(fixture, text, store).ok and wait_state(s, ["ready"]), "сценарий болезни: %s" % s.get_status())
+	var snap := reach(s, 0)
+	check(snap.has_disease and snap.stages.E == 1 and snap.stages.S == snap.persons - 1, "один нулевой пациент: %s" % snap.stages)
+	var zero: int = snap.patient_zero
+	s.request_snapshot(PackedInt32Array(), 0, PackedInt32Array([zero]), true)
+	snap = reach(s, 10 * DAY)
+	var total := 0
+	for stage in snap.stages:
+		total += int(snap.stages[stage])
+	check(total == snap.persons, "стадии в сумме %d не равны населению %d" % [total, snap.persons])
+	check(snap.selected.size() == 1 and snap.selected[0].stage == snap.patient_stages[-1].stage, "стадия нулевого пациента")
+	check(snap.patient_stages[0].stage == "E" and snap.patient_stages.size() >= 3, "его переходы: %s" % [snap.patient_stages])
+	check(snap.selected[0].journal_pinned and not snap.selected[0].journal.is_empty(), "журнал нулевого пациента")
+	for x in snap.patient_infected:
+		check(x.id != zero and snap.infections[x.kind] > 0, "запись о заражении: %s" % x)
+	print("OK: болезнь: нулевой пациент %d, стадии %s, заразил %d" % [zero, snap.stages, snap.patient_infected.size()])
+	s.stop()
 
 
 func _test_lifecycle() -> void:

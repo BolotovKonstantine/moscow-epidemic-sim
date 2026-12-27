@@ -121,7 +121,7 @@ add_test(NAME route_tests COMMAND mesim_route_tests ${CMAKE_CURRENT_SOURCE_DIR}/
 add_test(NAME mobility_tests COMMAND mesim_mobility_tests ${CMAKE_CURRENT_SOURCE_DIR}/../tests/scenarios)
 add_test(NAME schedule_tests COMMAND mesim_schedule_tests ${CMAKE_CURRENT_SOURCE_DIR}/../tests/fixtures/sim_mini ${CMAKE_CURRENT_BINARY_DIR})
 add_test(NAME assignment_tests COMMAND mesim_assignment_tests ${CMAKE_CURRENT_SOURCE_DIR}/../tests/fixtures/sim_mini)
-add_test(NAME session_tests COMMAND mesim_session_tests ${CMAKE_CURRENT_SOURCE_DIR}/../tests/fixtures/sim_mini ${CMAKE_CURRENT_BINARY_DIR})
+add_test(NAME session_tests COMMAND mesim_session_tests ${CMAKE_CURRENT_SOURCE_DIR}/../tests/fixtures/sim_mini ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../game/scenarios)
 add_test(NAME disease_tests COMMAND mesim_disease_tests ${CMAKE_CURRENT_SOURCE_DIR}/../tests/scenarios)
 add_test(NAME transmission_tests COMMAND mesim_transmission_tests ${CMAKE_CURRENT_SOURCE_DIR}/../tests/scenarios ${CMAKE_CURRENT_SOURCE_DIR}/../tests/fixtures/sim_mini)
 add_test(NAME population_tests COMMAND mesim_population_tests ${CMAKE_CURRENT_SOURCE_DIR}/../tests/fixtures/sim_mini)

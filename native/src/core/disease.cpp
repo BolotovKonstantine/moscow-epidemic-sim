@@ -202,6 +202,19 @@ Stage DiseaseSim::stage_at(uint32_t id, uint32_t t) const {
 	return stage;
 }
 
+std::vector<StageRecord> DiseaseSim::course(uint32_t id, uint32_t t, bool without_latent) const {
+	std::vector<StageRecord> out = { { t, id, Stage::S, Stage::E } };
+	Stage stage = Stage::E;
+	uint32_t next = without_latent ? t : next_stage_change(params_, course_key_, id, health(id), stage, t).time;
+	while (next < now_ || (without_latent && stage == Stage::E)) {
+		const Stage to = next_stage(params_, course_key_, id, health(id), stage);
+		out.push_back({ next, id, stage, to });
+		stage = to;
+		next = next_stage_change(params_, course_key_, id, health(id), stage, next).time;
+	}
+	return out;
+}
+
 Status DiseaseSim::init(const DiseaseParams &params, uint64_t seed, const uint8_t *health, size_t persons,
 		const DiseaseOptions &options) {
 	if (persons >= kOtherEntityBase) {

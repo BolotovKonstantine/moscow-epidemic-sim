@@ -43,6 +43,7 @@ godot --path game                                                           # з
 godot --path game -- --map-dir=/путь/к/участкам                             # другой каталог участков
 godot --path game -- --map-cache-mb=64                                      # другой лимит кеша участков
 godot --path game -- --session --session-store=../data/processed/session-store  # сразу запустить город (#45)
+godot --path game -- --session=res://scenarios/test_epidemic.json           # то же с болезнью (#115); на карте её ещё нет (#119)
 godot --headless --path game --export-debug "macOS" ../build/exports/macos/MoscowEpidemicSim.app
 godot --headless --path game --export-release "macOS" ../build/exports/macos-release/MoscowEpidemicSim.app
 benchmarks/map_view/run.sh                                                  # замер карты на release-экспорте (#17)
