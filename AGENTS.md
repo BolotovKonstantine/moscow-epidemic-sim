@@ -20,6 +20,7 @@ Moscow Epidemic Sim — хобби-игра на Godot: вымышленная �
 | [docs/architecture.md](docs/architecture.md) | Стек, структура каталогов, границы модулей, память, сохранения |
 | [docs/model.md](docs/model.md) | Состояния болезни, формулы риска, поездки, медицина, меры, шаг времени |
 | [docs/infection.md](docs/infection.md) | Заражение по группам присутствия, личный порог, стадии и длительности, целые единицы, потоки RNG болезни |
+| [docs/medicine.md](docs/medicine.md) | Обращение, поликлиника, анализ, изоляция, койки, исход при нехватке помощи, что видит мэр |
 | [docs/sim-core.md](docs/sim-core.md) | Расчётные таблицы `sim/`, ID, единицы, время и очередь, RNG, API ядра, снимки, бюджет памяти |
 | [docs/agent-profile.md](docs/agent-profile.md) | 10 основных атрибутов жителя и их механизмы |
 | [docs/population.md](docs/population.md) | Генерация жителей: источники, семьи, роли, профили, ID, вместимость мест |
