@@ -449,6 +449,84 @@ void test_parse_disease(const std::string &scenarios) {
 	}
 }
 
+// Карточка каждого заражённого (#119): переходы, источник и место сходятся с ядром, цепочка ведёт к
+// нулевому пациенту. Без with_disease снимок не выдаёт ни больных, ни нулевого пациента.
+void check_origins(Session &a, uint32_t zero) {
+	SnapshotRequest r;
+	r.with_disease = true;
+	Snapshot snap;
+	uint64_t infected = 0, by_zero = 0, kinds[kPresenceKinds] = {};
+	size_t longest = 0;
+	bool ok = true;
+	for (uint32_t first = 0; first < a.persons(); first += uint32_t(kMaxJournalIds)) {
+		r.selected.clear();
+		for (uint32_t id = first; id < std::min<uint64_t>(a.persons(), first + kMaxJournalIds); ++id) {
+			r.selected.push_back(id);
+		}
+		a.fill_snapshot(r, snap);
+		for (const SelectedPerson &p : snap.selected) {
+			const Stage now = a.disease().stage(p.id);
+			ok = ok && p.stage == uint8_t(now) && p.infected == (now != Stage::S);
+			if (!p.infected) {
+				ok = ok && p.stages.empty() && p.infection_chain.empty() && p.infection_ref.empty();
+				continue;
+			}
+			++infected;
+			ok = ok && !p.stages.empty() && p.stages.front().time == p.infection.time && p.stages.back().to == now;
+			if (p.id == zero) {
+				ok = ok && p.infection.source == kNoSource && p.infection_chain.empty() && p.infection_ref.empty();
+				continue;
+			}
+			const PresencePlace &place = p.infection.place;
+			++kinds[int(place.kind)];
+			by_zero += p.infection.source == zero;
+			longest = std::max(longest, p.infection_chain.size());
+			ok = ok && p.infection_chain.front() == p.infection.source && p.infection_chain.back() == zero;
+			ok = ok && !p.infection_ref.empty();
+			if (place.kind == PresenceKind::household) {
+				ok = ok && place.a == p.household && p.infection_ref == p.home_ref;
+			} else if (place.kind == PresenceKind::collective) {
+				ok = ok && place.a == p.group && p.infection_ref == p.place_ref;
+			} else if (place.kind == PresenceKind::ride) {
+				ok = ok && p.infection_ref[0] == 'r' && place.a <= p.infection.time / uint32_t(kDay);
+			}
+		}
+	}
+	CHECK(ok && longest > 1);
+	r.selected = { zero };
+	a.fill_snapshot(r, snap);
+	CHECK(infected == a.persons() - snap.stages[int(Stage::S)] && by_zero + 1 == snap.patient_infected.size());
+	for (int k = 0; k < kPresenceKinds; ++k) {
+		CHECK(kinds[k] == snap.infections[k]);
+	}
+	CHECK(snap.patient_x == snap.selected[0].x && snap.patient_y == snap.selected[0].y);
+	const uint32_t journals = snap.journals;
+
+	r.tiles.clear();
+	for (int32_t y = 0; y < int32_t(snap.tile_ny); ++y) {
+		for (int32_t x = 0; x < int32_t(snap.tile_nx); ++x) {
+			r.tiles.push_back(snap.tile_x0 + x);
+			r.tiles.push_back(snap.tile_y0 + y);
+		}
+	}
+	r.max_points = kSnapshotPointLimit;
+	a.fill_snapshot(r, snap);
+	bool same = snap.point_stage.size() == snap.point_id.size() && !snap.point_id.empty();
+	for (size_t i = 0; same && i < snap.point_id.size(); ++i) {
+		same = snap.point_stage[i] == uint8_t(a.disease().stage(snap.point_id[i]));
+	}
+	CHECK(same);
+
+	r.with_disease = false;
+	a.fill_snapshot(r, snap);
+	const SelectedPerson &p = snap.selected[0];
+	CHECK(snap.has_disease && !snap.disease_shown && snap.point_stage.empty() && !snap.point_id.empty());
+	CHECK(snap.patient_zero == kNoSource && snap.patient_stages.empty() && snap.patient_infected.empty());
+	CHECK(snap.patient_x == 0.0f && snap.patient_y == 0.0f && snap.stages[int(Stage::S)] == 0 && snap.infections[0] == 0);
+	CHECK(p.id == zero && p.stage == 0 && !p.infected && p.stages.empty() && p.infection.source == kNoSource);
+	CHECK(!p.journaled && !p.journal_pinned && p.journal.empty() && snap.journals + 1 == journals);
+}
+
 void test_disease(const std::string &fixture, const std::string &tmp, const std::string &scenarios) {
 	ScenarioConfig sc;
 	CHECK(parse_scenario(epidemic_text(scenarios, "\"moscow-2021\"", "\"synthetic-mini-city\""), sc).ok());
@@ -469,6 +547,7 @@ void test_disease(const std::string &fixture, const std::string &tmp, const std:
 	const uint32_t zero = a.patient_zero();
 	SnapshotRequest r;
 	r.selected = { zero, 0 };
+	r.with_disease = true;
 	Snapshot snap;
 	a.fill_snapshot(r, snap);
 	// Ровно один существующий житель в начальной стадии, население прежнее.
@@ -509,8 +588,26 @@ void test_disease(const std::string &fixture, const std::string &tmp, const std:
 		CHECK(snap.patient_infected[i].source == zero && a.disease().stage(snap.patient_infected[i].id) != Stage::S);
 	}
 	CHECK(!snap.selected[0].journal.empty() && snap.selected[0].journal_since == 0);
+	check_origins(a, zero);
 	std::printf("болезнь: нулевой пациент %u, заражений %llu, из них им %zu\n", zero, (unsigned long long)infections,
 			snap.patient_infected.size() - 1);
+
+	// Без показа болезни журнал нулевого пациента — как у обычного выбранного: с границы команды.
+	Session c;
+	CHECK(c.create(fixture, sc, opt).ok() && c.advance_to(kDay).ok());
+	int64_t applied = 0;
+	CHECK(c.submit({ kDay, kCommandJournalOn, zero, 0 }, applied).ok() && applied == kDay);
+	r.with_disease = false;
+	c.fill_snapshot(r, snap);
+	CHECK(!snap.selected[0].journaled);
+	CHECK(c.advance_to(3 * kDay).ok());
+	c.fill_snapshot(r, snap);
+	CHECK(snap.selected[0].journaled && !snap.selected[0].journal_pinned && snap.selected[0].journal_since == kDay);
+	CHECK(!snap.selected[0].journal.empty() && snap.selected[0].journal.front().time >= kDay && snap.journals == 2);
+	CHECK(snap.selected[1].journal_pinned && snap.selected[1].journal_since == 0);
+	r.with_disease = true;
+	c.fill_snapshot(r, snap);
+	CHECK(snap.selected[0].journal_pinned && snap.selected[0].journal_since == 0 && snap.journals == 2);
 
 	// Другие потоки и порции — то же состояние и тот же пациент.
 	SessionOptions plain = opt;
@@ -544,7 +641,7 @@ void test_disease(const std::string &fixture, const std::string &tmp, const std:
 	healthy.has_disease = false;
 	CHECK(b.create(fixture, healthy, opt).ok() && b.advance_to(kDay).ok() && b.conserved() && b.patient_zero() == kNoSource);
 	b.fill_snapshot(r, snap);
-	CHECK(!snap.has_disease && snap.stages[0] == 0 && snap.patient_stages.empty());
+	CHECK(!snap.has_disease && !snap.disease_shown && snap.stages[0] == 0 && snap.patient_stages.empty());
 }
 
 } // namespace

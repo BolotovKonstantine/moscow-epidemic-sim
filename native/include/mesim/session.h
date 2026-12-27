@@ -90,6 +90,7 @@ struct SnapshotRequest {
 	std::vector<int32_t> tiles;      // пары (ix, iy) участков 2 км, для которых нужны точки
 	uint32_t max_points = 0;         // не больше kSnapshotPointLimit
 	std::vector<uint32_t> selected;  // подробности этих ID, не больше kMaxJournalIds
+	bool with_disease = false;       // истинные стадии, заражения и нулевой пациент (#119); без этого снимок их не выдаёт
 	bool with_hash = false;          // посчитать хеш состояния (проверки, не для каждого кадра)
 };
 
@@ -98,7 +99,6 @@ struct SnapshotRequest {
 // с номером куска, внешний вход «gateway:<номер>».
 struct SelectedPerson {
 	uint32_t id = 0;
-	uint8_t stage = 0;            // Stage: истинная стадия
 	uint8_t age = 0, role = 0, flags = 0;
 	uint16_t profile = 0;
 	uint32_t household = 0, home = 0;
@@ -132,6 +132,14 @@ struct SelectedPerson {
 	std::vector<uint32_t> journal_routes;
 	std::vector<std::string> journal_route_refs;
 	std::vector<uint8_t> journal_route_modes;
+	// Болезнь (#119) — истинное состояние, только по запросу with_disease; иначе stage — S, infected — false.
+	uint8_t stage = 0;            // Stage
+	bool infected = false;        // заражён (или был заражён), в том числе нулевой пациент
+	InfectionRecord infection;    // когда, кем и где; источник — модельная атрибуция
+	std::string infection_ref;    // здание (семьи, места, посещения) или маршрут рейса
+	uint8_t infection_mode = 0;   // вид транспорта рейса
+	std::vector<uint32_t> infection_chain;  // источник, его источник, … до нулевого пациента
+	std::vector<StageRecord> stages;        // переходы стадий по возрастанию времени
 };
 
 struct Snapshot {
@@ -154,15 +162,19 @@ struct Snapshot {
 	std::vector<float> point_xy;
 	std::vector<uint32_t> point_id;
 	std::vector<uint8_t> point_where;
+	std::vector<uint8_t> point_stage;  // Stage; пусто без with_disease
 	uint64_t points_total = 0;
 	std::vector<SelectedPerson> selected;  // в порядке запроса; ID вне населения пропускаются
 	uint32_t journals = 0;            // журналов ведётся
 	uint64_t journal_refused = 0;     // включений журнала сверх предела
-	// Болезнь — истинные числа, не наблюдения мэра (#118). Без болезни в сценарии has_disease == false.
+	// Болезнь — истинные числа, не наблюдения мэра (#118). has_disease — болезнь есть в сценарии;
+	// остальное заполнено только при with_disease (disease_shown).
 	bool has_disease = false;
+	bool disease_shown = false;
 	uint64_t stages[kStages] = {};             // сумма равна persons
 	uint64_t infections[kPresenceKinds] = {};  // заражений с начала по виду группы, без нулевого пациента
 	uint32_t patient_zero = kNoSource;
+	float patient_x = 0.0f, patient_y = 0.0f;  // его положение
 	std::vector<StageRecord> patient_stages;        // все его переходы
 	std::vector<InfectionRecord> patient_infected;  // кого заразил он; первая запись — он сам
 	bool has_hash = false;

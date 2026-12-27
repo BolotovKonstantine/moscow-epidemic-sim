@@ -7,6 +7,8 @@ extends SceneTree
 # включается на границе интервала (на паузе — при продолжении) и пишет только с неё; движущийся житель
 # остаётся тем же при уходе камеры и выгрузке участка и на общем виде; клик мимо точек и выбор здания
 # снимают выбор, повторный выбор начинает журнал заново; карточка помещается в окно и прокручивается.
+# Болезнь (#119): без показа ни карточка, ни карта, ни снимок её не раскрывают; с показом стадия, источник, место
+# и цепочка карточки — из снимка, источник помечен как модельная атрибуция, ссылка выбирает жителя.
 # Если есть пакет moscow-2021 с sim/ и хранилище data/processed/session-store — карточка и маршрут
 # жителей полного региона в 8:00 (пешком, машиной, транспортом) и стоимость снимка с выбранным.
 # Запуск: godot --headless --path game --script ../tests/integration/person_pick.gd [-- --mini]
@@ -26,6 +28,7 @@ func _initialize() -> void:
 		quit(1)
 		return
 	await _test_mini()
+	await _test_disease()
 	if not "--mini" in OS.get_cmdline_user_args():
 		await _test_full()
 	print("FAIL: %d" % failures if failures else "OK: все проверки выбора жителя пройдены")
@@ -250,6 +253,135 @@ func _test_mini() -> void:
 	card.queue_free()
 	client.queue_free()
 	DirAccess.remove_absolute(scenario)
+
+
+## Вспышка в мини-городе через переключатель панели слоёв, карту и карточку.
+func _test_disease() -> void:
+	var fixture := ProjectSettings.globalize_path("res://").path_join(FIXTURE).simplify_path()
+	var scenario := ProjectSettings.globalize_path("user://test-person-disease.json")
+	var file := FileAccess.open(scenario, FileAccess.WRITE)
+	var config: Dictionary = JSON.parse_string(FileAccess.get_file_as_string("res://scenarios/test_epidemic.json"))
+	config["package"] = {"id": "synthetic-mini-city"}
+	for key in ["schema_version", "seed", "start_weekday", "interval_s", "days"]:
+		config[key] = int(config[key])
+	for kind: String in config.disease.contact_rate_per_h:
+		config.disease.contact_rate_per_h[kind] *= 4.0   # мини-город мал: иначе вспышка гаснет
+	config.disease.patient_zero.draw.age = [25, 60]
+	file.store_string(JSON.stringify(config))
+	file.close()
+	var client := SimSessionClient.new()
+	var map := MapView.new()
+	var card := PersonCard.new()
+	var panel := MapLayerPanel.new()
+	for node: Node in [client, map, card, panel]:
+		root.add_child(node)
+	map.people.bind(client)
+	card.bind(client)
+	map.person_changed.connect(card.show_person)
+	card.person_requested.connect(map.focus_person)
+	panel.bind(map)
+	if not await start(client, fixture, scenario, ProjectSettings.globalize_path("user://test-person-store")):
+		return
+	var time := 9 * 86400 + 12 * 3600
+	var shape := await fresh(client, time)
+	var grid := Rect2(int(shape.tile_x0) * 2000.0, int(shape.tile_y0) * 2000.0, int(shape.tile_nx) * 2000.0,
+		int(shape.tile_ny) * 2000.0)
+	map.meters_per_pixel = 1.0
+	map.people.update_view(grid.grow(-1.0), 1.0)
+	var patient_mark: Node2D = map.people.get_node("PatientZero")
+
+	# Показ выключен (так видит игрок): болезни нет ни в снимке, ни в точках, ни в карточке.
+	map.set_person(0)
+	var snap := await fresh(client, time)
+	check(snap.has_disease and not snap.disease_shown and not snap.has("patient_zero"), "по умолчанию снимок не раскрывает болезнь")
+	check(not client.selected_person().has("disease") and not card.text().contains("Болезнь"), "карточка без болезни")
+	check(point_stages(snap).max() == 0, "точки без стадий")
+	check(not patient_mark.visible and panel._disease_box.visible and not panel._disease_legend.visible, "кольца и легенды стадий нет")
+
+	# Показ включён переключателем: точки, числа и кольцо — из снимка.
+	panel._disease.button_pressed = true
+	check(client.show_disease, "переключатель включает показ")
+	snap = await fresh(client, time)
+	var zero := int(snap.patient_zero)
+	check(snap.disease_shown and patient_mark.visible and patient_mark.get("at") == snap.patient_position, "кольцо у нулевого пациента")
+	var by_stage := {}
+	for stage in point_stages(snap):
+		by_stage[SimSessionClient.STAGES[stage]] = by_stage.get(SimSessionClient.STAGES[stage], 0) + 1
+	var infected := 0
+	for stage: String in SimSessionClient.STAGES:
+		check(int(snap.point_id.size()) < int(snap.persons) or by_stage.get(stage, 0) == int(snap.stages[stage]),
+			"точек стадии %s: %d из %d" % [stage, by_stage.get(stage, 0), int(snap.stages[stage])])
+		infected += int(snap.stages[stage]) if stage != "S" else 0
+	check(infected > 5 and panel.legend_text("people").contains(PersonCard.STAGES.S + " — "), "вспышка идёт: заражены %d" % infected)
+
+	# В одной точке первым выбирается нарисованный сверху — не восприимчивый.
+	var stages := point_stages(snap)
+	var stage_of := {}
+	for i in snap.point_id.size():
+		stage_of[int(snap.point_id[i])] = stages[i]
+	var mixed := false
+	var groups := by_position(snap)
+	for p: Vector2 in groups:
+		var values := Array(groups[p]).map(func(id: int) -> int: return stage_of[id])
+		if values.max() > 0 and values[0] == 0:
+			mixed = true
+			check(stage_of[map.people.people_at(p, 0.01)[0]] > 0, "клик по общей точке выбирает больного первым")
+	check(mixed, "есть общая точка здоровых и заражённых")
+
+	# Нулевой пациент: кнопка выбирает его и переводит карту к нему.
+	map.look_at_point(grid.end, 1.0)
+	panel._to_patient.pressed.emit()
+	snap = await fresh(client, time)
+	var person := client.selected_person()
+	check(map.person_id == zero and int(person.id) == zero, "кнопка выбирает нулевого пациента")
+	check(map.view_rect().has_point(snap.patient_position), "карта перешла к нулевому пациенту")
+	check(person.disease.source == -1 and person.disease.stage == snap.patient_stages[-1].stage, "его болезнь: %s" % [person.disease])
+	check(card.text().contains("нулевой пациент: заражён") and card.text().contains("заразил: %d" % snap.patient_infected.size()),
+		"карточка нулевого пациента")
+
+	# Каждый заражённый: карточка соответствует снимку, источник помечен; ссылка цепочки выбирает источник.
+	var checked := 0
+	var linked := false
+	for id: int in stage_of:
+		if stage_of[id] == 0 or id == zero or checked >= 12:
+			continue
+		checked += 1
+		map.set_person(id)
+		snap = await fresh(client, time)
+		var d: Dictionary = client.selected_person().disease
+		var text := card.text()
+		check(d.stage == SimSessionClient.STAGES[stage_of[id]] and d.stages[-1].stage == d.stage, "стадия %d в карточке и точке" % id)
+		check(text.contains("[b]Болезнь[/b]: %s" % PersonCard.STAGES[d.stage]) and text.contains(PersonCard.INFECTED_AT[d.kind]), "карточка %d: стадия и место" % id)
+		check(text.contains("[url=%d]" % int(d.source)) and text.contains("модельная атрибуция"), "источник %d помечен" % int(d.source))
+		check(not String(d.ref).is_empty() and text.contains(String(d.ref)), "место заражения %s" % d.ref)
+		check(d.chain[0] == d.source and d.chain[-1] == zero, "цепочка до нулевого пациента: %s" % d.chain)
+		if d.chain.size() > 1 and not linked:
+			linked = true
+			card._text.meta_clicked.emit(str(d.source))
+			snap = await fresh(client, time)
+			check(map.person_id == int(d.source) and int(client.selected_person().id) == int(d.source), "ссылка выбирает источник")
+			check(client.selected_person().disease.chain == d.chain.slice(1), "цепочка источника — продолжение")
+	check(checked > 5 and linked, "проверено заражённых: %d" % checked)
+
+	# Выключение снова скрывает всё.
+	panel._disease.button_pressed = false
+	snap = await fresh(client, time)
+	check(not snap.disease_shown and not patient_mark.visible and not card.text().contains("Болезнь"), "после выключения болезнь скрыта")
+	print("OK: болезнь: заражены %d, проверено карточек %d" % [infected, checked])
+	client.stop()
+	for node: Node in [panel, map, card, client]:
+		node.queue_free()
+	DirAccess.remove_absolute(scenario)
+
+
+## Стадии точек снимка по порядку point_id — из UV мешей, как их видит шейдер.
+static func point_stages(snap: Dictionary) -> Array:
+	var stage_of := {}
+	for key: Vector2i in snap.point_tiles:
+		var tile: Dictionary = snap.point_tiles[key]
+		for i in tile.ids.size():
+			stage_of[tile.ids[i]] = roundi(tile.uv[i * 4].x / 4.0) / 16
+	return Array(snap.point_id).map(func(id: int) -> int: return stage_of[id])
 
 
 ## Полный регион: в 8:00 понедельника по жителю каждого вида поездки — карточка, маршрут и журнал.

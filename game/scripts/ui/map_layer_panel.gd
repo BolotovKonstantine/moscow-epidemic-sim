@@ -44,6 +44,11 @@ var _boxes := {}     # слой → CheckBox
 var _legends := {}   # слой → VBoxContainer
 var _people_status := Label.new()   # время снимка, точки и предел слоя «Жители сейчас»
 var _people_moving := CheckBox.new()
+var _disease_box := VBoxContainer.new()   # болезнь (#119): виден, если она есть в сценарии
+var _disease := CheckBox.new()
+var _disease_legend := VBoxContainer.new()
+var _stage_labels := {}                   # стадия → Label с числом жителей
+var _to_patient := Button.new()
 var _list := VBoxContainer.new()
 var _scroll := ScrollContainer.new()
 var _header := Button.new()
@@ -157,6 +162,57 @@ func _sync_people() -> void:
 		else:
 			text += " Общий вид — участки 2 км; точки — при %.0f м/пикс. и ближе." % MapTheme.PEOPLE_POINTS_MAX_MPP
 	_people_status.text = text
+	_sync_disease()
+
+
+## Отладочный показ болезни: переключатель — при болезни в сценарии, числа и переход к нулевому пациенту —
+## когда снимок их содержит.
+func _sync_disease() -> void:
+	var client := _map.people.client
+	var snap := client.snapshot if client != null else {}
+	var shown: bool = snap.get("disease_shown", false)
+	var changed: bool = _disease_box.visible != snap.get("has_disease", false) or _disease_legend.visible != shown
+	_disease_box.visible = snap.get("has_disease", false)
+	_disease_legend.visible = shown
+	if client != null:
+		_disease.set_pressed_no_signal(client.show_disease)
+	if shown:
+		for stage: String in _stage_labels:
+			_stage_labels[stage].text = "%s — %s" % [PersonCard.STAGES[stage], _number(int(snap.stages[stage]))]
+	if changed:
+		_fit()
+
+
+func _disease_section(margin: float) -> VBoxContainer:
+	_disease_box.add_theme_constant_override("separation", 1)
+	_disease_box.visible = false
+	_disease.text = "болезнь: истинное состояние (отладка)"
+	_disease.focus_mode = Control.FOCUS_NONE
+	_disease.add_theme_font_size_override("font_size", 12)
+	_disease.add_theme_color_override("font_color", Color("#333333"))
+	_disease.toggled.connect(func(on: bool): _map.people.client.set_show_disease(on))
+	_disease_box.add_child(_indented(_disease, margin))
+	_disease_legend.add_theme_constant_override("separation", 1)
+	_disease_legend.visible = false
+	_note(_disease_legend, "Цвет точки вблизи — стадия, а не местонахождение; двойное кольцо — нулевой пациент. Мэр этого не видит:", margin)
+	for stage: String in SimSessionClient.STAGES:
+		_stage_labels[stage] = _row(_disease_legend, [MapTheme.STAGE_COLORS[stage]], PersonCard.STAGES[stage], margin)
+	_to_patient.text = "Показать нулевого пациента"
+	_to_patient.focus_mode = Control.FOCUS_NONE
+	_to_patient.add_theme_font_size_override("font_size", 12)
+	_to_patient.pressed.connect(func(): _map.focus_person(int(_map.people.client.snapshot.get("patient_zero", -1))))
+	_disease_legend.add_child(_indented(_to_patient, margin))
+	_disease_box.add_child(_disease_legend)
+	return _disease_box
+
+
+static func _indented(node: Control, margin: float) -> HBoxContainer:
+	var row := HBoxContainer.new()
+	var spacer := Control.new()
+	spacer.custom_minimum_size = Vector2(margin, 0)
+	row.add_child(spacer)
+	row.add_child(node)
+	return row
 
 
 ## Текст легенды слоя (для тестов): все подписи через перевод строки.
@@ -223,6 +279,7 @@ func _legend(layer: String) -> VBoxContainer:
 			status_row.add_child(spacer)
 			status_row.add_child(_people_status)
 			box.add_child(status_row)
+			box.add_child(_disease_section(margin))
 			_note(box, "Вблизи — точка на жителя по виду местонахождения:", margin)
 			for where: String in SimSessionClient.WHEREABOUTS:
 				_row(box, [MapTheme.PERSON_COLORS[where]], PERSON_NAMES[where], margin)
@@ -233,12 +290,7 @@ func _legend(layer: String) -> VBoxContainer:
 			_people_moving.add_theme_font_size_override("font_size", 12)
 			_people_moving.add_theme_color_override("font_color", Color("#333333"))
 			_people_moving.toggled.connect(func(on: bool): _map.people.set_only_moving(on))
-			var moving_row := HBoxContainer.new()
-			var moving_spacer := Control.new()
-			moving_spacer.custom_minimum_size = Vector2(margin, 0)
-			moving_row.add_child(moving_spacer)
-			moving_row.add_child(_people_moving)
-			box.add_child(moving_row)
+			box.add_child(_indented(_people_moving, margin))
 	var source: Array = SOURCES[layer]
 	var mark: String = {"estimated": "Оценка. ", "model": "Модельная разбивка. ", "setting": "Игровая настройка. ", "observed": ""}[source[1]]
 	_note(box, "%sИсточник: %s" % [mark, source[0]], margin, source[1] != "observed")
@@ -262,7 +314,7 @@ static func _number(value: float) -> String:
 	return text + out
 
 
-func _row(box: VBoxContainer, colors: Array, text: String, margin: float) -> void:
+func _row(box: VBoxContainer, colors: Array, text: String, margin: float) -> Label:
 	var row := HBoxContainer.new()
 	row.add_theme_constant_override("separation", 6)
 	var spacer := Control.new()
@@ -280,6 +332,7 @@ func _row(box: VBoxContainer, colors: Array, text: String, margin: float) -> voi
 	label.add_theme_color_override("font_color", Color("#333333"))
 	row.add_child(label)
 	box.add_child(row)
+	return label
 
 
 func _note(box: VBoxContainer, text: String, margin: float, estimated := false) -> void:

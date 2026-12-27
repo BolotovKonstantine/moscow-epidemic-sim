@@ -18,6 +18,8 @@ const DEFAULT_STORE := "user://session-store"
 const WEEKDAYS: Array[String] = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
 ## Виды местонахождения ядра (Whereabouts) по порядку: point_where снимка — номер в этом списке.
 const WHEREABOUTS: Array[String] = ["home", "place", "outside", "visit", "walk", "car", "wait", "ride", "return"]
+## Стадии болезни ядра (Stage) по порядку: point_stage — номер в этом списке.
+const STAGES: Array[String] = ["S", "E", "Ip", "Ia", "Is", "V", "H", "R", "D"]
 const SECONDS_PER_DAY := 86400
 
 var session: RefCounted = null   # SimSession; null — нативное ядро не загружено
@@ -28,6 +30,9 @@ var last_speed_index := 1        # ступень, к которой возвр�
 var point_tiles := PackedInt32Array()   # запрос точек карты (#46): участки 2 км парами (ix, iy)
 var point_limit := 0
 var selected_id := -1            # выбранный житель (#47): его карточка, маршрут и журнал в снимках
+## Отладочный показ болезни (#119): истинные стадии, источник и нулевой пациент. Пока он выключен, ядро
+## не кладёт их в снимок, поэтому интерфейс не может их раскрыть.
+var show_disease := false
 var _status_key := ""
 var _failure := {}               # ошибка до ядра (сценарий не прочитан): держится до start или stop
 
@@ -122,6 +127,12 @@ func select_person(id: int) -> void:
 	_request_view()
 
 
+func set_show_disease(on: bool) -> void:
+	if on != show_disease:
+		show_disease = on
+		_request_view()
+
+
 ## Подробности выбранного жителя из последнего снимка ({} — нет выбора или ещё нет снимка с ним).
 func selected_person() -> Dictionary:
 	for person: Dictionary in snapshot.get("selected", []):
@@ -132,13 +143,14 @@ func selected_person() -> Dictionary:
 
 func _request_view() -> void:
 	var selected := PackedInt32Array([selected_id]) if selected_id >= 0 else PackedInt32Array()
-	request_snapshot(point_tiles, point_limit, selected)
+	request_snapshot(point_tiles, point_limit, selected, false, show_disease)
 
 
-## Что класть в снимки: точки участков 2 км (пары ix, iy), их предел, выбранные ID, хеш состояния.
-func request_snapshot(tiles := PackedInt32Array(), max_points := 0, selected := PackedInt32Array(), with_hash := false) -> void:
+## Что класть в снимки: точки участков 2 км (пары ix, iy), их предел, выбранные ID, хеш состояния, болезнь.
+func request_snapshot(tiles := PackedInt32Array(), max_points := 0, selected := PackedInt32Array(), with_hash := false,
+		with_disease := false) -> void:
 	if session != null:
-		session.request_snapshot(tiles, max_points, selected, with_hash)
+		session.request_snapshot(tiles, max_points, selected, with_hash, with_disease)
 
 
 func is_ready() -> bool:

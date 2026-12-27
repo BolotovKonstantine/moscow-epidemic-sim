@@ -30,7 +30,7 @@ godot --headless --path game --script ../tests/integration/map_pick.gd         #
 godot --headless --path game --script ../tests/integration/map_layers.gd       # слои карты и легенда
 godot --headless --path game --script ../tests/integration/sim_session.gd      # городская сессия через мост (#45)
 godot --headless --path game --script ../tests/integration/map_people.gd       # жители на карте (#46); -- --mini — без полного региона
-godot --headless --path game --script ../tests/integration/person_pick.gd      # выбор жителя, карточка и журнал (#47); -- --mini — без полного региона
+godot --headless --path game --script ../tests/integration/person_pick.gd      # выбор жителя, карточка и журнал (#47), показ болезни (#119); -- --mini — без полного региона
 godot --headless --path game --script ../tests/integration/display_independence.gd  # расчёт не зависит от камеры, FPS и слоёв (#48)
 godot --headless --path game --script ../tests/model/mobility_reference.gd     # эталон движения мини-города
 godot --headless --path game --script ../tests/model/mobility_reference.gd -- --update  # перезаписать expected.json сцен
