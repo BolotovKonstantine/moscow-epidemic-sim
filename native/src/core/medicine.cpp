@@ -345,6 +345,10 @@ void MedicineSim::check_visit(uint32_t now, uint32_t index) {
 	if (r.state != CareState::travelling || !mobility_->at_errand(r.id)) {
 		note(now, r, CareEventKind::miss);
 		++r.missed;
+		if (disease_->stage(r.id) != Stage::Is) {  // выздоровел или стал тяжёлым в дороге — новой записи не будет
+			set_state(r, CareState::closed);
+			return;
+		}
 		set_state(r, CareState::waiting);
 		push(boundary_after(now), Step::book, now, index);
 		return;
@@ -379,7 +383,7 @@ Status MedicineSim::book(uint32_t now, const std::vector<Event> &batch) {
 		r.booked = e.time;
 		r.slot = next_visit(c, earliest);
 		booked.push_back(e.index);
-		requests.push_back({ home_[r.id], c.building, car_[r.id], uint8_t(route_period_at(net, r.slot - early_s_)) });
+		requests.push_back({ home_[r.id], c.building, car_[r.id], uint8_t(route_period_at(net, r.slot - std::min(r.slot, early_s_))) });
 		requests.push_back({ c.building, home_[r.id], car_[r.id], uint8_t(route_period_at(net, r.slot + visit_s_)) });
 	}
 	if (booked.empty()) {
@@ -406,7 +410,7 @@ Status MedicineSim::book(uint32_t now, const std::vector<Event> &batch) {
 		}
 		note(r.booked, r, CareEventKind::book, r.slot);
 		set_state(r, CareState::booked);
-		const uint32_t ready = r.slot - early_s_;
+		const uint32_t ready = r.slot - std::min(r.slot, early_s_);  // запас бывает длиннее времени от начала сценария
 		r.depart = std::max(now, ready - std::min(ready, there.time_s));
 		plans_[booked[i]] = { there, back };
 		push(r.depart / kSecondsPerMinute * kSecondsPerMinute, Step::depart, r.depart, booked[i]);
@@ -521,7 +525,7 @@ TripDecision MedicineSim::decide(uint32_t id, TripKind kind, uint32_t t) const {
 		return d;
 	}
 	// Записи есть только у тех, у кого симптомы появились раньше этой минуты.
-	const Stage stage = disease_->stage(id);
+	const Stage stage = disease_->stage_at(id, t);  // внутри окна стадия могла смениться
 	if (stage != Stage::Is && stage != Stage::R) {
 		return d;
 	}

@@ -190,7 +190,7 @@ static func run(m: Dictionary, planner, scene: Dictionary, seed: int, profiles: 
 				var home: Dictionary = planner.endpoint_building(scene.residents[id].home)
 				var place: Dictionary = planner.endpoint_building(m.clinics[clinic])
 				var profile: String = scene.residents[id].profile
-				r.there = planner.choose(profile, home, place, planner.period_at(r.slot - m.early))
+				r.there = planner.choose(profile, home, place, planner.period_at(maxi(0, r.slot - m.early)))
 				r.back = planner.choose(profile, place, home, planner.period_at(r.slot + m.visit))
 				if r.there.mode == "none" or r.back.mode == "none":
 					log.append([item[2], id, "no_path", clinic])
@@ -223,8 +223,11 @@ static func run(m: Dictionary, planner, scene: Dictionary, seed: int, profiles: 
 				else:
 					log.append([now, id, "miss", clinic])
 					r.days[-1][1] = now
-					r.state = State.WAITING
-					heap.push([after.call(now), Kind.BOOK, now, id])
+					if stage_before.call(id, now) == "Is":
+						r.state = State.WAITING
+						heap.push([after.call(now), Kind.BOOK, now, id])
+					else:  # выздоровел или стал тяжёлым в дороге
+						r.state = State.CLOSED
 			Kind.RESULT:
 				log.append([item[2], id, "positive" if r.positive else "negative", clinic])
 	log.sort_custom(func(a, b):

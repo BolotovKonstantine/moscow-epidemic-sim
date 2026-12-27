@@ -443,7 +443,7 @@ void test_stay_home_share() {
 	CHECK(trips.init(disease, StayHomeSettings(), 9, profile.data(), n).code == StatusCode::invalid_argument);
 }
 
-// ---------- Сцены epidemic_mini и clinic_mini ----------
+// ---------- Сцены epidemic_mini, clinic_mini и clinic_early ----------
 
 StayHomeSettings scene_levels(const json::Value *v) {
 	StayHomeSettings s;
@@ -685,7 +685,7 @@ MedicineSettings city_medicine() {
 	s.clinic_visits_per_1000 = 40.0;
 	s.arrive_early_min = 2;
 	s.test_sensitivity = 0.8;
-	s.isolation_days = 2;
+	s.isolation_days = 14;
 	return s;
 }
 
@@ -835,7 +835,8 @@ CityOutcome run_city(mini_world::World &w, PathCache &cache, uint32_t days, unsi
 		gate.trips = &medicine;
 		mobility.set_presence_observer(&medicine);
 	}
-	bool conserved = true;
+	bool conserved = true, held = true;
+	uint32_t recovering = 0;
 	for (uint32_t t = 3 * 3600; t <= days * kDay; t += 3 * 3600) {
 		while (mobility.now() < t) {
 			CHECK(mobility.advance_to(std::min(t, mobility.now() + step)).ok());
@@ -846,7 +847,19 @@ CityOutcome run_city(mini_world::World &w, PathCache &cache, uint32_t days, unsi
 			CHECK(disease.now() == t && disease.conserved() && sim.groups_consistent());
 			out.epidemic.hashes.push_back(disease.state_hash());
 		}
+		if (care != nullptr) {
+			// Изоляция держит дома и в секунду смены стадии, до которой расчёт ещё не дошёл.
+			for (const CareRecord &r : medicine.records()) {
+				const uint32_t change = disease.next_change(r.id);
+				if (disease.stage(r.id) == Stage::V && r.isolated_until != 0 && change != kNoEvent && change >= r.result && change < r.isolated_until &&
+						disease.stage_at(r.id, change) == Stage::R) {
+					++recovering;
+					held = held && medicine.decide(r.id, TripKind::outbound, change) == TripDecision::skip;
+				}
+			}
+		}
 	}
+	CHECK(held && (care == nullptr || care->seek_care.behavior[0] == 0.0 || recovering > 0));
 	CHECK(mobility.violation_count() == 0 && sim.stats().violations == 0);
 	out.epidemic.infections = infections_of(sim);
 	out.epidemic.transitions = transitions_of(disease);
@@ -980,7 +993,7 @@ int main(int argc, char **argv) {
 	for (uint32_t seed : { 1u, 2u, 3u }) {
 		test_random(seed);
 	}
-	for (const char *name : { "epidemic_mini", "clinic_mini" }) {
+	for (const char *name : { "epidemic_mini", "clinic_mini", "clinic_early" }) {
 		test_scene(argv[1], name, 1, kDay, 128);
 		test_scene(argv[1], name, 4, 1801, 1);
 		test_scene(argv[1], name, 8, 37, 1);
