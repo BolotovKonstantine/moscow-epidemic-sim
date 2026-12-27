@@ -1656,6 +1656,7 @@ Status MobilitySim::generate_day(uint32_t day) {
 		block.day = day;
 		block.first.clear();
 		block.slot.clear();
+		block.route.clear();
 	}
 	uint32_t next_group = 0;
 	for (uint32_t number = 0; number < all.size(); ++number) {
@@ -1680,6 +1681,7 @@ Status MobilitySim::generate_day(uint32_t day) {
 			run.first_group = layout_.first_ride(day) + next_group;
 			block.first.push_back(next_group);
 			block.slot.push_back(slot);
+			block.route.push_back(run.route);
 			next_group += fleet_.wagons[net.route_mode[run.route]];
 		}
 		if (options_.keep_runs) {
@@ -1918,6 +1920,7 @@ PresencePlace MobilitySim::describe(uint32_t group) const {
 			out.a = block.day;
 			out.b = uint32_t(std::upper_bound(block.first.begin(), block.first.end(), at) - block.first.begin()) - 1;
 			out.c = at - block.first[out.b];
+			out.route = block.route[out.b];
 			break;
 		}
 	}

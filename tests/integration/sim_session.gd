@@ -125,15 +125,20 @@ func _test_disease() -> void:
 	check(not bad.ok and String(bad.message).contains("infectiousness.Is"), "неверная заразность: %s" % bad)
 	check(s.start(fixture, text, store).ok and wait_state(s, ["ready"]), "сценарий болезни: %s" % s.get_status())
 	var snap := reach(s, 0)
-	check(snap.has_disease and snap.stages.E == 1 and snap.stages.S == snap.persons - 1, "один нулевой пациент: %s" % snap.stages)
+	check(snap.has_disease and not snap.disease_shown, "без запроса снимок болезнь не показывает")
+	for key in ["stages", "infections", "patient_zero", "patient_position", "patient_stages", "patient_infected"]:
+		check(not snap.has(key), "без запроса в снимке нет %s" % key)
+	s.request_snapshot(PackedInt32Array(), 0, PackedInt32Array(), false, true)
+	snap = reach(s, 0)
+	check(snap.disease_shown and snap.stages.E == 1 and snap.stages.S == snap.persons - 1, "один нулевой пациент: %s" % snap.stages)
 	var zero: int = snap.patient_zero
-	s.request_snapshot(PackedInt32Array(), 0, PackedInt32Array([zero]), true)
+	s.request_snapshot(PackedInt32Array(), 0, PackedInt32Array([zero]), true, true)
 	snap = reach(s, 10 * DAY)
 	var total := 0
 	for stage in snap.stages:
 		total += int(snap.stages[stage])
 	check(total == snap.persons, "стадии в сумме %d не равны населению %d" % [total, snap.persons])
-	check(snap.selected.size() == 1 and snap.selected[0].stage == snap.patient_stages[-1].stage, "стадия нулевого пациента")
+	check(snap.selected.size() == 1 and snap.selected[0].disease.stage == snap.patient_stages[-1].stage, "стадия нулевого пациента")
 	check(snap.patient_stages[0].stage == "E" and snap.patient_stages.size() >= 3, "его переходы: %s" % [snap.patient_stages])
 	check(snap.selected[0].journal_pinned and not snap.selected[0].journal.is_empty(), "журнал нулевого пациента")
 	for x in snap.patient_infected:

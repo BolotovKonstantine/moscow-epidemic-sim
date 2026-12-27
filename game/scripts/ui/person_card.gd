@@ -7,7 +7,11 @@ extends PanelContainer
 # вместимость места) — курсивом с пометкой «оценка», настройки игры (профиль, личное расписание) — с
 # пометкой «настройка игры», отсутствующее — `unknown`. Журнал ведётся только у выбранного: с границы
 # интервала после выбора (у журнала сценария — с начала), последние записи кольца ядра; прежней истории нет.
+# Болезнь (#119) — только при отладочном показе: истинная стадия, переходы, кто и где заразил. Источник —
+# модельная атрибуция; ссылки цепочки выбирают жителя (person_requested).
 # Карточка обновляется с каждым снимком и прокручивается, если не помещается в окно.
+
+signal person_requested(id: int)
 
 const WIDTH := 340.0
 const MARGIN := 8.0
@@ -35,6 +39,12 @@ const TRANSIT_MODES := {
 	"bus": "автобус", "share_taxi": "маршрутка", "trolleybus": "троллейбус", "tram": "трамвай", "light_rail": "лёгкое метро",
 	"monorail": "монорельс", "train": "электричка", "subway": "метро",
 }
+const STAGES := {
+	"S": "не болел", "E": "заражён, ещё не заразен", "Ip": "заразен, симптомов ещё нет", "Ia": "заразен, без симптомов",
+	"Is": "болен, есть симптомы", "V": "тяжело болен", "H": "в больнице", "R": "выздоровел", "D": "умер",
+}
+const INFECTED_AT := {"household": "дома, от семьи", "collective": "на месте занятий, в коллективе", "visit": "на посещении", "ride": "в поездке"}
+const CHAIN_SHOWN := 8         # звеньев цепочки заражения в карточке
 const ARRIVED := {"home": "дома", "place": "на месте занятий", "outside": "вне региона", "visit": "на посещении"}
 const AGE_GROUPS := [[0, 5], [6, 17], [18, 29], [30, 44], [45, 59], [60, 74], [75, 200]]   # docs/model.md
 # Флаги назначения места (PlaceFlag ядра).
@@ -70,6 +80,7 @@ func _init() -> void:
 	_text.add_theme_font_size_override("normal_font_size", 13)
 	_text.add_theme_font_size_override("bold_font_size", 15)
 	_text.add_theme_font_size_override("italics_font_size", 13)
+	_text.meta_clicked.connect(func(meta: Variant): person_requested.emit(int(str(meta))))
 	_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	_scroll.custom_minimum_size.x = WIDTH - 2.0 * PADDING
 	_scroll.add_child(_text)
@@ -151,17 +162,63 @@ static func card_text(id: int, person: Dictionary, snap: Dictionary, candidates 
 	lines.append("  • социально-экономический: %s" % SOCIO.get(person.get("socio", ""), UNKNOWN))
 	lines.append("  • транспорт: %s" % TRANSPORT.get(person.get("transport", ""), UNKNOWN))
 	lines.append("  • контактная активность: %s" % CONTACT.get(person.get("contact", ""), UNKNOWN))
-	lines.append("  • здоровье: %s (смысл задаёт сценарий болезни, этап 4)" % HEALTH.get(person.get("health", ""), UNKNOWN))
+	lines.append("  • здоровье: %s (влияет на течение болезни, числа — в сценарии)" % HEALTH.get(person.get("health", ""), UNKNOWN))
 	lines.append("  • поведение: %s" % BEHAVIOR.get(person.get("behavior", ""), UNKNOWN))
 	lines.append("")
 	if not snap.is_empty():
 		lines.append("[b]Сейчас[/b] [color=#6b6b6b]· %s[/color]" % SimSessionClient.format_time(int(snap.time), int(snap.weekday)))
 	lines.append(_where(person, clock))
 	lines.append("")
+	if person.has("disease"):
+		lines.append_array(_disease(person, snap, clock))
+		lines.append("")
 	lines.append_array(_trip(person.get("trip", {}), clock))
 	lines.append("")
 	lines.append_array(_journal(person, clock))
 	return "\n".join(lines)
+
+
+## Болезнь жителя: истинное состояние модели, не наблюдение мэра.
+static func _disease(p: Dictionary, snap: Dictionary, clock: Callable) -> PackedStringArray:
+	var d: Dictionary = p.disease
+	var zero := int(snap.get("patient_zero", -1))
+	var lines := PackedStringArray(["[b]Болезнь[/b]: %s [color=#6b6b6b]· истинное состояние, отладка[/color]" % STAGES.get(d.stage, UNKNOWN)])
+	if not d.get("infected", false):
+		return lines
+	if int(d.source) < 0:
+		lines.append("  нулевой пациент: заражён в начале сценария, %s" % clock.call(int(d.time)))
+	else:
+		var where: String = INFECTED_AT.get(d.kind, UNKNOWN)
+		if d.kind == "ride":
+			where += ": %s, рейс суток %d №%d, вагон %d" % [_route_text(d.get("mode", ""), d.get("ref", "")), int(d.day) + 1,
+				int(d.run), int(d.wagon) + 1]
+		else:
+			where += " · здание %s" % _ref(d.get("ref", ""))
+		lines.append("  заражён %s · %s" % [clock.call(int(d.time)), where])
+		lines.append("  источник: %s · %s" % [_person_link(int(d.source), zero), _model("выбор модели среди заразных рядом")])
+		var chain: PackedInt32Array = d.chain
+		if chain.size() > 1:
+			var parts := PackedStringArray()
+			for i in mini(chain.size(), CHAIN_SHOWN):
+				parts.append(_person_link(chain[i], zero))
+			if chain.size() > CHAIN_SHOWN:
+				parts.append("… ещё %d" % (chain.size() - CHAIN_SHOWN))
+			lines.append("  цепочка до нулевого пациента, %d: %s" % [chain.size(), " ← ".join(parts)])
+	for change: Dictionary in d.get("stages", []):
+		lines.append("  • %s · %s" % [clock.call(int(change.time)), STAGES.get(change.stage, UNKNOWN)])
+	if int(p.id) == zero:
+		var infected: Array = snap.get("patient_infected", [])
+		lines.append("  заразил: %d · %s" % [infected.size(), _model("по выбору модели")])
+		for i in mini(infected.size(), CHAIN_SHOWN):
+			var x: Dictionary = infected[i]
+			lines.append("  • %s · %s · %s" % [clock.call(int(x.time)), _person_link(int(x.id), zero), INFECTED_AT.get(x.kind, UNKNOWN)])
+		if infected.size() > CHAIN_SHOWN:
+			lines.append("  … ещё %d" % (infected.size() - CHAIN_SHOWN))
+	return lines
+
+
+static func _person_link(id: int, zero: int) -> String:
+	return "[url=%d][color=#1f5fbf]%s %d[/color][/url]" % [id, "нулевой пациент" if id == zero else "житель", id]
 
 
 static func _place(p: Dictionary) -> String:
@@ -334,6 +391,10 @@ static func _row(label: String, value: String) -> String:
 
 static func _estimated(text: String) -> String:
 	return "[i][color=#%s]%s · оценка[/color][/i]" % [ESTIMATED.to_html(false), text]
+
+
+static func _model(text: String) -> String:
+	return "[i][color=#%s]%s · модельная атрибуция[/color][/i]" % [ESTIMATED.to_html(false), text]
 
 
 static func _setting(text: String) -> String:

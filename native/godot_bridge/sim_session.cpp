@@ -92,11 +92,46 @@ Dictionary trip_dict(const mesim::SelectedPerson &p) {
 	return d;
 }
 
-Dictionary selected_dict(const mesim::SelectedPerson &p) {
+// Болезнь выбранного (#119): стадия, переходы и заражение — истинные значения, источник — модельная атрибуция.
+Dictionary disease_dict(const mesim::SelectedPerson &p) {
+	Dictionary d;
+	d["stage"] = String(mesim::stage_name(mesim::Stage(p.stage)));
+	d["infected"] = p.infected;
+	if (!p.infected) {
+		return d;
+	}
+	const mesim::InfectionRecord &r = p.infection;
+	const bool placed = r.place.a != mesim::kNoGroup;
+	d["time"] = int64_t(r.time);
+	d["source"] = or_minus_one(r.source, mesim::kNoSource);
+	d["kind"] = placed ? String(mesim::presence_kind_name(r.place.kind)) : String();
+	d["ref"] = String::utf8(p.infection_ref.c_str());
+	if (placed && r.place.kind == mesim::PresenceKind::ride) {
+		d["mode"] = String(mesim::transit_mode_name(p.infection_mode));
+		d["day"] = int64_t(r.place.a);
+		d["run"] = int64_t(r.place.b);
+		d["wagon"] = int64_t(r.place.c);
+	}
+	PackedInt32Array chain;
+	for (uint32_t id : p.infection_chain) {
+		chain.push_back(int32_t(id));
+	}
+	d["chain"] = chain;
+	Array stages;
+	for (const mesim::StageRecord &s : p.stages) {
+		Dictionary e;
+		e["time"] = int64_t(s.time);
+		e["stage"] = String(mesim::stage_name(s.to));
+		stages.push_back(e);
+	}
+	d["stages"] = stages;
+	return d;
+}
+
+Dictionary selected_dict(const mesim::SelectedPerson &p, bool disease) {
 	Dictionary d;
 	d["id"] = int64_t(p.id);
 	d["age"] = int64_t(p.age);
-	d["stage"] = String(mesim::stage_name(mesim::Stage(p.stage)));
 	d["role"] = String(mesim::role_name(mesim::Role(p.role)));
 	d["flags"] = int64_t(p.flags);
 	d["profile"] = int64_t(p.profile);
@@ -161,6 +196,9 @@ Dictionary selected_dict(const mesim::SelectedPerson &p) {
 		r["mode"] = String(mesim::transit_mode_name(p.route_mode));
 		routes[int64_t(p.route)] = r;
 	}
+	if (disease) {
+		d["disease"] = disease_dict(p);
+	}
 	return d;
 }
 
@@ -175,9 +213,10 @@ String hex64(uint64_t value) {
 }
 
 // Точки снимка по участкам 2 км (#46): {Vector2i(ix, iy): {vertices, uv, indices, ids}} — меш из квадратов
-// по точке: четыре вершины в положении жителя, UV.x = угол (±1) + 4 × вид местонахождения, UV.y = угол
+// по точке: четыре вершины в положении жителя, UV.x = угол (±1) + 4 × (вид местонахождения + 16 × стадия), UV.y = угол
 // (шейдер game/shaders/map_person.gdshader раздвигает углы на радиус в пикселях и берёт цвет вида из
-// палитры). ids — ID точек в порядке квадратов (по возрастанию). Участок точки — по её положению, как в ядре.
+// палитры). ids — ID точек в порядке квадратов (по возрастанию); рисуются сначала восприимчивые, потом
+// остальные стадии, иначе больного закрыли бы соседи по дому. Без болезни в снимке стадия — 0. Участок точки — по её положению, как в ядре.
 // MultiMesh здесь не годится: в Compatibility-рендере 2D MultiMesh на сотнях тысяч экземпляров в 20 раз
 // медленнее такого меша (замер #46).
 Dictionary point_tiles(const mesim::Snapshot &s) {
@@ -202,7 +241,7 @@ Dictionary point_tiles(const mesim::Snapshot &s) {
 		PackedInt32Array indices, ids;
 		Vector2 *v = nullptr, *t = nullptr;
 		int32_t *x = nullptr, *id = nullptr;
-		int32_t next = 0;
+		int32_t next = 0, front = 0, back = 0;  // индексы: восприимчивые — с начала, остальные — с конца
 	};
 	std::vector<Tile> tiles(keys.size());
 	for (size_t k = 0; k < keys.size(); ++k) {
@@ -215,18 +254,21 @@ Dictionary point_tiles(const mesim::Snapshot &s) {
 		t.t = t.uv.ptrw();
 		t.x = t.indices.ptrw();
 		t.id = t.ids.ptrw();
+		t.back = int32_t(count[k]);
 	}
+	const bool staged = !s.point_stage.empty();
 	static const float kCorner[4][2] = { { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, 1 } };
 	for (size_t i = 0; i < n; ++i) {
 		Tile &t = tiles[slot[i]];
 		const Vector2 p(s.point_xy[i * 2], s.point_xy[i * 2 + 1]);
-		const float code = 4.0f * float(s.point_where[i]);
+		const int stage = staged ? s.point_stage[i] : 0;
+		const float code = 4.0f * float(s.point_where[i] + 16 * stage);
 		const int32_t base = t.next * 4;
 		for (int c = 0; c < 4; ++c) {
 			t.v[base + c] = p;
 			t.t[base + c] = Vector2(kCorner[c][0] + code, kCorner[c][1]);
 		}
-		int32_t *x = t.x + t.next * 6;
+		int32_t *x = t.x + (stage == 0 ? t.front++ : --t.back) * 6;
 		x[0] = base;
 		x[1] = base + 1;
 		x[2] = base + 2;
@@ -255,8 +297,8 @@ void SimSession::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_status"), &SimSession::get_status);
 	ClassDB::bind_method(D_METHOD("set_speed", "intervals_per_second"), &SimSession::set_speed);
 	ClassDB::bind_method(D_METHOD("run_until", "time"), &SimSession::run_until);
-	ClassDB::bind_method(D_METHOD("request_snapshot", "tiles", "max_points", "selected", "with_hash"), &SimSession::request_snapshot,
-			DEFVAL(false));
+	ClassDB::bind_method(D_METHOD("request_snapshot", "tiles", "max_points", "selected", "with_hash", "with_disease"),
+			&SimSession::request_snapshot, DEFVAL(false), DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("set_snapshot_period_ms", "period_ms"), &SimSession::set_snapshot_period_ms);
 	ClassDB::bind_method(D_METHOD("set_journal", "id", "on"), &SimSession::set_journal);
 	ClassDB::bind_static_method("SimSession", D_METHOD("points_near", "vertices", "center", "radius"), &SimSession::points_near);
@@ -546,7 +588,7 @@ void SimSession::run_until(int64_t time) {
 }
 
 void SimSession::request_snapshot(const PackedInt32Array &tiles, int max_points, const PackedInt32Array &selected,
-		bool with_hash) {
+		bool with_hash, bool with_disease) {
 	mesim::SnapshotRequest request;
 	request.tiles.assign(tiles.ptr(), tiles.ptr() + tiles.size());
 	request.max_points = uint32_t(std::clamp<int64_t>(max_points, 0, mesim::kSnapshotPointLimit));
@@ -556,6 +598,7 @@ void SimSession::request_snapshot(const PackedInt32Array &tiles, int max_points,
 		}
 	}
 	request.with_hash = with_hash;
+	request.with_disease = with_disease;
 	{
 		std::lock_guard<std::mutex> lock(control_mutex_);
 		request_ = std::move(request);
@@ -614,6 +657,7 @@ void add_disease(const mesim::Snapshot &s, Dictionary &out) {
 	out["stages"] = stages;
 	out["infections"] = infections;
 	out["patient_zero"] = int64_t(s.patient_zero);
+	out["patient_position"] = Vector2(s.patient_x, s.patient_y);
 	Array course, infected;
 	for (const mesim::StageRecord &r : s.patient_stages) {
 		Dictionary d;
@@ -694,14 +738,15 @@ Dictionary SimSession::get_snapshot(bool force) {
 	out["point_tiles"] = point_tiles(s);
 	Array selected;
 	for (const mesim::SelectedPerson &p : s.selected) {
-		selected.push_back(selected_dict(p));
+		selected.push_back(selected_dict(p, s.disease_shown));
 	}
 	out["selected"] = selected;
 	out["journals"] = int64_t(s.journals);
 	out["journal_refused"] = int64_t(s.journal_refused);
 	out["journal_limit"] = int64_t(mesim::kMaxJournalIds);
 	out["has_disease"] = s.has_disease;
-	if (s.has_disease) {
+	out["disease_shown"] = s.disease_shown;
+	if (s.disease_shown) {
 		add_disease(s, out);
 	}
 	if (s.has_hash) {

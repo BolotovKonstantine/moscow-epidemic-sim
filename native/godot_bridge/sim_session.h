@@ -51,7 +51,7 @@ public:
 	void run_until(int64_t time);
 	// Что класть в снимки: точки участков 2 км (пары ix, iy), их предел, выбранные ID, хеш состояния.
 	void request_snapshot(const PackedInt32Array &tiles, int max_points, const PackedInt32Array &selected,
-			bool with_hash = false);
+			bool with_hash = false, bool with_disease = false);
 	// Журнал жителя (#47): включить или выключить на ближайшей границе интервала (команда ядра
 	// kCommandJournalOn/Off). На паузе команда ждёт продвижения; запись идёт с её границы.
 	void set_journal(int64_t id, bool on);

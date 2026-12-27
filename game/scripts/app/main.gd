@@ -14,6 +14,7 @@ extends Node
 # Жители идущей сессии — слой карты «Жители сейчас» (#46): точки вблизи, агрегаты участков на общем виде.
 # Клик по точке жителя (#47) открывает его карточку справа (профиль, место, положение, маршрут, журнал),
 # повторный клик по тому же месту — следующего из перекрывающихся; Esc снимает выбор.
+# Истинное состояние болезни (#119) — отладочный переключатель слоя «Жители сейчас», по умолчанию выключен.
 
 const PACKAGES_DIR := "../data/packages"
 const DEFAULT_MAP_DIR := "../data/processed/map-test"
@@ -97,6 +98,7 @@ func _setup_session(args: PackedStringArray, map_dir: String) -> void:
 	$Hud.add_child(_person_card)
 	_person_card.bind(_session)
 	_map.person_changed.connect(_person_card.show_person)
+	_person_card.person_requested.connect(_map.focus_person)
 	$Hud.add_child(_session_panel)
 	var credit: Control = $Hud/Attribution
 	credit.resized.connect(func(): _session_panel.set_bottom(credit.size.y))

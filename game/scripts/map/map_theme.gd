@@ -137,6 +137,14 @@ const PERSON_COLORS := {
 	"walk": Color("#1f9e6e"), "car": Color("#e0791f"), "wait": Color("#d62f2f"), "ride": Color("#2a6fd6"),
 	"return": Color("#8c1a1a"),
 }
+# Истинная стадия болезни (#119, отладочный показ): S — бледная, чтобы были видны остальные.
+const STAGE_COLORS := {
+	"S": Color("#a3abb5"), "E": Color("#d9b100"), "Ip": Color("#f08c1e"), "Ia": Color("#e07aa0"),
+	"Is": Color("#d62828"), "V": Color("#7b1fa2"), "H": Color("#2a6fd6"), "R": Color("#2a9d5c"), "D": Color("#1a1a1a"),
+}
+const PATIENT_ZERO := Color("#111111")
+const PATIENT_MARK_PX := 9.0            # двойное кольцо нулевого пациента
+const PERSON_FOCUS_MPP := 1.0           # масштаб перехода к жителю по ссылке
 const PERSON_RADIUS_PX := 1.8
 const PERSON_PICK_PX := 5.0             # клик выбирает жителя не дальше стольких пикселей от точки (#47)
 const PERSON_MARK_PX := 6.0             # кольцо выбранного жителя

@@ -13,8 +13,11 @@ extends Node2D
 # Выбор жителя (#47): клик ищет точки показанных мешей рядом (SimSession.points_near, без перебора
 # всего населения); выбранный — по ID, его кольцо и маршрут текущей или следующей поездки рисуются из
 # снимка (положение и геометрия ядра) на любом масштабе, в том числе на общем виде.
+# Болезнь (#119) — отладочный показ истинного состояния: если она есть в снимке, цвет точки — стадия, все,
+# кроме восприимчивых, нарисованы сверху и крупнее, у нулевого пациента двойное кольцо на любом масштабе.
 
 signal status_changed
+signal person_located(at: Vector2)   # положение жителя, к которому просили перейти (locate)
 signal selection_reset   # сессия остановлена или заменена: выбор жителя снят (#47)
 
 const PERSON_SHADER := preload("res://shaders/map_person.gdshader")
@@ -24,6 +27,7 @@ var enabled := true
 var tile_m := 2000.0
 var nodes := {}               # Vector2i участка → MeshInstance2D
 var tile_ids := {}            # Vector2i участка → ID точек в порядке квадратов меша (выбор жителя — #47)
+var tile_uv := {}             # Vector2i участка → UV меша: вид местонахождения и стадия точки
 var tile_vertices := {}       # Vector2i участка → вершины меша (четыре на точку) для выбора кликом
 var shown_points := 0         # точек в узлах из последнего снимка
 var window_points := 0        # всех жителей в запрошенных участках (points_total)
@@ -36,6 +40,8 @@ var requested := PackedInt32Array()
 var _material := ShaderMaterial.new()
 var _aggregates := Aggregates.new()
 var _selection := Selection.new()
+var _patient := PatientMark.new()
+var _locate_id := -1
 var _mpp := 1.0
 var _view := Rect2()
 
@@ -49,12 +55,21 @@ func _init() -> void:
 		colors.append(MapTheme.PERSON_COLORS[where])
 	colors.resize(16)
 	_material.set_shader_parameter("colors", colors)
+	var stage_colors := PackedColorArray()
+	for stage: String in SimSessionClient.STAGES:
+		stage_colors.append(MapTheme.STAGE_COLORS[stage])
+	stage_colors.resize(16)
+	_material.set_shader_parameter("stage_colors", stage_colors)
 	_aggregates.name = "Aggregates"
 	_aggregates.visible = false
 	add_child(_aggregates)
 	_selection.name = "Selection"
 	_selection.z_index = 2
 	add_child(_selection)
+	_patient.name = "PatientZero"
+	_patient.z_index = 2
+	_patient.visible = false
+	add_child(_patient)
 
 
 ## Привязать к клиенту сессии: снимки — сюда.
@@ -75,6 +90,7 @@ func set_enabled(on: bool) -> void:
 	if not on:
 		_clear_points()
 		_aggregates.visible = false
+		_patient.visible = false
 	elif client != null and not client.snapshot.is_empty():
 		show_snapshot(client.snapshot)
 	status_changed.emit()
@@ -87,6 +103,7 @@ func update_view(view: Rect2, mpp: float) -> void:
 	_material.set_shader_parameter("meters_per_pixel", mpp)
 	_aggregates.set_meters_per_pixel(mpp)
 	_selection.set_meters_per_pixel(mpp)
+	_patient.set_meters_per_pixel(mpp)
 	var mode := mpp <= MapTheme.PEOPLE_POINTS_MAX_MPP
 	if mode != points_mode:
 		points_mode = mode
@@ -140,11 +157,30 @@ func show_snapshot(snapshot: Dictionary) -> void:
 	_aggregates.set_data(snapshot)
 	_aggregates.visible = enabled and not points_mode and _aggregates.has_data()
 	window_points = int(snapshot.get("points_total", 0))
+	var disease: bool = snapshot.get("disease_shown", false)
+	_material.set_shader_parameter("by_stage", disease)
+	_patient.visible = enabled and disease
+	if disease:
+		_patient.show_at(snapshot.patient_position)
 	if enabled and points_mode:
 		_show_points(snapshot.get("point_tiles", {}))
 	_selection.show_person(client.selected_person() if client != null else {})
 	update_usec = Time.get_ticks_usec() - started
 	status_changed.emit()
+	_report_located()
+
+
+## Сообщить положение выбранного жителя (person_located): сразу или когда он придёт в снимке.
+func locate(id: int) -> void:
+	_locate_id = id
+	_report_located()
+
+
+func _report_located() -> void:
+	var person := client.selected_person() if client != null and _locate_id >= 0 else {}
+	if int(person.get("id", -1)) == _locate_id and _locate_id >= 0:
+		_locate_id = -1
+		person_located.emit(Vector2(float(person.x), float(person.y)))
 
 
 func _show_points(tiles: Dictionary) -> void:
@@ -172,6 +208,7 @@ func _show_points(tiles: Dictionary) -> void:
 			mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 		tile_ids[key] = tile.ids
 		tile_vertices[key] = tile.vertices
+		tile_uv[key] = tile.uv
 	for key: Vector2i in nodes.keys():
 		if not tiles.has(key):
 			_free_node(key)
@@ -198,6 +235,7 @@ func _free_node(key: Vector2i) -> void:
 	nodes.erase(key)
 	tile_ids.erase(key)
 	tile_vertices.erase(key)
+	tile_uv.erase(key)
 	node.free()
 
 
@@ -213,10 +251,11 @@ func show_selected() -> void:
 
 
 ## Жители у точки плоскости карты среди показанных точек: ID по возрастанию расстояния, при равном —
+## сначала нарисованные сверху (при показе болезни — все, кроме восприимчивых), затем
 ## по ID (у перекрывающихся точек — одно положение, например дом). Смотрит только участки 2 км,
 ## задевающие круг радиуса, и только их меши — не всё население.
 func people_at(map_point: Vector2, radius_m: float) -> PackedInt32Array:
-	var hits: Array[Array] = []   # [квадрат расстояния, ID]: ID — целое (во float32 ID больше 2²⁴ округляются)
+	var hits: Array[Array] = []   # [квадрат расстояния, слой, ID]: ID — целое (во float32 ID больше 2²⁴ округляются)
 	var tiles := tiles_in(Rect2(map_point - Vector2(radius_m, radius_m), Vector2(radius_m, radius_m) * 2.0))
 	for i in range(0, tiles.size(), 2):
 		var key := Vector2i(tiles[i], tiles[i + 1])
@@ -224,12 +263,14 @@ func people_at(map_point: Vector2, radius_m: float) -> PackedInt32Array:
 			continue
 		var vertices: PackedVector2Array = tile_vertices[key]
 		var ids: PackedInt32Array = tile_ids[key]
+		var uv: PackedVector2Array = tile_uv.get(key, PackedVector2Array())
 		for index in ClassDB.class_call_static("SimSession", "points_near", vertices, map_point, radius_m):
-			hits.append([vertices[index * 4].distance_squared_to(map_point), ids[index]])
-	hits.sort_custom(func(a: Array, b: Array): return a[0] < b[0] or (a[0] == b[0] and a[1] < b[1]))
+			var layer := 0 if not uv.is_empty() and roundi(uv[index * 4].x / 4.0) >= 16 else 1   # стадия — не S
+			hits.append([vertices[index * 4].distance_squared_to(map_point), layer, ids[index]])
+	hits.sort()
 	var out := PackedInt32Array()
 	for hit in hits:
-		out.append(hit[1])
+		out.append(hit[2])
 	return out
 
 
@@ -238,6 +279,8 @@ func _on_status(status: Dictionary) -> void:
 		_clear_points()
 		_aggregates.clear()
 		_selection.show_person({})
+		_patient.visible = false
+		_locate_id = -1
 		snapshot_time = -1
 		window_points = 0
 		selection_reset.emit()
@@ -275,6 +318,26 @@ class Selection extends Node2D:
 		var radius := MapTheme.PERSON_MARK_PX * _mpp
 		draw_arc(at, radius, 0.0, TAU, 32, MapTheme.SELECTION_HALO, (MapTheme.SELECTION_WIDTH_PX + 2.0 * MapTheme.SELECTION_HALO_PX) * _mpp)
 		draw_arc(at, radius, 0.0, TAU, 32, MapTheme.SELECTION, MapTheme.SELECTION_WIDTH_PX * _mpp)
+
+
+## Нулевой пациент (#119): двойное кольцо в его положении на время снимка.
+class PatientMark extends Node2D:
+	var at := Vector2.ZERO
+	var _mpp := 1.0
+
+	func show_at(value: Vector2) -> void:
+		at = value
+		queue_redraw()
+
+	func set_meters_per_pixel(mpp: float) -> void:
+		_mpp = mpp
+		queue_redraw()
+
+	func _draw() -> void:
+		for k in [1.0, 1.5]:
+			var radius: float = MapTheme.PATIENT_MARK_PX * k * _mpp
+			draw_arc(at, radius, 0.0, TAU, 32, MapTheme.SELECTION_HALO, (MapTheme.SELECTION_WIDTH_PX + 2.0) * _mpp)
+			draw_arc(at, radius, 0.0, TAU, 32, MapTheme.PATIENT_ZERO, MapTheme.SELECTION_WIDTH_PX * _mpp)
 
 
 ## Агрегаты снимка на общем виде: участок 2 км закрашен по числу жителей с положением в нём на

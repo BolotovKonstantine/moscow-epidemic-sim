@@ -54,6 +54,7 @@ struct PresentRider {
 struct PresencePlace {
 	PresenceKind kind = PresenceKind::household;
 	uint32_t a = kNoGroup, b = 0, c = 0;  // семья | коллектив | здание | сутки рейса, номер, вагон
+	uint32_t route = kNoGroup;            // маршрут рейса
 };
 
 // Кто где сейчас. Умерший остаётся в учёте движения на своём месте, из групп его убирает расчёт заражения.

@@ -18,6 +18,7 @@ namespace {
 
 constexpr uint32_t kShards = 64;
 constexpr uint32_t kHot = 0x80000000u;  // бит времени группы: в этом окне меняется заразность
+constexpr uint32_t kNoPlace = (1u << 30) - 1;  // запись о заражении без группы
 constexpr size_t kVisitorNode = 48;       // узел дерева заразных посетителей, оценка
 constexpr double kRiskSpan = 31.0;      // риск между проверками; int32 остатка вмещает 32
 
@@ -154,6 +155,11 @@ Status TransmissionSim::init(const PresenceView &view, DiseaseSim &disease, cons
 		lane.bins.resize(kShards);
 	}
 	log_.clear();
+	origins_.clear();
+	origin_of_.reset();
+	if (options.keep_origins && (layout.total() >= kNoPlace || !origin_of_.allocate(persons_))) {
+		return Status::error(StatusCode::limit_exceeded, "Заражение: не хватает памяти");
+	}
 	stats_ = TransmissionStats();
 	view_ = &view;
 	pool.run(persons_, 65536, [&](size_t a, size_t b, unsigned) {
@@ -205,9 +211,7 @@ Status TransmissionSim::infect(uint32_t id, bool without_latent) {
 		apply(s, g, c);
 	}
 	++stats_.seeds;
-	if (options_.log_all || id == options_.watch) {
-		log_.push_back({ now_, id, kNoSource, PresencePlace() });
-	}
+	record({ now_, id, kNoSource, PresencePlace() });
 	return Status::success();
 }
 
@@ -635,12 +639,23 @@ Status TransmissionSim::infect_found(bool passed) {
 		}
 		const PresencePlace place = view_->describe(f.group);
 		++stats_.infections[int(place.kind)];
-		if (options_.log_all || f.id == options_.watch || f.source == options_.watch) {
-			log_.push_back({ f.t, f.id, f.source, place });
-		}
+		record({ f.t, f.id, f.source, place });
 	}
 	stats_.resolve_s += seconds_since(start);
 	return Status::success();
+}
+
+void TransmissionSim::record(const InfectionRecord &r) {
+	if (options_.log_all || r.id == options_.watch || (r.source != kNoSource && r.source == options_.watch)) {
+		log_.push_back(r);
+	}
+	if (origin_of_.size() > 0) {
+		const bool ride = r.place.kind == PresenceKind::ride;
+		const uint32_t index = r.place.a == kNoGroup ? kNoPlace : ride ? r.place.b : r.place.a;
+		origins_.push_back({ r.time, r.source, uint32_t(r.place.kind) << 30 | index, r.place.route,
+				ride ? r.place.a << 8 | r.place.c : 0 });
+		origin_of_[r.id] = uint32_t(origins_.size());
+	}
 }
 
 // Все присутствующие. После проверки история групп не нужна: раньше неё порог никто не перешёл.
@@ -707,8 +722,27 @@ std::vector<InfectionRecord> TransmissionSim::log() const {
 	return out;
 }
 
+bool TransmissionSim::origin(uint32_t id, InfectionRecord &out) const {
+	if (id >= origin_of_.size() || origin_of_[id] == 0) {
+		return false;
+	}
+	const Origin &o = origins_[origin_of_[id] - 1];
+	const uint32_t index = o.place & kNoPlace;
+	out = InfectionRecord{ o.time, id, o.source, PresencePlace() };
+	out.place.kind = PresenceKind(o.place >> 30);
+	out.place.a = index == kNoPlace ? kNoGroup : index;
+	if (out.place.kind == PresenceKind::ride) {
+		out.place.a = o.day_wagon >> 8;
+		out.place.b = index;
+		out.place.c = o.day_wagon & 255;
+		out.place.route = o.route;
+	}
+	return true;
+}
+
 uint64_t TransmissionSim::memory_bytes() const {
-	uint64_t bytes = groups_.capacity() * sizeof(Group) + persons_ * sizeof(uint32_t) + marks_.capacity() * sizeof(uint64_t);
+	uint64_t bytes = groups_.capacity() * sizeof(Group) + persons_ * sizeof(uint32_t) + marks_.capacity() * sizeof(uint64_t) +
+			origin_of_.bytes() + origins_.size() * sizeof(Origin);
 	for (const Shard &s : shards_) {
 		bytes += s.history.capacity() * sizeof(Past) + s.visitors.size() * kVisitorNode + s.passages.capacity() * sizeof(Passage);
 	}

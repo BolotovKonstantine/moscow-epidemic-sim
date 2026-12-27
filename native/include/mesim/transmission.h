@@ -4,11 +4,13 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <set>
 #include <utility>
 #include <vector>
 
+#include "mesim/buffer.h"
 #include "mesim/disease.h"
 #include "mesim/presence.h"
 #include "mesim/status.h"
@@ -31,6 +33,7 @@ struct TransmissionOptions {
 	size_t history_limit = size_t(4) << 20;  // записей истории, после которых проверка идёт раньше срока
 	bool log_all = false;               // все заражения (малые сцены)
 	uint32_t watch = kNoSource;         // в журнал — заражение этого жителя и все, где источник он
+	bool keep_origins = false;          // для каждого заражённого — когда, кем и где (origin())
 };
 
 struct InfectionRecord {
@@ -70,6 +73,8 @@ public:
 
 	const TransmissionStats &stats() const { return stats_; }
 	std::vector<InfectionRecord> log() const;  // по (время, житель)
+	// Заражение жителя (keep_origins); false — не заражён или записи не ведутся.
+	bool origin(uint32_t id, InfectionRecord &out) const;
 	uint64_t memory_bytes() const;
 	// Состав всех групп сходится с view (малые сцены и тесты).
 	bool groups_consistent() const;
@@ -122,6 +127,13 @@ private:
 		uint64_t violations = 0;
 	};
 
+	struct Origin {
+		uint32_t time = 0, source = kNoSource;
+		uint32_t place = 0;      // PresenceKind << 30 | семья, коллектив, здание или номер рейса
+		uint32_t route = kNoGroup;
+		uint32_t day_wagon = 0;  // сутки рейса << 8 | вагон
+	};
+
 	const PresenceView *view_ = nullptr;
 	DiseaseSim *disease_ = nullptr;
 	WorkerPool *pool_ = nullptr;
@@ -140,6 +152,8 @@ private:
 	std::vector<Shard> shards_;
 	std::vector<Lane> lanes_;
 	std::vector<InfectionRecord> log_;
+	Buffer<uint32_t> origin_of_;  // номер записи origins_ + 1; 0 — не заражён
+	std::deque<Origin> origins_;  // в порядке обнаружения; растёт без копирования
 	TransmissionStats stats_;
 
 	static uint32_t shard_of(uint32_t group);
@@ -161,6 +175,7 @@ private:
 	void locate(std::vector<Found> &found);
 	void resolve(Found &f, std::vector<uint32_t> &members) const;
 	Status infect_found(bool passed);
+	void record(const InfectionRecord &r);
 	Status sweep();
 	void clear_rides(uint32_t day);
 };

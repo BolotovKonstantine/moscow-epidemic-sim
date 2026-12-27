@@ -471,6 +471,7 @@ private:
 		uint32_t day = 0;
 		std::vector<uint32_t> first;  // по номеру рейса: первая группа внутри блока
 		std::vector<uint32_t> slot;
+		std::vector<uint32_t> route;
 	};
 	RideBlock blocks_[2];
 

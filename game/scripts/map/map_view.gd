@@ -74,6 +74,7 @@ func _init() -> void:
 	add_child(people)
 	# Остановка или замена сессии: выбор жителя снимается и на карте, и в карточке.
 	people.selection_reset.connect(_on_selection_reset)
+	people.person_located.connect(_on_person_located)
 	_highlight.name = "Selection"
 	_highlight.z_index = (MapTile.MAX_LEVEL + 2) * MapTileView.LEVEL_Z_STEP   # над участками и слоями обзора
 	add_child(_highlight)
@@ -376,6 +377,16 @@ func set_person(id: int, candidates := PackedInt32Array()) -> void:
 		people.client.select_person(id)
 	people.show_selected()
 	person_changed.emit(person_id, person_candidates)
+
+
+## Выбрать жителя по ID и показать его на карте, когда ядро сообщит положение (ссылки карточки, #119).
+func focus_person(id: int) -> void:
+	set_person(id)
+	people.locate(id)
+
+
+func _on_person_located(at: Vector2) -> void:
+	look_at_point(at, minf(meters_per_pixel, MapTheme.PERSON_FOCUS_MPP))
 
 
 ## Выбрать здание (результат building_at) или снять выбор ({}).

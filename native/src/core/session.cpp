@@ -193,10 +193,12 @@ const char *session_stage_name(SessionStage stage) {
 uint64_t Snapshot::memory_bytes() const {
 	uint64_t b = sizeof(Snapshot);
 	b += (tile_present.capacity() + tile_moving.capacity()) * sizeof(uint32_t);
-	b += point_xy.capacity() * sizeof(float) + point_id.capacity() * sizeof(uint32_t) + point_where.capacity();
+	b += point_xy.capacity() * sizeof(float) + point_id.capacity() * sizeof(uint32_t) + point_where.capacity() +
+			point_stage.capacity();
 	b += patient_stages.capacity() * sizeof(StageRecord) + patient_infected.capacity() * sizeof(InfectionRecord);
 	for (const SelectedPerson &p : selected) {
-		b += sizeof(SelectedPerson) + p.journal.capacity() * sizeof(LogRecord) +
+		b += sizeof(SelectedPerson) + p.infection_chain.capacity() * sizeof(uint32_t) + p.stages.capacity() * sizeof(StageRecord) +
+				p.journal.capacity() * sizeof(LogRecord) +
 				p.trip.geometry.points.capacity() * sizeof(RoutePoint) + p.trip.geometry.legs.capacity() * sizeof(TripLeg) +
 				p.trip.geometry.car_arcs.capacity() * sizeof(uint32_t);
 	}
@@ -226,6 +228,10 @@ struct Session::State {
 	IllnessTrips illness;
 	TransmissionSim transmission;
 	uint32_t patient = kNoSource;
+	// Журнал нулевого пациента идёт с начала; без with_disease он выглядит как у обычного выбранного:
+	// с границы его команды.
+	bool patient_in_scenario = false;  // он есть и в journal_ids
+	int64_t patient_asked = -1;
 	SimClock clock;
 	unsigned threads = 0;
 	// Точки привязки для снимков: метры плоскости и клетка сетки участков 2 км.
@@ -250,6 +256,23 @@ struct Session::State {
 		return route < route_osm.size() ? "r" + std::to_string(route_osm[route]) + ":" + std::to_string(route_piece[route])
 										: std::string();
 	}
+	// Где заражён: здание семьи, места или посещения, маршрут рейса.
+	std::string place_ref(const PresencePlace &p) const {
+		if (p.a == kNoGroup) {
+			return std::string();
+		}
+		switch (p.kind) {
+			case PresenceKind::household:
+				return endpoint_ref(population.home[population.household_first[p.a]]);
+			case PresenceKind::collective:
+				return endpoint_ref(places.endpoint[places.group_place[p.a]]);
+			case PresenceKind::visit:
+				return endpoint_ref(p.a);
+			default:
+				return route_ref(p.route);
+		}
+	}
+	void fill_disease(uint32_t id, SelectedPerson &p) const;
 	static std::string osm_ref(uint64_t packed) {
 		static const char kTypes[] = { 'n', 'w', 'r', '?' };
 		return kTypes[packed & 3] + std::to_string(packed >> 2);
@@ -351,11 +374,33 @@ Status Session::State::choose_patient() {
 	return Status::success();
 }
 
+void Session::State::fill_disease(uint32_t id, SelectedPerson &p) const {
+	p.stage = uint8_t(disease.stage(id));
+	p.infected = transmission.origin(id, p.infection);
+	if (!p.infected) {
+		return;
+	}
+	p.infection_ref = place_ref(p.infection.place);
+	if (p.infection.place.route < net.route_count()) {
+		p.infection_mode = net.route_mode[p.infection.place.route];
+	}
+	p.stages = disease.course(id, p.infection.time, id == patient && scenario.disease.patient.without_latent);
+	// Источник заражён раньше заражённого им, поэтому цепочка конечна.
+	InfectionRecord next = p.infection;
+	while (next.source != kNoSource) {
+		p.infection_chain.push_back(next.source);
+		if (!transmission.origin(next.source, next)) {
+			break;
+		}
+	}
+}
+
 Status Session::State::start_disease() {
 	const DiseaseScenario &d = scenario.disease;
 	TransmissionOptions transmission_options;
 	transmission_options.rate_per_h = d.contact_rate_per_h;
 	transmission_options.watch = patient;
+	transmission_options.keep_origins = true;
 	DiseaseParams params;
 	Status st = make_disease_params(d.settings, transmission_options.sweep_s, params);
 	const size_t n = population.persons();
@@ -653,6 +698,7 @@ Status Session::create(const std::string &package_dir, const ScenarioConfig &sce
 		}
 		// Журнал нулевого пациента — сверх предела остальных.
 		mo.journal_ids.push_back(s->patient);
+		s->patient_in_scenario = std::find(scenario.journal_ids.begin(), scenario.journal_ids.end(), s->patient) != scenario.journal_ids.end();
 		++mo.journal_limit;
 		mo.presence = PresenceGroups{ s->population.household.data(), s->population.household_first.data(),
 			uint32_t(s->population.households()), s->places.person_group.data(), s->places.group_first.data(),
@@ -718,7 +764,15 @@ Status Session::submit(const Command &command, int64_t &applied_at) {
 	if ((command.kind != kCommandJournalOn && command.kind != kCommandJournalOff) || command.target >= persons()) {
 		return Status::error(StatusCode::invalid_argument, "Команда: неизвестный вид или житель");
 	}
-	return s_->clock.submit(command, applied_at);
+	const Status status = s_->clock.submit(command, applied_at);
+	if (status.ok() && command.target == s_->patient) {
+		if (command.kind == kCommandJournalOff) {
+			s_->patient_asked = -1;
+		} else if (s_->patient_asked < 0) {
+			s_->patient_asked = applied_at;
+		}
+	}
+	return status;
 }
 
 Status Session::advance_to(int64_t time) {
@@ -818,14 +872,16 @@ void Session::fill_snapshot(const SnapshotRequest &request, Snapshot &out) const
 	out.point_xy.clear();
 	out.point_id.clear();
 	out.point_where.clear();
+	out.point_stage.clear();
 	out.points_total = 0;
 	out.selected.clear();
 	out.journals = 0;
 	out.journal_refused = 0;
-	out.has_disease = false;
+	out.has_disease = out.disease_shown = false;
 	std::fill(std::begin(out.stages), std::end(out.stages), 0);
 	std::fill(std::begin(out.infections), std::end(out.infections), 0);
 	out.patient_zero = kNoSource;
+	out.patient_x = out.patient_y = 0.0f;
 	out.patient_stages.clear();
 	out.patient_infected.clear();
 	out.has_hash = false;
@@ -842,12 +898,14 @@ void Session::fill_snapshot(const SnapshotRequest &request, Snapshot &out) const
 	for (int w = 0; w < kWhereabouts; ++w) {
 		out.counts[w] = sim.counts()[w];
 	}
-	if (s.scenario.has_disease) {
-		out.has_disease = true;
+	out.has_disease = s.scenario.has_disease;
+	out.disease_shown = out.has_disease && request.with_disease;
+	if (out.disease_shown) {
 		std::copy(s.disease.counts().begin(), s.disease.counts().end(), out.stages);
 		const auto &infections = s.transmission.stats().infections;
 		std::copy(infections.begin(), infections.end(), out.infections);
 		out.patient_zero = s.patient;
+		s.place(s.patient, out.patient_x, out.patient_y);
 		out.patient_stages = s.disease.course(s.patient, 0, s.scenario.disease.patient.without_latent);
 		out.patient_infected = s.transmission.log();
 	}
@@ -927,9 +985,18 @@ void Session::fill_snapshot(const SnapshotRequest &request, Snapshot &out) const
 		s.place(id, out.point_xy[i * 2], out.point_xy[i * 2 + 1]);
 		out.point_where[i] = uint8_t(sim.where(id));
 	}
+	if (out.disease_shown) {
+		out.point_stage.resize(out.point_id.size());
+		for (size_t i = 0; i < out.point_id.size(); ++i) {
+			out.point_stage[i] = uint8_t(s.disease.stage(out.point_id[i]));
+		}
+	}
 
 	// Выбранные жители (#47).
 	out.journals = uint32_t(sim.journal_count());
+	if (s.patient != kNoSource && !out.disease_shown && !s.patient_in_scenario && s.patient_asked < 0) {
+		--out.journals;
+	}
 	out.journal_refused = sim.journal_refused();
 	const std::vector<uint32_t> &journal_ids = s.scenario.journal_ids;
 	for (size_t i = 0; i < request.selected.size() && out.selected.size() < kMaxJournalIds; ++i) {
@@ -939,7 +1006,9 @@ void Session::fill_snapshot(const SnapshotRequest &request, Snapshot &out) const
 		}
 		SelectedPerson p;
 		p.id = id;
-		p.stage = s.scenario.has_disease ? uint8_t(s.disease.stage(id)) : 0;
+		if (out.disease_shown) {
+			s.fill_disease(id, p);
+		}
 		p.age = s.population.age[id];
 		p.role = s.population.role[id];
 		p.flags = s.population.flags[id];
@@ -981,12 +1050,21 @@ void Session::fill_snapshot(const SnapshotRequest &request, Snapshot &out) const
 			p.leg_refs.push_back(ride ? s.route_ref(leg.route) : std::string());
 			p.leg_modes.push_back(ride ? s.net.route_mode[leg.route] : 0);
 		}
-		const uint32_t since = sim.journal_since(id);
+		// Нулевого пациента нельзя узнать по его журналу, пока болезнь не запрошена.
+		const bool hidden = id == s.patient && !s.patient_in_scenario && !out.disease_shown;
+		uint32_t since = sim.journal_since(id);
+		if (hidden) {
+			since = s.patient_asked >= 0 && s.patient_asked < out.time ? uint32_t(s.patient_asked) : kNoEvent;
+		}
 		p.journaled = since != kNoEvent;
-		p.journal_pinned = id == s.patient || std::find(journal_ids.begin(), journal_ids.end(), id) != journal_ids.end();
+		p.journal_pinned = (id == s.patient && !hidden) || std::find(journal_ids.begin(), journal_ids.end(), id) != journal_ids.end();
 		if (p.journaled) {
 			p.journal_since = since;
 			p.journal = sim.journal(id);
+			if (hidden) {
+				p.journal.erase(std::remove_if(p.journal.begin(), p.journal.end(),
+						[since](const LogRecord &rec) { return rec.time < since; }), p.journal.end());
+			}
 			for (const LogRecord &rec : p.journal) {
 				if ((rec.event == LogEvent::queue || rec.event == LogEvent::cancel) && rec.a < s.net.route_count()) {
 					p.journal_routes.push_back(rec.a);
