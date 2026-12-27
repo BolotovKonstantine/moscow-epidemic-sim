@@ -10,6 +10,7 @@
 
 #include "mesim/disease.h"
 #include "mesim/illness_trips.h"
+#include "mesim/medicine.h"
 #include "mesim/mobility.h"
 #include "mesim/sim_clock.h"
 #include "mesim/status.h"
@@ -23,7 +24,8 @@
 namespace mesim {
 
 // Сценарий — JSON с версией схемы (docs/sim-core.md#сценарий). Значения — game_setting.
-constexpr uint32_t kScenarioSchemaVersion = 2;  // 1 — без болезни, читается по-прежнему
+// Прежние версии читаются: 1 — без болезни, 2 — без медицины.
+constexpr uint32_t kScenarioSchemaVersion = 3;
 constexpr size_t kMaxScenarioBytes = 1 << 20;
 constexpr size_t kMaxJournalIds = 64;
 
@@ -54,6 +56,8 @@ struct ScenarioConfig {
 	std::vector<uint32_t> journal_ids;  // полный журнал этих жителей (до kMaxJournalIds)
 	bool has_disease = false;           // без болезни — только движение
 	DiseaseScenario disease;
+	bool has_medicine = false;          // без медицины никто не обращается к врачу
+	MedicineSettings medicine;
 };
 
 // Строгий разбор: неизвестные поля, неверные типы и значения вне диапазона — format_error с сообщением.
@@ -140,6 +144,9 @@ struct SelectedPerson {
 	uint8_t infection_mode = 0;   // вид транспорта рейса
 	std::vector<uint32_t> infection_chain;  // источник, его источник, … до нулевого пациента
 	std::vector<StageRecord> stages;        // переходы стадий по возрастанию времени
+	bool has_care = false;        // обращался к врачу (#116)
+	CareRecord care;
+	std::string clinic_ref;       // здание его поликлиники
 };
 
 struct Snapshot {
@@ -177,6 +184,11 @@ struct Snapshot {
 	float patient_x = 0.0f, patient_y = 0.0f;  // его положение
 	std::vector<StageRecord> patient_stages;        // все его переходы
 	std::vector<InfectionRecord> patient_infected;  // кого заразил он; первая запись — он сам
+	std::vector<CareEvent> patient_care;            // его обращение к врачу
+	bool has_medicine = false;                 // медицина есть в сценарии
+	uint64_t care[kCareStates] = {};           // обратившихся по состоянию
+	uint64_t detected = 0;                     // положительных результатов
+	uint64_t missed_visits = 0;
 	bool has_hash = false;
 	uint64_t state_hash = 0;
 	uint64_t fill_usec = 0;  // время заполнения (замер, на состояние не влияет)
@@ -196,7 +208,7 @@ struct SessionMemory {
 	uint64_t event_queue = 0;      // очередь событий
 	uint64_t runs_queues = 0;      // рейсы, очереди на остановках, журналы
 	uint64_t path_cache = 0;       // общий кеш путей
-	uint64_t disease = 0;          // стадии, риск групп, решения о поездках
+	uint64_t disease = 0;          // стадии, риск групп, решения о поездках, медицина
 	uint64_t snapshot_index = 0;   // точки привязки и внешние ID для снимков
 	uint64_t total = 0;
 };
@@ -234,6 +246,7 @@ public:
 	uint64_t violation_count() const;
 	const MobilitySim &mobility() const;
 	const DiseaseSim &disease() const;  // без болезни в сценарии — пустой
+	const MedicineSim &medicine() const;  // без медицины в сценарии — пустой
 	uint32_t patient_zero() const;      // kNoSource — болезни нет
 	uint64_t memory_bytes() const;
 	SessionMemory memory_parts() const;

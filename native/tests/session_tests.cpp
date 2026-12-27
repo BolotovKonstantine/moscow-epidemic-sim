@@ -68,7 +68,7 @@ void test_parse() {
 	CHECK(code(scenario_text("", "\"id\": \"x\", \"hash\": \"y\"")) == StatusCode::format_error);
 	CHECK(code(scenario_text("", "\"id\": \"\"")) == StatusCode::format_error);
 	CHECK(code("{\"format\": \"other\", \"schema_version\": 1}") == StatusCode::format_error);
-	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 3}") == StatusCode::version_mismatch);
+	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 4}") == StatusCode::version_mismatch);
 	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 1, \"package\": {\"id\": \"x\"}, \"seed\": -1, \"days\": 1}") ==
 			StatusCode::format_error);
 	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 1, \"package\": {\"id\": \"x\"}, \"seed\": 1, \"days\": 0}") ==
@@ -415,12 +415,26 @@ void test_parse_disease(const std::string &scenarios) {
 	CHECK(d.settings.health.size() == 4 && d.settings.health[3].p_death == 0.35 && d.settings.infectiousness[int(Stage::Ia)] == 0.5);
 	CHECK(d.contact_rate_per_h[int(PresenceKind::ride)] == 0.2 && d.stay_home.behavior[3] == 0.95 && d.stay_home.resources[0] == 0.6);
 	CHECK(d.settings.durations_h[int(CourseDuration::severe)][10] == 480.0);
+	const MedicineSettings &m = sc.medicine;
+	CHECK(sc.has_medicine && m.seek_care.behavior[0] == 0.4 && m.seek_care.resources[1] == 0.9 && m.isolation.behavior[2] == 0.95);
+	CHECK(m.seek_delay_h[10] == 120.0 && m.result_delay_h[0] == 6.0 && m.clinic_visits_per_1000 == 3.0 && m.isolation_days == 7);
+	CHECK(m.clinic_open_h == 8 && m.clinic_close_h == 20 && m.visit_min == 30 && m.arrive_early_min == 15 && m.booking_lead_h == 2);
 	// Каждая порча — отказ с путём поля.
 	struct Case {
 		const char *from, *to, *field;
 	};
 	const Case cases[] = {
-		{ "\"schema_version\": 2", "\"schema_version\": 1", "disease" },
+		{ "\"schema_version\": 3", "\"schema_version\": 1", "disease" },
+		{ "\"schema_version\": 3", "\"schema_version\": 2", "medicine" },
+		{ "\"clinic_visits_per_1000\": 3", "\"clinic_visits_per_1000\": -1", "medicine.clinic_visits_per_1000" },
+		{ "\"clinic_hours\": [8, 20]", "\"clinic_hours\": [20, 8]", "часы приёма" },
+		{ "\"clinic_hours\": [8, 20]", "\"clinic_hours\": [8]", "medicine.clinic_hours" },
+		{ "\"visit_min\": 30", "\"visit_min\": 0", "medicine.visit_min" },
+		{ "\"arrive_early_min\": 15,", "", "medicine.arrive_early_min" },
+		{ "\"seek_delay_h\": [0, 4", "\"seek_delay_h\": [5, 4", "medicine.seek_delay_h" },
+		{ "\"test_sensitivity\": 0.8", "\"test_sensitivity\": 80", "medicine.test_sensitivity" },
+		{ "\"careless\": 0.5", "\"careless\": 0.2", "isolation" },
+		{ "\"isolation_days\": 7", "\"isolation_days\": 7, \"beds\": 1", "beds" },
 		{ "\"value_kind\": \"game_setting\"", "\"value_kind\": \"observed\"", "value_kind" },
 		{ "\"value_kind\": \"game_setting\",", "", "value_kind" },
 		{ "\"ride\": 0.2", "\"ride\": 11", "contact_rate_per_h.ride" },
@@ -644,6 +658,73 @@ void test_disease(const std::string &fixture, const std::string &tmp, const std:
 	CHECK(!snap.has_disease && !snap.disease_shown && snap.stages[0] == 0 && snap.patient_stages.empty());
 }
 
+// Один пациент от симптомов до выявления (#116): журнал медицины, поездки, карточка и изоляция сходятся.
+void test_medicine(const std::string &fixture, const std::string &tmp, const std::string &scenarios) {
+	ScenarioConfig sc;
+	CHECK(parse_scenario(epidemic_text(scenarios, "\"moscow-2021\"", "\"synthetic-mini-city\""), sc).ok());
+	sc.days = 14;
+	sc.disease.contact_rate_per_h.fill(0.0);
+	sc.disease.patient.without_latent = true;
+	for (DiseaseSettings::Health &h : sc.disease.settings.health) {
+		h.p_symptomatic = 1.0;
+		h.p_severe = 0.0;
+	}
+	sc.medicine.seek_care.behavior.fill(1.0);
+	sc.medicine.seek_care.resources.fill(1.0);
+	sc.medicine.isolation.behavior.fill(1.0);
+	sc.medicine.isolation.resources.fill(1.0);
+	sc.medicine.seek_delay_h.fill(5.0);
+	sc.medicine.result_delay_h.fill(20.0);
+	sc.medicine.test_sensitivity = 1.0;
+	SessionOptions opt;
+	opt.store_dir = tmp + "/store";
+	Session a;
+	const Status st = a.create(fixture, sc, opt);
+	CHECK(st.ok());
+	if (!st.ok()) {
+		std::fprintf(stderr, "%s\n", st.message.c_str());
+		return;
+	}
+	const uint32_t zero = a.patient_zero();
+	CHECK(a.advance_to(14 * kDay).ok() && a.conserved() && a.violation_count() == 0);
+	SnapshotRequest r;
+	r.selected = { zero };
+	r.with_disease = true;
+	Snapshot snap;
+	a.fill_snapshot(r, snap);
+	const SelectedPerson &p = snap.selected[0];
+	CHECK(snap.has_medicine && snap.detected == 1 && snap.care[int(CareState::done)] == 1 && p.has_care && p.care.positive);
+	CHECK(!p.clinic_ref.empty() && p.stage == uint8_t(Stage::R));  // выявление и изоляция стадий не меняют
+	uint32_t ill = 0;
+	for (const StageRecord &s : snap.patient_stages) {
+		ill = s.to == Stage::Is ? s.time : ill;
+	}
+	const std::vector<CareEvent> &log = snap.patient_care;
+	CHECK(log.size() >= 3 && log.front().kind == CareEventKind::book && log.front().time == ill + 5 * 3600);
+	const CareEvent &visit = log[log.size() - 2], &result = log.back();
+	CHECK(visit.kind == CareEventKind::visit && visit.time == p.care.slot);
+	CHECK(result.kind == CareEventKind::positive && result.time == visit.time + 20 * 3600 && p.care.result == result.time);
+	CHECK(p.care.isolated_until == result.time + 7 * kDay);
+	bool there = false, back = false, quiet = true;
+	for (size_t i = 0; i < p.journal.size(); ++i) {
+		const LogRecord &e = p.journal[i];
+		if (e.event != LogEvent::depart) {
+			there = there || (e.event == LogEvent::arrive && e.a == uint32_t(Whereabouts::visit) && e.time < visit.time &&
+							e.time + kDay > visit.time);
+			continue;
+		}
+		back = back || (e.b == uint32_t(TripKind::clinic_back) && e.time == visit.time + 30 * 60);
+		quiet = quiet && !(e.time >= result.time && e.time < p.care.isolated_until);
+		quiet = quiet && (e.b == uint32_t(TripKind::clinic) || e.b == uint32_t(TripKind::clinic_back) || e.time / kDay != visit.time / kDay);
+	}
+	CHECK(there && back && quiet);
+	r.with_disease = false;
+	a.fill_snapshot(r, snap);
+	CHECK(!snap.has_medicine && snap.detected == 0 && snap.patient_care.empty() && !snap.selected[0].has_care);
+	std::printf("медицина: житель %u заболел на %.1f ч, приём на %.1f ч, выявлен на %.1f ч\n", zero, ill / 3600.0, visit.time / 3600.0,
+			result.time / 3600.0);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -657,6 +738,7 @@ int main(int argc, char **argv) {
 	test_interval_portions(argv[1], argv[2]);
 	test_parse_disease(argv[3]);
 	test_disease(argv[1], argv[2], argv[3]);
+	test_medicine(argv[1], argv[2], argv[3]);
 	std::printf("session_tests: %d checks, %d failures\n", g_checks, g_failures);
 	return g_failures == 0 ? 0 : 1;
 }

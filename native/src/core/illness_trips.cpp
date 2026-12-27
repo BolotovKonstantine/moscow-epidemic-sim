@@ -48,6 +48,9 @@ TripDecision IllnessTrips::decide(uint32_t id, TripKind kind, uint32_t t) const 
 	}
 	const bool from_home = kind == TripKind::outbound || kind == TripKind::visit;
 	const bool stay = stage == Stage::V || stage == Stage::H || (stage == Stage::Is && stays_home(id));
+	if (kind == TripKind::clinic) {  // к врачу едут и те, кто остаётся дома, но не выздоровевшие и не тяжёлые
+		return stage == Stage::Is ? TripDecision::go : TripDecision::skip;
+	}
 	return from_home && stay ? TripDecision::skip : TripDecision::go;
 }
 

@@ -48,6 +48,7 @@ var _disease_box := VBoxContainer.new()   # болезнь (#119): виден, �
 var _disease := CheckBox.new()
 var _disease_legend := VBoxContainer.new()
 var _stage_labels := {}                   # стадия → Label с числом жителей
+var _care := Label.new()
 var _to_patient := Button.new()
 var _list := VBoxContainer.new()
 var _scroll := ScrollContainer.new()
@@ -179,6 +180,11 @@ func _sync_disease() -> void:
 	if shown:
 		for stage: String in _stage_labels:
 			_stage_labels[stage].text = "%s — %s" % [PersonCard.STAGES[stage], _number(int(snap.stages[stage]))]
+		var care: Dictionary = snap.get("care", {})
+		_care.visible = not care.is_empty()
+		if _care.visible:
+			_care.text = "Врач: выявлено %s, ждут приёма %s, результата %s" % [_number(int(snap.detected)), _number(int(care.booked)),
+				_number(int(care.tested))]
 	if changed:
 		_fit()
 
@@ -197,6 +203,8 @@ func _disease_section(margin: float) -> VBoxContainer:
 	_note(_disease_legend, "Цвет точки вблизи — стадия, а не местонахождение; двойное кольцо — нулевой пациент. Мэр этого не видит:", margin)
 	for stage: String in SimSessionClient.STAGES:
 		_stage_labels[stage] = _row(_disease_legend, [MapTheme.STAGE_COLORS[stage]], PersonCard.STAGES[stage], margin)
+	_care.add_theme_font_size_override("font_size", 12)
+	_disease_legend.add_child(_indented(_care, margin))
 	_to_patient.text = "Показать нулевого пациента"
 	_to_patient.focus_mode = Control.FOCUS_NONE
 	_to_patient.add_theme_font_size_override("font_size", 12)

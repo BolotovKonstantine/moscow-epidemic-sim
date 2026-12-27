@@ -267,6 +267,14 @@ func _test_disease() -> void:
 	for kind: String in config.disease.contact_rate_per_h:
 		config.disease.contact_rate_per_h[kind] *= 4.0   # мини-город мал: иначе вспышка гаснет
 	config.disease.patient_zero.draw.age = [25, 60]
+	for key in ["visit_min", "arrive_early_min", "booking_lead_h", "isolation_days"]:
+		config.medicine[key] = int(config.medicine[key])
+	config.medicine.clinic_hours = [8, 20]
+	for level: String in config.medicine.seek_care.behavior:   # обращаются все: в карточке нужны записи
+		config.medicine.seek_care.behavior[level] = 1.0
+	for level: String in config.medicine.seek_care.resources:
+		config.medicine.seek_care.resources[level] = 1.0
+	config.medicine.seek_delay_h.fill(1.0)
 	file.store_string(JSON.stringify(config))
 	file.close()
 	var client := SimSessionClient.new()
@@ -342,6 +350,7 @@ func _test_disease() -> void:
 	# Каждый заражённый: карточка соответствует снимку, источник помечен; ссылка цепочки выбирает источник.
 	var checked := 0
 	var linked := false
+	var cared := 0
 	for id: int in stage_of:
 		if stage_of[id] == 0 or id == zero or checked >= 12:
 			continue
@@ -354,6 +363,9 @@ func _test_disease() -> void:
 		check(text.contains("[b]Болезнь[/b]: %s" % PersonCard.STAGES[d.stage]) and text.contains(PersonCard.INFECTED_AT[d.kind]), "карточка %d: стадия и место" % id)
 		check(text.contains("[url=%d]" % int(d.source)) and text.contains("модельная атрибуция"), "источник %d помечен" % int(d.source))
 		check(not String(d.ref).is_empty() and text.contains(String(d.ref)), "место заражения %s" % d.ref)
+		if d.has("care"):
+			cared += 1
+			check(text.contains("[b]Врач[/b]") and text.contains(PersonCard._ref(d.care.clinic_ref)), "карточка %d: врач" % id)
 		check(d.chain[0] == d.source and d.chain[-1] == zero, "цепочка до нулевого пациента: %s" % d.chain)
 		if d.chain.size() > 1 and not linked:
 			linked = true
@@ -361,7 +373,8 @@ func _test_disease() -> void:
 			snap = await fresh(client, time)
 			check(map.person_id == int(d.source) and int(client.selected_person().id) == int(d.source), "ссылка выбирает источник")
 			check(client.selected_person().disease.chain == d.chain.slice(1), "цепочка источника — продолжение")
-	check(checked > 5 and linked, "проверено заражённых: %d" % checked)
+	check(checked > 5 and linked and cared > 0, "проверено заражённых: %d, обратились: %d" % [checked, cared])
+	check(panel._care.visible and panel._care.text.begins_with("Врач: выявлено"), "итог по врачам в панели")
 
 	# Выключение снова скрывает всё.
 	panel._disease.button_pressed = false

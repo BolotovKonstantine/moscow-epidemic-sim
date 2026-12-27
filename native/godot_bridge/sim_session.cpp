@@ -47,7 +47,7 @@ const char *const kContact[] = { "low", "medium", "high" };
 const char *const kHealth[] = { "robust", "typical", "chronic", "fragile" };
 const char *const kBehavior[] = { "careless", "average", "careful", "strict" };
 const char *const kPatterns[] = { "weekdays", "shifts", "nights" };
-const char *const kTripKinds[] = { "outbound", "back", "visit", "visit_back" };
+const char *const kTripKinds[] = { "outbound", "back", "visit", "visit_back", "clinic", "clinic_back" };
 const char *const kLegKinds[] = { "walk", "car", "ride" };
 
 int64_t or_minus_one(uint32_t value, uint32_t none) {
@@ -125,6 +125,19 @@ Dictionary disease_dict(const mesim::SelectedPerson &p) {
 		stages.push_back(e);
 	}
 	d["stages"] = stages;
+	if (p.has_care) {
+		const mesim::CareRecord &c = p.care;
+		Dictionary care;
+		care["state"] = String(mesim::care_state_name(c.state));
+		care["clinic_ref"] = String::utf8(p.clinic_ref.c_str());
+		care["booked"] = or_minus_one(c.booked, mesim::kNoEvent);
+		care["slot"] = or_minus_one(c.slot, mesim::kNoEvent);
+		care["missed"] = int64_t(c.missed);
+		care["result"] = or_minus_one(c.result, mesim::kNoEvent);
+		care["positive"] = c.positive;
+		care["isolated_until"] = int64_t(c.isolated_until);
+		d["care"] = care;
+	}
 	return d;
 }
 
@@ -677,6 +690,24 @@ void add_disease(const mesim::Snapshot &s, Dictionary &out) {
 	}
 	out["patient_stages"] = course;
 	out["patient_infected"] = infected;
+	if (s.has_medicine) {  // обращение к врачу (#116)
+		Dictionary care;
+		for (int k = 0; k < mesim::kCareStates; ++k) {
+			care[String(mesim::care_state_name(mesim::CareState(k)))] = int64_t(s.care[k]);
+		}
+		out["care"] = care;
+		out["detected"] = int64_t(s.detected);
+		out["missed_visits"] = int64_t(s.missed_visits);
+		Array events;
+		for (const mesim::CareEvent &e : s.patient_care) {
+			Dictionary d;
+			d["time"] = int64_t(e.time);
+			d["event"] = String(mesim::care_event_name(e.kind));
+			d["slot"] = or_minus_one(e.slot, mesim::kNoEvent);
+			events.push_back(d);
+		}
+		out["patient_care"] = events;
+	}
 }
 
 } // namespace

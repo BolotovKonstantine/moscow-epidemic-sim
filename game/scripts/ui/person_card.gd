@@ -33,7 +33,8 @@ const TRANSPORT := {"accompanied": "сопровождается", "transit_walk
 const CONTACT := {"low": "низкая", "medium": "средняя", "high": "высокая"}
 const HEALTH := {"robust": "крепкое", "typical": "обычное", "chronic": "хронические болезни", "fragile": "хрупкое"}
 const BEHAVIOR := {"careless": "беспечное", "average": "среднее", "careful": "осторожное", "strict": "строгое"}
-const TRIP_KINDS := {"outbound": "на место занятий", "back": "домой", "visit": "на посещение", "visit_back": "домой с посещения"}
+const TRIP_KINDS := {"outbound": "на место занятий", "back": "домой", "visit": "на посещение", "visit_back": "домой с посещения",
+	"clinic": "к врачу", "clinic_back": "домой от врача"}
 const TRIP_MODES := {"walk": "пешком", "car": "на машине", "transit": "транспортом", "none": "нет пути"}
 const TRANSIT_MODES := {
 	"bus": "автобус", "share_taxi": "маршрутка", "trolleybus": "троллейбус", "tram": "трамвай", "light_rail": "лёгкое метро",
@@ -44,6 +45,10 @@ const STAGES := {
 	"Is": "болен, есть симптомы", "V": "тяжело болен", "H": "в больнице", "R": "выздоровел", "D": "умер",
 }
 const INFECTED_AT := {"household": "дома, от семьи", "collective": "на месте занятий, в коллективе", "visit": "на посещении", "ride": "в поездке"}
+const CARE_EVENTS := {
+	"book": "запись к врачу", "no_path": "до поликлиники нет пути", "miss": "не успел на приём, новая запись", "visit": "был на приёме, сдал анализ",
+	"cancel": "запись отменена: болезнь изменилась", "negative": "анализ отрицательный", "positive": "анализ положительный, выявлен",
+}
 const CHAIN_SHOWN := 8         # звеньев цепочки заражения в карточке
 const ARRIVED := {"home": "дома", "place": "на месте занятий", "outside": "вне региона", "visit": "на посещении"}
 const AGE_GROUPS := [[0, 5], [6, 17], [18, 29], [30, 44], [45, 59], [60, 74], [75, 200]]   # docs/model.md
@@ -206,6 +211,12 @@ static func _disease(p: Dictionary, snap: Dictionary, clock: Callable) -> Packed
 			lines.append("  цепочка до нулевого пациента, %d: %s" % [chain.size(), " ← ".join(parts)])
 	for change: Dictionary in d.get("stages", []):
 		lines.append("  • %s · %s" % [clock.call(int(change.time)), STAGES.get(change.stage, UNKNOWN)])
+	if d.has("care"):
+		lines.append_array(_care(d.care, int(snap.get("time", 0)), clock))
+		if int(p.id) == zero:
+			for event: Dictionary in snap.get("patient_care", []):
+				lines.append("  • %s · %s%s" % [clock.call(int(event.time)), CARE_EVENTS.get(event.event, UNKNOWN),
+					" на %s" % clock.call(int(event.slot)) if int(event.slot) >= 0 else ""])
 	if int(p.id) == zero:
 		var infected: Array = snap.get("patient_infected", [])
 		lines.append("  заразил: %d · %s" % [infected.size(), _model("по выбору модели")])
@@ -214,6 +225,30 @@ static func _disease(p: Dictionary, snap: Dictionary, clock: Callable) -> Packed
 			lines.append("  • %s · %s · %s" % [clock.call(int(x.time)), _person_link(int(x.id), zero), INFECTED_AT.get(x.kind, UNKNOWN)])
 		if infected.size() > CHAIN_SHOWN:
 			lines.append("  … ещё %d" % (infected.size() - CHAIN_SHOWN))
+	return lines
+
+
+## Обращение к врачу (#116): запись, приём, результат и изоляция — флаги, а не стадии болезни.
+static func _care(c: Dictionary, now: int, clock: Callable) -> PackedStringArray:
+	var head := ""
+	match c.state:
+		"waiting":
+			head = "решил обратиться, ещё не записан" if int(c.slot) < 0 else "ждёт новой записи"
+		"booked":
+			head = "записан на %s" % clock.call(int(c.slot))
+		"travelling":
+			head = "приём в %s, уже выехал" % clock.call(int(c.slot))
+		"tested":
+			head = "был на приёме %s, результат будет %s" % [clock.call(int(c.slot)), clock.call(int(c.result))]
+		"done":
+			head = "%s %s" % ["выявлен" if c.positive else "анализ отрицательный", clock.call(int(c.result))]
+		"closed":
+			head = "на приём не попал"
+	var lines := PackedStringArray(["  [b]Врач[/b]: %s · поликлиника %s · %s" % [head, _ref(c.clinic_ref), _estimated("ближайшая к дому")]])
+	if int(c.missed) > 0:
+		lines.append("  пропущено приёмов: %d" % int(c.missed))
+	if c.state == "done" and now < int(c.isolated_until):
+		lines.append("  в изоляции до %s" % clock.call(int(c.isolated_until)))
 	return lines
 
 
@@ -331,7 +366,7 @@ static func _record(r: Dictionary, routes: Dictionary, clock: Callable) -> Strin
 	var text := ""
 	match r.event:
 		"depart":
-			text = "выход %s, %s" % [TRIP_KINDS.get(["outbound", "back", "visit", "visit_back"][clampi(int(r.b), 0, 3)], ""),
+			text = "выход %s, %s" % [TRIP_KINDS.get(TRIP_KINDS.keys()[clampi(int(r.b), 0, 5)], ""),
 				TRIP_MODES.get(["none", "walk", "car", "transit"][clampi(int(r.a), 0, 3)], "")]
 		"queue":
 			text = "в очередь: %s, остановка %d маршрута" % [route.call(int(r.a)), int(r.b) + 1]
