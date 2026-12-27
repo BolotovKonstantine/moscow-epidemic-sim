@@ -4,6 +4,7 @@
 #include "mesim/trip_planner.h"
 
 #include "parallel.h"
+#include "worker_pool.h"
 
 #include <algorithm>
 #include <chrono>
@@ -342,11 +343,30 @@ Status TripPlanner::plan(const TripRequest *requests, size_t n, TripPlan *out, P
 	if (options.segment_load != nullptr && options.segment_load->size() != load_size) {
 		return Status::error(StatusCode::invalid_argument, "планирование: размер загрузки — периоды × позиции маршрутов");
 	}
-	unsigned threads = worker_threads(options.threads);
-	std::vector<std::unique_ptr<RouteWorkspace>> ws;
-	for (unsigned w = 0; w < threads; ++w) {
-		ws.emplace_back(new RouteWorkspace(net));
+	const unsigned threads = options.pool != nullptr ? options.pool->size() : worker_threads(options.threads);
+	std::vector<std::unique_ptr<RouteWorkspace>> own;
+	std::vector<RouteWorkspace *> ws;
+	if (options.pool != nullptr) {
+		if (options.workspaces == nullptr || options.workspaces->size() < threads) {
+			return Status::error(StatusCode::invalid_argument, "планировщик поездок: нужен буфер на каждый поток");
+		}
+		ws = *options.workspaces;
 	}
+	while (ws.size() < threads) {
+		own.emplace_back(new RouteWorkspace(net));
+		ws.push_back(own.back().get());
+	}
+	auto each = [&](size_t count, size_t chunk, auto &&f) {
+		if (options.pool == nullptr) {
+			parallel_for(count, threads, chunk, f);
+			return;
+		}
+		options.pool->run(count, chunk, [&](size_t a, size_t b, unsigned w) {
+			for (size_t i = a; i < b; ++i) {
+				f(i, w);
+			}
+		});
+	};
 	stats.trips = n;
 	auto cancelled = [&options]() { return options.cancel != nullptr && options.cancel->load(std::memory_order_relaxed); };
 	const Status cancel_status = Status::error(StatusCode::cancelled, "Планирование поездок прервано");
@@ -354,14 +374,12 @@ Status TripPlanner::plan(const TripRequest *requests, size_t n, TripPlan *out, P
 	// 1. Машина для профиля «автомобиль»; кто без пути на машине — к транспорту и пешком.
 	auto t0 = std::chrono::steady_clock::now();
 	std::vector<Car> cars(n);
-	std::vector<uint8_t> prepared(threads, 0);
-	parallel_for(n, threads, 1024, [&](size_t i, unsigned w) {
+	each(n, std::min<size_t>(1024, n / (size_t(threads) * 4) + 1), [&](size_t i, unsigned w) {
 		if (!requests[i].car) {
 			return;
 		}
-		if (!prepared[w]) {
+		if (ws[w]->car.df.size() != net.node_count()) {
 			car_.prepare(ws[w]->car);
-			prepared[w] = 1;
 		}
 		cars[i] = car_trip(ws[w]->car, requests[i]);
 	});
@@ -430,7 +448,7 @@ Status TripPlanner::plan(const TripRequest *requests, size_t n, TripPlan *out, P
 		}
 		const size_t g1 = std::min(groups, g0 + kGroupBatch);
 		std::vector<Found> found(g1 - g0);
-		parallel_for(g1 - g0, threads, 1, [&](size_t gi, unsigned w) {
+		each(g1 - g0, 1, [&](size_t gi, unsigned w) {
 			RouteWorkspace &s = *ws[w];
 			const size_t a = bounds[g0 + gi], b = bounds[g0 + gi + 1];
 			const uint64_t key = items[a].key;
@@ -507,7 +525,7 @@ Status TripPlanner::plan(const TripRequest *requests, size_t n, TripPlan *out, P
 		}
 		const size_t g1 = std::min(origin_groups, g0 + kGroupBatch);
 		std::vector<Found> found(g1 - g0);
-		parallel_for(g1 - g0, threads, 1, [&](size_t gi, unsigned w) {
+		each(g1 - g0, 1, [&](size_t gi, unsigned w) {
 			RouteWorkspace &s = *ws[w];
 			const size_t a = bounds[g0 + gi], b = bounds[g0 + gi + 1];
 			const uint32_t from = uint32_t(items[a].key);

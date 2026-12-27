@@ -443,7 +443,7 @@ void test_stay_home_share() {
 	CHECK(trips.init(disease, StayHomeSettings(), 9, profile.data(), n).code == StatusCode::invalid_argument);
 }
 
-// ---------- Сцены epidemic_mini, clinic_mini и clinic_early ----------
+// ---------- Сцены epidemic_mini, epidemic_long, clinic_mini и clinic_early ----------
 
 StayHomeSettings scene_levels(const json::Value *v) {
 	StayHomeSettings s;
@@ -993,7 +993,7 @@ int main(int argc, char **argv) {
 	for (uint32_t seed : { 1u, 2u, 3u }) {
 		test_random(seed);
 	}
-	for (const char *name : { "epidemic_mini", "clinic_mini", "clinic_early" }) {
+	for (const char *name : { "epidemic_mini", "epidemic_long", "clinic_mini", "clinic_early" }) {
 		test_scene(argv[1], name, 1, kDay, 128);
 		test_scene(argv[1], name, 4, 1801, 1);
 		test_scene(argv[1], name, 8, 37, 1);

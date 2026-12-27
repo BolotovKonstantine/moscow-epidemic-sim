@@ -134,6 +134,8 @@
 
 Болезнь меняет поездки по правилам [infection.md](../../docs/infection.md#болезнь-и-поездки). Житель остаётся дома при симптомах, если `draw(ключ потока 7, ID, 0, 0, 0) < ⌊P · 2³²⌋`. Эталон повторяет поездки и заражения целиком, пока два прохода не совпадут. В выходе добавлены `skipped` — `[время, житель, 0 туда | 1 обратно]` каждой пропущенной поездки (у умершего — только первая) и `departures` — число выездов каждого жителя.
 
+`epidemic_long` — тот же формат поверх движения `mobility_long` (`mobility_mini` с метро 0,12 км/ч): рейс идёт дольше двух суток, и вагоны рейсов трёх суток отправления заняты одновременно. У `mobility_long` своего `expected.json` нет.
+
 ## Сцена обращения к врачу
 
 `clinic_mini` — сцена заражения в поездках с объектом `medicine` (#116). Правила — [medicine.md](../../docs/medicine.md), эталон — [medicine_reference.gd](../../game/sim/disease/medicine_reference.gd), тест — [tests/model/medicine_reference.gd](../model/medicine_reference.gd), ядро сверяется в `native/tests/transmission_tests.cpp`.

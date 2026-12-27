@@ -55,6 +55,9 @@ static_assert(sizeof(TripPlan) == 16, "план поездки — 16 байт")
 
 PathKey trip_path_key(const RouteNetwork &net, const TripRequest &request, const TripPlan &plan);
 
+class WorkerPool;
+struct RouteWorkspace;
+
 struct PlanOptions {
 	unsigned threads = 0;     // 0 — по числу ядер
 	bool fill_cache = true;   // класть выбранные пути транспорта в кеш (в порядке ключей)
@@ -65,6 +68,10 @@ struct PlanOptions {
 	// Флаг отмены: проверяется между порциями групп; поднятый — план прерывается с кодом cancelled,
 	// выход неполон. На результат неотменённого плана не влияет.
 	const std::atomic<bool> *cancel = nullptr;
+	// Частые малые планы (#116): готовые потоки и буфер каждого из них, живущие между вызовами. Задаются
+	// вместе, threads тогда не читается. На результат не влияют.
+	WorkerPool *pool = nullptr;
+	const std::vector<RouteWorkspace *> *workspaces = nullptr;
 };
 
 struct PlanStats {

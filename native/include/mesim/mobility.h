@@ -350,7 +350,8 @@ public:
 		return loc_[id] == uint8_t(Whereabouts::visit) && kind(id) == TripKind::clinic_back;
 	}
 	const TripPlanner &planner() const { return *planner_; }
-	PathCache &path_cache() { return *cache_; }
+	// Спланировать разовые поездки между окнами потоками и буферами движения; пути — в общий кеш.
+	Status plan_trips(const std::vector<TripRequest> &requests, TripPlan *out);
 	WorkerPool &workers() { return *pool_; }
 	PresenceLayout presence_layout() const override { return layout_; }
 	void standing_groups(uint32_t first, uint32_t count, uint32_t *out) const override;
@@ -504,7 +505,7 @@ private:
 		std::vector<uint32_t> slot;
 		std::vector<uint32_t> route;
 	};
-	RideBlock blocks_[2];
+	std::vector<RideBlock> blocks_;  // по layout_.ride_blocks
 
 	std::vector<LogRecord> log_;
 	std::vector<Journal> journals_;  // по возрастанию ID

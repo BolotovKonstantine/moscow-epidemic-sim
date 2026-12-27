@@ -22,7 +22,6 @@ enum Draw : uint32_t { kSeek, kSeekDelay, kTest, kResultDelay };
 
 constexpr double kMaxDelayH = 8784.0;
 constexpr uint8_t kClinicFacility = 1;  // код clinic колонки kind таблицы facilities
-constexpr size_t kParallelPlans = 64;   // меньше запросов считает вызывающий поток
 
 Status bad(const char *what) {
 	return Status::error(StatusCode::invalid_argument, std::string("Медицина: ") + what);
@@ -391,11 +390,7 @@ Status MedicineSim::book(uint32_t now, const std::vector<Event> &batch) {
 	}
 	const auto start = std::chrono::steady_clock::now();
 	std::vector<TripPlan> plans(requests.size());
-	PlanOptions options;
-	options.threads = requests.size() < kParallelPlans ? 1 : mobility_->workers().size();
-	PlanStats plan_stats;
-	const Status st = mobility_->planner().plan(requests.data(), requests.size(), plans.data(), &mobility_->path_cache(), options,
-			plan_stats);
+	const Status st = mobility_->plan_trips(requests, plans.data());
 	stats_.plan_s += seconds_since(start);
 	if (!st.ok()) {
 		return st;

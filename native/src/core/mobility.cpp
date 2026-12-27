@@ -382,11 +382,19 @@ Status MobilitySim::init(const TripPlanner &planner, PathCache &cache, const Fle
 		(*wheel)->init(pool_->size());
 	}
 	uint64_t numbers = 0, wagons = 0;
+	uint64_t longest = 0;  // рейс от первой остановки до последней, с
 	for (uint32_t r = 0; r < net.route_count(); ++r) {
 		const uint64_t n = runs_per_day_bound(net, r);
 		numbers += n;
 		wagons += n * fleet.wagons[net.route_mode[r]];
+		uint64_t ride = 0;
+		for (uint32_t k = net.route_first[r]; k < net.route_first[r + 1]; ++k) {
+			ride += net.pos_ride_s[k];
+		}
+		longest = std::max(longest, ride);
 	}
+	// Рейс суток d кончается раньше (d + 1) суток + longest — до начала суток, которые займут его блок.
+	const uint64_t ride_blocks = 1 + std::max<uint64_t>(1, (longest + kDay - 1) / kDay);
 	if (numbers >= kOtherEntityBase) {
 		return Status::error(StatusCode::limit_exceeded, "движение: рейсов в сутках больше пространства ID событий");
 	}
@@ -397,10 +405,11 @@ Status MobilitySim::init(const TripPlanner &planner, PathCache &cache, const Fle
 				(groups.collectives > 0 && groups.collective_members == nullptr)) {
 			return Status::error(StatusCode::invalid_argument, "движение: неполные группы присутствия");
 		}
-		if (uint64_t(groups.households) + groups.collectives + net.buildings + 2 * wagons >= kOtherEntityBase) {
+		if (uint64_t(groups.households) + groups.collectives + net.buildings + ride_blocks * wagons >= kOtherEntityBase) {
 			return Status::error(StatusCode::limit_exceeded, "движение: слишком много групп присутствия");
 		}
-		layout_ = PresenceLayout{ groups.households, groups.collectives, net.buildings, uint32_t(wagons) };
+		layout_ = PresenceLayout{ groups.households, groups.collectives, net.buildings, uint32_t(wagons), uint32_t(ride_blocks) };
+		blocks_.assign(layout_.ride_blocks, RideBlock());
 	}
 	st = build_clusters();
 	if (!st.ok()) {
@@ -577,9 +586,7 @@ void MobilitySim::reset() {
 	layout_ = PresenceLayout();
 	observer_ = nullptr;
 	gate_ = nullptr;
-	for (RideBlock &block : blocks_) {
-		block = RideBlock();
-	}
+	blocks_.clear();
 	log_.clear();
 	journals_.clear();
 	journal_refused_ = 0;
@@ -1097,6 +1104,18 @@ const Errand &MobilitySim::errand(uint32_t id) const {
 void MobilitySim::finish_errand(uint32_t id) {
 	errands_[errand_index(id)].done = true;
 	kind_[id] = uint8_t(TripKind::outbound);
+}
+
+Status MobilitySim::plan_trips(const std::vector<TripRequest> &requests, TripPlan *out) {
+	std::vector<RouteWorkspace *> workspaces;
+	for (const std::unique_ptr<Lane> &lane : lanes_) {
+		workspaces.push_back(&lane->workspace(*net_));
+	}
+	PlanOptions options;
+	options.pool = pool_.get();
+	options.workspaces = &workspaces;
+	PlanStats stats;
+	return planner_->plan(requests.data(), requests.size(), out, cache_, options, stats);
 }
 
 Status MobilitySim::start_errands(const std::vector<Errand> &list, std::vector<uint8_t> &started) {
@@ -1758,12 +1777,13 @@ Status MobilitySim::generate_day(uint32_t day) {
 	if (all.size() > numbers_) {
 		return Status::error(StatusCode::limit_exceeded, "движение: рейсов в сутках больше предела номеров");
 	}
-	RideBlock &block = blocks_[day & 1];
 	const bool presence = layout_.rides > 0;
+	RideBlock unused;
+	RideBlock &block = presence ? blocks_[day % layout_.ride_blocks] : unused;
 	if (presence) {
 		for (const Run &run : runs_) {
-			if (run.active && run.day + 2 <= day) {
-				return Status::error(StatusCode::limit_exceeded, "движение: рейс дольше суток");
+			if (run.active && run.day + layout_.ride_blocks <= day) {
+				return Status::error(StatusCode::limit_exceeded, "движение: рейс не закончился до повторного использования его групп");
 			}
 		}
 		block.day = day;
@@ -2063,7 +2083,7 @@ bool MobilitySim::members(uint32_t group, std::vector<uint32_t> &out) const {
 		case PresenceKind::visit:
 			return false;
 		default: {
-			const Run &run = runs_[blocks_[place.a & 1].slot[place.b]];
+			const Run &run = runs_[blocks_[place.a % layout_.ride_blocks].slot[place.b]];
 			if (run.active && run.day == place.a && run.number == place.b) {
 				for (const Rider &rider : run.onboard) {
 					if (rider.wagon == place.c) {
