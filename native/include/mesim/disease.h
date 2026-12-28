@@ -125,7 +125,8 @@ public:
 
 	size_t persons() const { return state_.size(); }
 	Stage stage(uint32_t id) const { return Stage(state_[id] & 15); }
-	// Стадия в момент t ≥ now(), если до него не случится новых заражений: у заражённых переходы известны.
+	// Стадия в момент t ≥ now(), если до него не случится новых заражений и поступлений в больницу:
+	// остальные переходы известны. Поступление, уже назначенное admit, учтено.
 	Stage stage_at(uint32_t id, uint32_t t) const;
 	uint32_t health(uint32_t id) const { return state_[id] >> 4; }
 	// kNoEvent — нет. У V это исход: поступление в больницу заранее неизвестно.

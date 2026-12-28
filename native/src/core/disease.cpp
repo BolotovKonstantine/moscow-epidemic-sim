@@ -205,6 +205,9 @@ Stage DiseaseSim::after(uint32_t id, Stage stage) const {
 
 Stage DiseaseSim::stage_at(uint32_t id, uint32_t t) const {
 	Stage stage = this->stage(id);
+	if (stage == Stage::V && admitted_.count(id) != 0) {
+		stage = Stage::H;  // поступление назначено на now_, переход исполнит advance_to
+	}
 	uint32_t next = next_[id];
 	while (next <= t) {
 		stage = after(id, stage);

@@ -244,6 +244,7 @@ void test_hospital() {
 		CHECK(sim.admit(0, 0, 0).code == StatusCode::invalid_argument);  // onset не раньше now()
 		std::map<uint32_t, uint32_t> due, admitted;  // житель → когда
 		std::map<uint32_t, uint32_t> onset;
+		std::map<uint32_t, Stage> forecast;  // исход по stage_at сразу после назначения поступления
 		bool right = true;
 		for (uint32_t t = 600; t <= end; t += 600) {
 			CHECK(sim.advance_to(t).ok());
@@ -264,6 +265,8 @@ void test_hospital() {
 					const uint32_t next = sim.next_change(id);
 					CHECK(sim.admit(id, onset[id], factors[k]).ok() && sim.next_change(id) == next && sim.stage(id) == Stage::V);
 					CHECK(sim.admit(id, onset[id], factors[k]).code == StatusCode::invalid_state);
+					right = right && sim.stage_at(id, t) == Stage::H && sim.stage_at(id, next - 1) == Stage::H;
+					forecast[id] = sim.stage_at(id, next);
 					admitted[id] = t;
 				} else {
 					CHECK(sim.admit(id, onset[id], factors[k]).code == StatusCode::invalid_state);
@@ -279,6 +282,7 @@ void test_hospital() {
 			logs[r.id].push_back(r);
 			if (r.from == Stage::H || (r.from == Stage::V && r.to != Stage::H)) {
 				right = right && outcomes[k].insert({ r.id, r }).second;
+				right = right && (r.from != Stage::H || forecast.at(r.id) == r.to);
 			}
 		}
 		for (uint32_t id = 0; id < n; ++id) {
