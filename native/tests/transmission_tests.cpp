@@ -443,7 +443,7 @@ void test_stay_home_share() {
 	CHECK(trips.init(disease, StayHomeSettings(), 9, profile.data(), n).code == StatusCode::invalid_argument);
 }
 
-// ---------- Сцены epidemic_mini, epidemic_long, clinic_mini и clinic_early ----------
+// ---------- Сцены epidemic_*, clinic_* и hospital_* ----------
 
 StayHomeSettings scene_levels(const json::Value *v) {
 	StayHomeSettings s;
@@ -470,6 +470,10 @@ MedicineSettings scene_medicine(const json::Value &m) {
 	s.booking_lead_h = uint32_t(inum(m.get("booking_lead_h")));
 	s.test_sensitivity = dnum(m.get("test_sensitivity"));
 	s.isolation_days = uint32_t(inum(m.get("isolation_days")));
+	s.has_hospitals = m.get("hospitals") != nullptr;
+	if (s.has_hospitals) {
+		s.hospital = { dnum(m.get("beds_per_1000")), dnum(m.get("transfer_h")), dnum(m.get("hospital_death_factor")) };
+	}
 	return s;
 }
 
@@ -574,11 +578,15 @@ void test_scene(const std::string &dir, const std::string &name, unsigned thread
 		for (const json::Value &b : care->get("clinics")->items) {
 			clinics.push_back(uint32_t(inum(&b)));
 		}
+		std::vector<HospitalSite> hospitals;
+		for (size_t h = 0; care->get("hospitals") != nullptr && h < care->get("hospitals")->items.size(); ++h) {
+			hospitals.push_back({ uint32_t(inum(&care->get("hospitals")->items[h])), uint64_t(inum(&care->get("hospital_areas")->items[h])) });
+		}
 		MedicineOptions medicine_options;
 		medicine_options.start_weekday = uint8_t(inum(care->get("start_weekday")));
 		medicine_options.log_all = true;
 		const Status st = medicine.init(mobility, disease, trips, sim, scene_medicine(*care), scene_levels(data.get("stay_home")), seed,
-				profile.data(), home.data(), car.data(), clinics, medicine_options);
+				profile.data(), home.data(), car.data(), clinics, hospitals, medicine_options);
 		CHECK(st.ok());
 		mobility.set_presence_observer(&medicine);
 		gate.trips = &medicine;
@@ -618,6 +626,15 @@ void test_scene(const std::string &dir, const std::string &name, unsigned thread
 			CHECK(got[i].time == uint32_t(inum(&w[0])) && got[i].id == uint32_t(inum(&w[1])) &&
 					w[2].string == care_event_name(got[i].kind) && got[i].clinic == uint32_t(inum(&w[3])));
 			CHECK(w.size() == 4 || got[i].slot == uint32_t(inum(&w[4])));
+		}
+		if (const json::Value *stays = expected.get("hospital")) {
+			const std::vector<HospitalEvent> beds = medicine.hospital().log();
+			CHECK(beds.size() == stays->items.size());
+			for (size_t i = 0; i < beds.size() && i < stays->items.size(); ++i) {
+				const std::vector<json::Value> &w = stays->items[i].items;
+				CHECK(beds[i].time == uint32_t(inum(&w[0])) && beds[i].id == uint32_t(inum(&w[1])) &&
+						w[2].string == hospital_event_name(beds[i].kind) && int32_t(beds[i].hospital) == inum(&w[3]));
+			}
 		}
 	}
 
@@ -670,6 +687,7 @@ struct CityOutcome {
 	std::set<std::tuple<uint32_t, uint32_t, int>> skipped;
 	std::vector<CareEvent> care;
 	uint64_t care_hash = 0;
+	std::vector<HospitalEvent> beds;
 };
 
 MedicineSettings city_medicine() {
@@ -740,6 +758,87 @@ void check_care(const Recorder &gate, const MedicineSim &medicine, const Populat
 		}
 		CHECK(medicine.clinic_of_building(b) == best);
 	}
+}
+
+// Журнал больницы против переходов болезни и выездов: занято не больше коек, очередь по порядку, койка —
+// в ближайшей больнице, где есть место, в больнице не ездят, один исход на человека и он не хуже прежнего.
+void check_hospital(const Recorder &gate, const HospitalSim &hospital, const DiseaseSim &disease, const DiseaseParams &params,
+		const Population &population, const RouteNetwork &net, double factor) {
+	std::vector<std::tuple<uint32_t, int, uint32_t, uint32_t, uint32_t>> steps;  // граница, порядок, V, житель, больница
+	std::map<uint32_t, uint32_t> need;
+	std::array<uint32_t, size_t(HospitalEventKind::count)> kinds{};
+	for (const HospitalEvent &e : hospital.log()) {
+		++kinds[size_t(e.kind)];
+		if (e.kind == HospitalEventKind::need) {
+			need[e.id] = e.time;
+		} else if (e.kind == HospitalEventKind::bed) {
+			steps.emplace_back(e.time, 1, need[e.id], e.id, e.hospital);
+		} else if (e.kind == HospitalEventKind::release || e.kind == HospitalEventKind::discharge || e.kind == HospitalEventKind::death) {
+			steps.emplace_back((e.time / 60 + 1) * 60, 0, 0, e.id, e.hospital);
+		}
+	}
+	for (size_t k = 0; k < kinds.size(); ++k) {
+		CHECK(kinds[k] > 0 || k == size_t(HospitalEventKind::release));
+	}
+	std::sort(steps.begin(), steps.end());
+	std::vector<uint32_t> free;
+	uint64_t beds = 0;
+	for (uint32_t h = 0; h < hospital.hospitals(); ++h) {
+		free.push_back(hospital.beds(h));
+		beds += hospital.beds(h);
+	}
+	CHECK(beds == hospital.total_beds() && beds > 0);
+	bool nearest = true, ordered = true, full = false;
+	std::pair<uint32_t, uint32_t> last{ 0, 0 };
+	for (const auto &[t, taken, since, id, h] : steps) {
+		if (!taken) {
+			++free[h];
+			continue;
+		}
+		ordered = ordered && last < std::make_pair(since, id);
+		last = { since, id };
+		const RoutePoint &home = net.endpoint_pos[population.home[id]];
+		for (uint32_t other = 0; other < free.size(); ++other) {
+			nearest = nearest && (free[other] == 0 || route_distance(home, net.endpoint_pos[hospital.building(h)]) <=
+					route_distance(home, net.endpoint_pos[hospital.building(other)]));
+		}
+		nearest = nearest && free[h] > 0;
+		--free[h];
+		full = full || std::all_of(free.begin(), free.end(), [](uint32_t f) { return f == 0; });
+	}
+	CHECK(nearest && ordered && full);
+	const uint64_t key = rng_stream_key(3, RngStream::course);
+	std::map<uint32_t, StageRecord> outcome;
+	bool allowed = true;
+	uint32_t saved = 0;
+	for (const StageRecord &r : disease.log()) {
+		allowed = allowed && stage_transition_allowed(r.from, r.to);
+		if (r.to == Stage::H) {
+			CHECK(hospital.record(r.id)->admitted == r.time);
+		} else if (r.from == Stage::V || r.from == Stage::H) {
+			CHECK(outcome.insert({ r.id, r }).second);
+			const BedRecord &b = *hospital.record(r.id);
+			const uint64_t p = params.health[disease.health(r.id)].death;
+			const uint32_t waited = r.from == Stage::H ? b.admitted - b.need : r.time - b.need;
+			const uint64_t limit = treated_death(p, uint32_t(factor * 65536.0), waited, r.time - b.need);
+			const uint32_t u = philox4x32_10({ { r.id, 6, 0, 0 } }, { { uint32_t(key), uint32_t(key >> 32) } }).c[0];
+			CHECK((r.to == Stage::D) == (u < limit) && limit <= p);
+			saved += r.to == Stage::R && u < p;
+		}
+	}
+	CHECK(allowed && saved > 0);
+	bool still = true;
+	for (const auto *list : { &gate.started, &gate.skipped }) {
+		for (const auto &[t, id, kind] : *list) {
+			const BedRecord *b = hospital.record(id);
+			still = still && (b == nullptr || t < b->admitted || (b->closed != kNoEvent && t > b->closed));
+			still = still && (list == &gate.skipped || kind != int(TripKind::outbound) || !hospital.isolated(id, t));
+		}
+	}
+	CHECK(still);
+	std::printf("мини-город, больница: коек %llu, тяжёлых %u, поступили %u, выписаны %u, умерли %u, спасены %u\n",
+			(unsigned long long)beds, kinds[size_t(HospitalEventKind::need)], kinds[size_t(HospitalEventKind::admit)],
+			kinds[size_t(HospitalEventKind::discharge)], kinds[size_t(HospitalEventKind::death)], saved);
 }
 
 // Кто выехал и кто остался — по журналу переходов, независимо от stage_at.
@@ -828,10 +927,15 @@ CityOutcome run_city(mini_world::World &w, PathCache &cache, uint32_t days, unsi
 		if (clinics.size() < 2) {
 			clinics = { w.population.home[0], w.population.home[n - 1], w.population.home[n / 2] };
 		}
+		std::vector<HospitalSite> hospitals;
+		CHECK(hospitals_from_city(w.city, w.net, hospitals).ok());
+		if (hospitals.size() < 2) {
+			hospitals = { { w.population.home[n / 3], 100 }, { w.population.home[n / 4], 250 } };
+		}
 		MedicineOptions medicine_options;
 		medicine_options.log_all = true;
 		CHECK(medicine.init(mobility, disease, trips, sim, *care, StayHomeSettings(), 3, w.population.profile.data(),
-				w.population.home.data(), w.trips.car.data(), clinics, medicine_options).ok());
+				w.population.home.data(), w.trips.car.data(), clinics, hospitals, medicine_options).ok());
 		gate.trips = &medicine;
 		mobility.set_presence_observer(&medicine);
 	}
@@ -848,6 +952,7 @@ CityOutcome run_city(mini_world::World &w, PathCache &cache, uint32_t days, unsi
 			out.epidemic.hashes.push_back(disease.state_hash());
 		}
 		if (care != nullptr) {
+			conserved = conserved && medicine.conserved();
 			// Изоляция держит дома и в секунду смены стадии, до которой расчёт ещё не дошёл.
 			for (const CareRecord &r : medicine.records()) {
 				const uint32_t change = disease.next_change(r.id);
@@ -874,7 +979,10 @@ CityOutcome run_city(mini_world::World &w, PathCache &cache, uint32_t days, unsi
 			CHECK(medicine.conserved());
 			out.care = medicine.log();
 			out.care_hash = medicine.state_hash();
-			if (threads == 1) {
+			out.beds = medicine.hospital().log();
+			if (threads == 1 && medicine.hospital().total_beds() > 0) {
+				check_hospital(gate, medicine.hospital(), disease, params, w.population, w.net, care->hospital.death_factor);
+			} else if (threads == 1) {
 				check_care(gate, medicine, w.population, w.net);
 			}
 		}
@@ -922,6 +1030,22 @@ void test_city(const std::string &fixture) {
 		CHECK(other.movement == cared.movement && other.skipped == cared.skipped);
 		CHECK(other.care_hash == cared.care_hash && other.care.size() == cared.care.size());
 	}
+	// Без коек — как без больниц: все тяжёлые ждут, болезнь идёт своим чередом.
+	MedicineSettings beds = medicine;
+	beds.has_hospitals = true;
+	beds.hospital = { 0.0, 1.5, 0.25 };
+	const CityOutcome full = run_city(*w, cache, days, 2, kDay, 1.0, true, true, &beds);
+	CHECK(full.movement == cared.movement && full.epidemic.transitions == cared.epidemic.transitions && !full.beds.empty());
+	beds.hospital.beds_per_1000 = 15.0;
+	const CityOutcome treated = run_city(*w, cache, days, 1, kDay, 1.0, true, true, &beds);
+	CHECK(treated.movement != cared.movement);
+	for (const auto &mode : { std::pair<unsigned, uint32_t>{ 4, 300 }, { 8, 3601 }, { 3, 47 } }) {
+		const CityOutcome other = run_city(*w, cache, days, mode.first, mode.second, 1.0, true, true, &beds);
+		CHECK(other.epidemic.infections == treated.epidemic.infections);
+		CHECK(other.epidemic.transitions == treated.epidemic.transitions);
+		CHECK(other.movement == treated.movement && other.skipped == treated.skipped);
+		CHECK(other.care_hash == treated.care_hash && other.beds.size() == treated.beds.size());
+	}
 	// Никто не обращается — ничего не меняется.
 	MedicineSettings idle = medicine;
 	idle.seek_care.behavior.fill(0.0);
@@ -951,6 +1075,25 @@ void test_medicine_rejects() {
 	CHECK(code([](MedicineSettings &s) { s.arrive_early_min = 0; }) == bad);
 	CHECK(code([](MedicineSettings &s) { s.visit_min = 0; }) == bad);
 	CHECK(code([](MedicineSettings &s) { s.isolation_days = 367; }) == bad);
+	CHECK(code([](MedicineSettings &s) { s.hospital.death_factor = 2.0; }) == StatusCode::ok);  // больниц нет
+	CHECK(code([](MedicineSettings &s) { s.has_hospitals = true; }) == StatusCode::ok);
+	CHECK(code([](MedicineSettings &s) { s.has_hospitals = true; s.hospital.death_factor = 1.1; }) == bad);
+	CHECK(code([](MedicineSettings &s) { s.has_hospitals = true; s.hospital.beds_per_1000 = std::nan(""); }) == bad);
+	CHECK(code([](MedicineSettings &s) { s.has_hospitals = true; s.hospital.transfer_h = -1.0; }) == bad);
+}
+
+void test_beds() {
+	using Beds = std::vector<uint32_t>;
+	const Beds uneven = { 3, 2, 5 }, equal = { 2, 1 }, gap = { 1, 0, 1 }, none = { 0 };
+	CHECK(share_beds(10, { { 0, 1 }, { 0, 1 }, { 0, 2 } }) == uneven);
+	CHECK(share_beds(3, { { 0, 0 }, { 0, 0 } }) == equal);
+	CHECK(share_beds(2, { { 0, 5 }, { 0, 0 }, { 0, 5 } }) == gap);
+	CHECK(share_beds(0, { { 0, 7 } }) == none);
+	// Пример «Одна койка, двое тяжёлых» из docs/medicine.md.
+	const auto risk = [](uint32_t waited_h) {
+		return double(treated_death(uint64_t(0.4 * 4294967296.0), 16384, waited_h * 3600, 360000)) / 4294967296.0;
+	};
+	CHECK(std::abs(risk(0) - 0.1) < 1e-4 && std::abs(risk(40) - 0.22) < 1e-4 && std::abs(risk(100) - 0.4) < 1e-4);
 }
 
 void test_rejects() {
@@ -993,12 +1136,13 @@ int main(int argc, char **argv) {
 	for (uint32_t seed : { 1u, 2u, 3u }) {
 		test_random(seed);
 	}
-	for (const char *name : { "epidemic_mini", "epidemic_long", "clinic_mini", "clinic_early" }) {
+	for (const char *name : { "epidemic_mini", "epidemic_long", "clinic_mini", "clinic_early", "hospital_mini", "hospital_early" }) {
 		test_scene(argv[1], name, 1, kDay, 128);
 		test_scene(argv[1], name, 4, 1801, 1);
 		test_scene(argv[1], name, 8, 37, 1);
 	}
 	test_medicine_rejects();
+	test_beds();
 	test_city(argv[2]);
 	if (g_failures > 0) {
 		std::fprintf(stderr, "Провалено проверок: %d из %d\n", g_failures, g_checks);

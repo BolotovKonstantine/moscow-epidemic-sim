@@ -189,14 +189,25 @@ StageChange next_stage_change(const DiseaseParams &params, uint64_t key, uint32_
 	}
 }
 
+uint64_t treated_death(uint64_t death, uint32_t factor, uint32_t waited, uint32_t total) {
+	return death * (factor + uint64_t(65536 - factor) * waited / total) >> 16;
+}
+
 DiseaseSim::DiseaseSim() = default;
 DiseaseSim::~DiseaseSim() = default;
+
+Stage DiseaseSim::after(uint32_t id, Stage stage) const {
+	if (stage == Stage::H) {
+		return draw(course_key_, id, draw_death) < admitted_.find(id)->second.death ? Stage::D : Stage::R;
+	}
+	return next_stage(params_, course_key_, id, health(id), stage);
+}
 
 Stage DiseaseSim::stage_at(uint32_t id, uint32_t t) const {
 	Stage stage = this->stage(id);
 	uint32_t next = next_[id];
 	while (next <= t) {
-		stage = next_stage(params_, course_key_, id, health(id), stage);
+		stage = after(id, stage);
 		next = next_stage_change(params_, course_key_, id, health(id), stage, next).time;
 	}
 	return stage;
@@ -206,8 +217,16 @@ std::vector<StageRecord> DiseaseSim::course(uint32_t id, uint32_t t, bool withou
 	std::vector<StageRecord> out = { { t, id, Stage::S, Stage::E } };
 	Stage stage = Stage::E;
 	uint32_t next = without_latent ? t : next_stage_change(params_, course_key_, id, health(id), stage, t).time;
-	while (next < now_ || (without_latent && stage == Stage::E)) {
-		const Stage to = next_stage(params_, course_key_, id, health(id), stage);
+	const auto admission = admitted_.find(id);
+	while (true) {
+		if (stage == Stage::V && admission != admitted_.end() && admission->second.time < now_) {
+			out.push_back({ admission->second.time, id, stage, Stage::H });
+			stage = Stage::H;  // время исхода прежнее
+		}
+		if (next >= now_ && !(without_latent && stage == Stage::E)) {
+			break;
+		}
+		const Stage to = after(id, stage);
 		out.push_back({ next, id, stage, to });
 		stage = to;
 		next = next_stage_change(params_, course_key_, id, health(id), stage, next).time;
@@ -244,6 +263,8 @@ Status DiseaseSim::init(const DiseaseParams &params, uint64_t seed, const uint8_
 	counts_ = {};
 	counts_[int(Stage::S)] = persons;
 	transitions_ = 0;
+	admitted_.clear();
+	pending_.clear();
 	own_pool_.reset(options.pool != nullptr ? nullptr : new WorkerPool(worker_threads(options.threads)));
 	pool_ = options.pool != nullptr ? options.pool : own_pool_.get();
 	lanes_ = std::vector<Lane>(pool_->size());
@@ -288,11 +309,24 @@ Status DiseaseSim::infect(uint32_t id, uint32_t t, bool without_latent) {
 	return Status::success();
 }
 
+Status DiseaseSim::admit(uint32_t id, uint32_t onset, uint32_t factor) {
+	if (id >= persons() || onset >= now_ || factor > 65536) {
+		return Status::error(StatusCode::invalid_argument, "Больница: неизвестный житель, время или доля риска");
+	}
+	if (stage(id) != Stage::V || next_[id] <= now_ || admitted_.count(id) != 0) {
+		return Status::error(StatusCode::invalid_state, "Больница: житель не болен тяжело или уже поступил");
+	}
+	const uint64_t death = treated_death(params_.health[health(id)].death, factor, now_ - onset, next_[id] - onset);
+	admitted_[id] = { now_, death };
+	pending_.push_back(id);
+	return Status::success();
+}
+
 // Все переходы жителя раньше end; следующий ставится в колесо.
 void DiseaseSim::run_until(unsigned lane, uint32_t id, uint32_t end) {
 	while (next_[id] < end) {
 		const uint32_t t = next_[id];
-		const Stage to = next_stage(params_, course_key_, id, health(id), stage(id));
+		const Stage to = after(id, stage(id));
 		enter(lanes_[lane], id, to, t);
 		next_[id] = next_stage_change(params_, course_key_, id, health(id), to, t).time;
 	}
@@ -307,6 +341,12 @@ Status DiseaseSim::advance_to(uint32_t t) {
 	}
 	for (Lane &lane : lanes_) {
 		lane.changes.clear();
+	}
+	if (now_ < t) {
+		for (uint32_t id : pending_) {
+			enter(lanes_[0], id, Stage::H, now_);
+		}
+		pending_.clear();
 	}
 	while (now_ < t) {
 		const uint32_t minute = now_ / kSecondsPerMinute;
@@ -368,7 +408,8 @@ std::vector<StageRecord> DiseaseSim::changes() const {
 }
 
 uint64_t DiseaseSim::memory_bytes() const {
-	return state_.bytes() + next_.bytes() + (wheel_ ? wheel_->memory_bytes() : 0) + due_.capacity() * sizeof(uint32_t);
+	return state_.bytes() + next_.bytes() + (wheel_ ? wheel_->memory_bytes() : 0) + due_.capacity() * sizeof(uint32_t) +
+			admitted_.size() * (sizeof(Admission) + 4 * sizeof(void *)) + admitted_.bucket_count() * sizeof(void *);
 }
 
 uint64_t DiseaseSim::state_hash() const {

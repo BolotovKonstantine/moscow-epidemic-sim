@@ -37,7 +37,7 @@ const TRANSIT_NAMES := {"subway": "метро (схема)", "train": "элек�
 const FACILITY_NAMES := {"medical": "медицина", "education": "образование", "police": "полиция"}
 const PERSON_NAMES := {"home": "дома", "place": "на работе или учёбе", "visit": "в гостях и магазинах",
 	"outside": "вне региона", "walk": "пешком", "car": "на машине", "wait": "ждут транспорт", "ride": "в транспорте",
-	"return": "возвращаются после отмены"}
+	"return": "возвращаются после отмены", "hospital": "в больнице"}
 
 var _map: MapView
 var _boxes := {}     # слой → CheckBox
@@ -185,6 +185,10 @@ func _sync_disease() -> void:
 		if _care.visible:
 			_care.text = "Врач: выявлено %s, ждут приёма %s, результата %s" % [_number(int(snap.detected)), _number(int(care.booked)),
 				_number(int(care.tested))]
+			var beds: Dictionary = snap.get("beds", {})
+			if not beds.is_empty():
+				_care.text += "\nБольницы: занято коек %s из %s, ждут койку %s" % [_number(int(beds.busy)), _number(int(beds.total)),
+					_number(int(beds.waiting))]
 	if changed:
 		_fit()
 

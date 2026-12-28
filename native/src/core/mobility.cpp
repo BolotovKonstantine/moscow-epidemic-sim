@@ -26,7 +26,8 @@ constexpr uint32_t kDay = kSecondsPerDay;
 constexpr uint8_t kToStop = 0;  // пеший участок до очереди посадки
 constexpr uint8_t kToDest = 1;  // последний участок до цели
 
-const char *const kWhereaboutsNames[] = { "home", "place", "outside", "visit", "walk", "car", "wait", "ride", "return" };
+const char *const kWhereaboutsNames[] = { "home", "place", "outside", "visit", "walk", "car", "wait", "ride", "return",
+	"hospital" };
 
 template <typename T>
 ColumnView<T> col(const CityData &city, TableId table, const char *name) {
@@ -576,6 +577,7 @@ void MobilitySim::reset() {
 	path_.reset();
 	errands_.clear();
 	replaced_.clear();
+	moves_.clear();
 	std::fill_n(counts_, kWhereabouts, uint64_t(0));
 	gen_.clear();
 	days_generated_ = 0;
@@ -660,6 +662,7 @@ Status MobilitySim::run_window(uint32_t end) {
 			}
 		});
 	}
+	run_hospital_moves();
 	residents_due_->take(minute, due_[0]);
 	drop_replaced(minute, due_[0]);
 	runs_due_->take(minute, due_[1]);
@@ -1144,6 +1147,57 @@ Status MobilitySim::start_errands(const std::vector<Errand> &list, std::vector<u
 	std::sort(errands_.begin() + std::ptrdiff_t(kept), errands_.end(), by_id);
 	std::inplace_merge(errands_.begin(), errands_.begin() + std::ptrdiff_t(kept), errands_.end(), by_id);
 	return Status::success();
+}
+
+// ---------- Больница (#117) ----------
+
+Status MobilitySim::move_hospital(const std::vector<HospitalMove> &moves) {
+	for (const HospitalMove &m : moves) {
+		if (m.id >= pop_.persons || (m.admitted && (m.building >= net_->buildings || !can_admit(m.id))) ||
+				(!m.admitted && loc_[m.id] != uint8_t(Whereabouts::hospital))) {
+			return Status::error(StatusCode::invalid_argument, "движение: неверное поступление или выписка");
+		}
+	}
+	moves_.insert(moves_.end(), moves.begin(), moves.end());
+	return Status::success();
+}
+
+// До событий окна и в одном потоке: выезд, назначенный на эту же минуту, уступает поступлению, а выезд
+// после выписки попадает в минутное колесо раньше, чем из него заберут эту минуту.
+void MobilitySim::run_hospital_moves() {
+	if (moves_.empty()) {
+		return;
+	}
+	Lane &lane = *lanes_[0];
+	initializing_ = true;  // выезд ровно в момент выписки — событием, а не сразу
+	for (const HospitalMove &m : moves_) {
+		const uint32_t id = m.id;
+		lane.start_event(event_key(now_, id), 0, true);
+		if (!m.admitted) {
+			set_loc(lane, id, Whereabouts::home);
+			report(lane, id, standing_group(id), true);
+			record(lane, id, LogEvent::discharged);
+			settle(lane, id, now_);
+			if (next_[id] != kNoEvent) {
+				residents_due_->push(0, next_[id], id);
+			}
+			continue;
+		}
+		if (next_[id] != kNoEvent) {
+			replaced_[next_[id] / kSecondsPerMinute].push_back(id);
+			next_[id] = kNoEvent;
+		}
+		report(lane, id, standing_group(id), false);
+		if (kind(id) == TripKind::clinic || kind(id) == TripKind::clinic_back) {
+			finish_errand(id);
+		}
+		kind_[id] = uint8_t(TripKind::outbound);
+		ref_[id] = m.building;
+		set_loc(lane, id, Whereabouts::hospital);
+		record(lane, id, LogEvent::hospital, m.building);
+	}
+	initializing_ = false;
+	moves_.clear();
 }
 
 // Убрать по одной записи на каждый уступивший выезд этой минуты.
@@ -2112,6 +2166,7 @@ Location MobilitySim::location(uint32_t id) const {
 			out.a = pop_.place[id] - net_->buildings;
 			break;
 		case Whereabouts::visit:
+		case Whereabouts::hospital:
 			out.a = ref_[id];
 			break;
 		case Whereabouts::wait:
@@ -2166,6 +2221,7 @@ Anchor MobilitySim::anchor(uint32_t id) const {
 			out.index = pop_.place[id];
 			break;
 		case Whereabouts::visit:
+		case Whereabouts::hospital:
 			out.index = ref_[id];
 			break;
 		case Whereabouts::wait:
@@ -2297,7 +2353,8 @@ Status MobilitySim::trip_route(uint32_t id, RouteWorkspace &ws, TripRoute &out) 
 	}
 	const RouteNetwork &net = *net_;
 	const Whereabouts w = Whereabouts(loc_[id]);
-	out.current = !(w == Whereabouts::home || w == Whereabouts::place || w == Whereabouts::outside || w == Whereabouts::visit);
+	out.current = !(w == Whereabouts::home || w == Whereabouts::place || w == Whereabouts::outside || w == Whereabouts::visit ||
+			w == Whereabouts::hospital);
 	if (!out.current) {
 		out.depart = next_[id];
 		if (out.depart == kNoEvent) {

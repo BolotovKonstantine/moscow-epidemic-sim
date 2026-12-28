@@ -27,6 +27,8 @@ const KINDS := [HOME, PLACE, OUTSIDE, WALK, CAR, WAIT, RIDE, RETURN]
 
 const VISIT := "visit"  # на приёме у врача (#116); в сценах без медицины не бывает, поэтому не в KINDS
 
+const HOSPITAL := "hospital"  # в больнице (#117): не ездит, пока не выпишут; тоже не в KINDS
+
 const OUTBOUND := 0
 const BACK := 1
 const TO_CLINIC := 4    # поездка к врачу и обратно (#116); коды — TripKind ядра
@@ -252,7 +254,13 @@ func advance_to(t: int) -> void:
 		if item[1] >= RUN_BASE:
 			_run_event(item[3])
 		elif item[1] == NONE:
-			_start_errand(item[3])
+			match item[2]:
+				0:
+					_start_errand(item[3])
+				1:
+					_discharge(item[3])
+				2:
+					_hospitalize(item[3])
 		elif next_event[item[1]] == now:  # иначе устаревший ключ
 			next_event[item[1]] = NONE
 			_resident_event(item[1])
@@ -263,6 +271,34 @@ func set_errands(list: Array) -> void:
 	errands = list
 	for i in list.size():
 		heap.push([list[i].begin_s, NONE, 0, i])  # раньше событий жителей этой секунды
+
+
+# Пребывания в больнице (#117): {id, from_s, to_s}; to_s < 0 — до конца.
+func set_stays(list: Array) -> void:
+	for stay in list:
+		heap.push([stay.from_s, NONE, 2, stay.id])
+		if stay.to_s >= 0:
+			heap.push([stay.to_s, NONE, 1, stay.id])
+
+
+# Забирают с того места, где житель стоит; назначенные выезды пропадают. Житель в пути бывает только в
+# несошедшемся проходе (epidemic_reference.gd): там это время посчитано по прошлым поездкам.
+func _hospitalize(id: int) -> void:
+	if not [HOME, PLACE, VISIT].has(loc[id]):
+		return
+	errand[id] = {}
+	next_event[id] = NONE
+	_set_loc(id, HOSPITAL)
+	_log(id, "hospital")
+
+
+# Выздоровевший сразу дома, дальше — обычное расписание.
+func _discharge(id: int) -> void:
+	if loc[id] != HOSPITAL:
+		return
+	_set_loc(id, HOME)
+	_log(id, "discharged")
+	_settle(id, now)
 
 
 # Едет к врачу, только если стоит дома: прежний выезд из дома уступает место.
@@ -580,10 +616,11 @@ func runs_summary() -> Array:
 # Полный прогон сцены: контрольные состояния, интервалы присутствия, журнал. chunks — порции
 # продвижения в секундах; разная нарезка не должна менять результат.
 static func run_scene(scene_value: Dictionary, chunks := [], reverse_init := false, gate := Callable(),
-		errands := []) -> Dictionary:
+		errands := [], stays := []) -> Dictionary:
 	var sim = load("res://sim/mobility/mobility_reference.gd").new(scene_value, reverse_init)
 	sim.gate = gate
 	sim.set_errands(errands)
+	sim.set_stays(stays)
 	var checkpoints := []
 	var chunk_i := 0
 	# Снимки на контрольных временах, затем расчёт до конца сценария: журнал и интервалы

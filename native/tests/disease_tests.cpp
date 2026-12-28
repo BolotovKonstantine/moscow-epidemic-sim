@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -222,6 +223,91 @@ uint64_t run_burst(unsigned threads) {
 	return hash;
 }
 
+// Больница (#117): переход — в момент поступления, время исхода прежнее, лечение никому не вредит, а
+// stage_at и course сходятся с журналом. При доле риска 1 исходы те же, при 0 умирают только ждавшие.
+void test_hospital() {
+	DiseaseParams params;
+	CHECK(make_disease_params(sample_settings(), kHour, params).ok());
+	const uint32_t n = 4000, end = 30 * 24 * kHour;
+	const std::vector<uint8_t> health(n, 1);
+	DiseaseOptions options;
+	options.log_all = options.keep_changes = true;
+	options.threads = 3;
+	std::map<uint32_t, StageRecord> outcomes[4];  // без больницы и с долей риска 1; 0,3; 0
+	const uint32_t factors[4] = { 0, 65536, 19661, 0 };
+	for (int k = 0; k < 4; ++k) {
+		DiseaseSim sim;
+		CHECK(sim.init(params, 5, health.data(), n, options).ok());
+		for (uint32_t id = 0; id < n; ++id) {
+			CHECK(sim.infect(id, 0).ok());
+		}
+		CHECK(sim.admit(0, 0, 0).code == StatusCode::invalid_argument);  // onset не раньше now()
+		std::map<uint32_t, uint32_t> due, admitted;  // житель → когда
+		std::map<uint32_t, uint32_t> onset;
+		bool right = true;
+		for (uint32_t t = 600; t <= end; t += 600) {
+			CHECK(sim.advance_to(t).ok());
+			for (const StageRecord &c : sim.changes()) {
+				right = right && (c.to != Stage::H || (admitted.at(c.id) == c.time && c.time == t - 600));
+				if (c.to == Stage::V && k > 0) {
+					onset[c.id] = c.time;
+					due[c.id] = t + c.id % 50 * kHour / 2;
+				}
+			}
+			for (auto it = due.begin(); it != due.end();) {
+				const uint32_t id = it->first;
+				if (it->second > t) {
+					++it;
+					continue;
+				}
+				if (sim.stage(id) == Stage::V && sim.next_change(id) > t) {
+					const uint32_t next = sim.next_change(id);
+					CHECK(sim.admit(id, onset[id], factors[k]).ok() && sim.next_change(id) == next && sim.stage(id) == Stage::V);
+					CHECK(sim.admit(id, onset[id], factors[k]).code == StatusCode::invalid_state);
+					admitted[id] = t;
+				} else {
+					CHECK(sim.admit(id, onset[id], factors[k]).code == StatusCode::invalid_state);
+				}
+				it = due.erase(it);
+			}
+			right = right && sim.conserved();
+		}
+		CHECK(right && sim.pending_admissions() == 0 && (k == 0) == admitted.empty());
+		std::vector<std::vector<StageRecord>> logs(n);
+		for (const StageRecord &r : sim.log()) {
+			right = right && stage_transition_allowed(r.from, r.to);
+			logs[r.id].push_back(r);
+			if (r.from == Stage::H || (r.from == Stage::V && r.to != Stage::H)) {
+				right = right && outcomes[k].insert({ r.id, r }).second;
+			}
+		}
+		for (uint32_t id = 0; id < n; ++id) {
+			const std::vector<StageRecord> course = sim.course(id, 0, false);
+			right = right && course.size() == logs[id].size();
+			for (size_t i = 0; right && i < course.size(); ++i) {
+				right = course[i].time == logs[id][i].time && course[i].to == logs[id][i].to;
+			}
+		}
+		CHECK(right);
+	}
+	uint32_t deaths[4] = {}, waited = 0;
+	bool same_time = true, no_harm = true, equal = true;
+	for (const auto &[id, plain] : outcomes[0]) {
+		for (int k = 0; k < 4; ++k) {
+			const StageRecord &r = outcomes[k].at(id);
+			deaths[k] += r.to == Stage::D;
+			same_time = same_time && r.time == plain.time;
+			no_harm = no_harm && (r.to == Stage::R || plain.to == Stage::D);
+		}
+		equal = equal && outcomes[1].at(id).to == plain.to;
+		waited += outcomes[3].at(id).to == Stage::D;
+	}
+	CHECK(outcomes[0].size() > 1000 && outcomes[0].size() == outcomes[3].size() && same_time && no_harm && equal);
+	CHECK(deaths[0] == deaths[1] && deaths[1] > deaths[2] && deaths[2] > deaths[3] && waited > 0);
+	std::printf("больница: тяжёлых %zu, умерли без помощи %u, при доле риска 0,3 — %u, при 0 — %u\n", outcomes[0].size(), deaths[0],
+			deaths[2], deaths[3]);
+}
+
 void test_scene(const std::string &dir, unsigned threads, uint32_t chunk) {
 	json::Value scene, expected;
 	if (!scene_test::read_json(dir + "/infection_mini/scene.json", scene) ||
@@ -289,6 +375,7 @@ int main(int argc, char **argv) {
 	test_risk_limit();
 	test_rejects();
 	test_course_and_independence();
+	test_hospital();
 	{
 		const uint64_t one = run_burst(1);
 		CHECK(run_burst(3) == one);

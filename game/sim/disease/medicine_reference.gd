@@ -1,7 +1,8 @@
 extends RefCounted
 
-# Эталон обращения к врачу (#116, docs/medicine.md) для сверки ядра: запись в ближайшую поликлинику,
-# очередь по (время записи, ID), приём, анализ, выявление и изоляция. Вход — переходы болезни и журнал
+# Эталон обращения к врачу (#116) и больницы (#117, docs/medicine.md) для сверки ядра: запись в ближайшую
+# поликлинику, очередь по (время записи, ID), приём, анализ, выявление и изоляция; койки, единая очередь
+# тяжёлых, перевозка и выписка. Вход — переходы болезни и журнал
 # движения прошлого прохода, выход — приёмы для движения, запреты выезда и журнал медицины. Всё решается
 # на границах минут; ядро не вызывается. Формат — tests/scenarios/README.md.
 
@@ -12,18 +13,23 @@ const Mobility := preload("res://sim/mobility/mobility_reference.gd")
 
 const KEYS := ["clinics", "start_weekday", "seek_care", "seek_delay_h", "result_delay_h", "clinic_visits_per_1000",
 		"clinic_hours", "visit_min", "arrive_early_min", "booking_lead_h", "test_sensitivity", "isolation_days", "isolation"]
+const HOSPITAL_KEYS := ["hospitals", "hospital_areas", "beds_per_1000", "transfer_h", "hospital_death_factor"]
 const DAY := 86400
 const TWO32 := 4294967296.0
 const STREAM_BEHAVIOR := 7
 const STREAM_MEDICINE := 9
 const NEVER := 1 << 60
 # Номера розыгрышей: у жителя одно обращение за партию.
-enum Draw { SEEK, SEEK_DELAY, TEST, RESULT_DELAY }
+enum Draw { SEEK, SEEK_DELAY, TEST, RESULT_DELAY, HOSPITAL_TEST, HOSPITAL_RESULT_DELAY }
 # Порядок внутри одной границы минуты; одинаковые — по (время, ID).
-enum Kind { CHANGE, RESULT, CHECK, BOOK, DEPART }
+enum Kind { CHANGE, RESULT, CHECK, BOOK, DEPART, NEED, FREE, ASSIGN, ADMIT, HOSPITAL_RESULT }
 enum State { WAITING, BOOKED, TRAVELLING, TESTED, CLOSED }
 # Порядок записей журнала одного жителя в одну секунду — коды MedicineEvent ядра.
 const EVENTS := ["miss", "visit", "negative", "positive", "cancel", "book", "no_path"]
+# То же у больницы — коды HospitalEventKind: стал тяжёлым, выделена койка, поступил, результат анализа,
+# болезнь кончилась до поступления (с койкой и без неё), выписан, умер в больнице.
+const HOSPITAL_EVENTS := ["need", "bed", "admit", "negative", "positive", "release", "unserved", "discharge", "death"]
+enum Bed { WAITING, ASSIGNED, ADMITTED, CLOSED }
 
 
 # Параметры сцены в целых: секунды и пороги ⌊P·2³²⌋. {"error"} — сцена неверна.
@@ -32,10 +38,10 @@ static func parse(data: Variant, stay_home: Dictionary, buildings: int) -> Dicti
 		return {"error": "medicine: нужен объект"}
 	var known: Array = data.keys()
 	known.sort()
-	var wanted := KEYS.duplicate()
+	var wanted := KEYS + (HOSPITAL_KEYS if data.has("hospitals") else [])
 	wanted.sort()
 	if known != wanted:
-		return {"error": "medicine: поля %s" % [KEYS]}
+		return {"error": "medicine: поля %s" % [wanted]}
 	var m := {"clinics": data.clinics.map(func(b): return int(b)), "start_weekday": int(data.start_weekday)}
 	if m.clinics.is_empty() or m.clinics.any(func(b): return b < 0 or b >= buildings):
 		return {"error": "medicine.clinics: здания сцены"}
@@ -62,6 +68,14 @@ static func parse(data: Variant, stay_home: Dictionary, buildings: int) -> Dicti
 	m.lead = int(data.booking_lead_h) * 3600
 	m.sensitivity = int(floorf(data.test_sensitivity * TWO32))
 	m.isolation_s = int(data.isolation_days) * DAY
+	if data.has("hospitals"):
+		m.hospitals = data.hospitals.map(func(b): return int(b))
+		m.areas = data.hospital_areas.map(func(a): return int(a))
+		if m.hospitals.is_empty() or m.hospitals.any(func(b): return b < 0 or b >= buildings) or m.areas.size() != m.hospitals.size():
+			return {"error": "medicine.hospitals: здания сцены и площадь каждого"}
+		m.beds_per_1000 = float(data.beds_per_1000)
+		m.transfer_s = int(floorf(data.transfer_h * 3600.0 + 0.5))
+		m.factor = int(floorf(data.hospital_death_factor * 65536.0 + 0.5))
 	return m
 
 
@@ -80,6 +94,31 @@ static func attach(m: Dictionary, scene: Dictionary) -> void:
 		m.clinic_of.append(best)
 		people[best] += 1
 	m.capacity = people.map(func(n): return maxi(1, int(floorf(n * m.per_1000 / 1000.0))))
+	if m.has("hospitals"):
+		m.beds = share_beds(int(floorf(scene.residents.size() * m.beds_per_1000 / 1000.0)), m.areas)
+
+
+# Койки региона по больницам пропорционально площади: целые части, остаток — наибольшим дробным частям,
+# при равенстве — меньшему номеру. Площадь неизвестна у всех — поровну.
+static func share_beds(total: int, areas: Array) -> Array:
+	var sum: int = areas.reduce(func(a, b): return a + b, 0)
+	var parts := areas if sum > 0 else areas.map(func(_a): return 1)
+	if sum == 0:
+		sum = areas.size()
+	var beds := parts.map(func(a): return total * a / sum)
+	var order := range(parts.size())
+	order.sort_custom(func(a, b):
+		var x: int = total * parts[a] % sum
+		var y: int = total * parts[b] % sum
+		return x > y or (x == y and a < b))
+	for i in total - int(beds.reduce(func(a, b): return a + b, 0)):
+		beds[order[i]] += 1
+	return beds
+
+
+# Состояние до первого прохода: никто не обращался и не в больнице.
+static func nothing() -> Dictionary:
+	return {"log": [], "errands": [], "records": {}, "hospital_log": [], "stays": [], "admissions": {}, "beds": {}}
 
 
 static func _far(a: Array, b: Array) -> float:
@@ -140,6 +179,10 @@ static func run(m: Dictionary, planner, scene: Dictionary, seed: int, profiles: 
 				places[id].append([x[0], "way"])
 			"arrive":
 				places[id].append([x[0], x[3]])
+			"hospital":
+				places[id].append([x[0], Mobility.HOSPITAL])
+			"discharged":
+				places[id].append([x[0], Mobility.HOME])
 			"returned":
 				var from_home: bool = last[id] == Mobility.OUTBOUND or last[id] == Mobility.TO_CLINIC
 				places[id].append([x[0], Mobility.HOME if from_home else (Mobility.VISIT if last[id] == Mobility.FROM_CLINIC else Mobility.PLACE)])
@@ -165,11 +208,26 @@ static func run(m: Dictionary, planner, scene: Dictionary, seed: int, profiles: 
 			heap.push([after.call(t), Kind.BOOK, t, x[1]])
 		elif x[2] == "Is" and records.has(x[1]):
 			heap.push([after.call(x[0]), Kind.CHANGE, x[0], x[1]])
+	var hospital := nothing()
+	var free: Array = m.get("beds", []).duplicate()
+	var queue := []   # ждущие койки [время перехода в V, житель]
+	var ended := {}   # когда кончился тяжёлый период
+	if m.has("hospitals"):
+		for x in transitions:
+			if x[3] == "V":
+				heap.push([after.call(x[0]), Kind.NEED, x[0], x[1]])
+			elif x[2] == "V" and x[3] != "H" or x[2] == "H":
+				heap.push([after.call(x[0]), Kind.FREE, x[0], x[1]])
+				ended[x[1]] = x
 
 	while not heap.is_empty() and heap.top()[0] <= scene.duration_s:
 		var item: Array = heap.pop()
 		var now: int = item[0]
 		var id: int = item[3]
+		if item[1] >= Kind.NEED:
+			_hospital_step(m, scene, item, heap, hospital, free, queue, ended, records.get(id, {}),
+					_where(places[id], now), profiles[id], key, key_behavior)
+			continue
 		var r: Dictionary = records[id]
 		var clinic: int = m.clinic_of[id]
 		match item[1]:
@@ -233,12 +291,82 @@ static func run(m: Dictionary, planner, scene: Dictionary, seed: int, profiles: 
 	log.sort_custom(func(a, b):
 		var x := [a[0], a[1], EVENTS.find(a[2])]
 		return MinHeap.less(x, [b[0], b[1], EVENTS.find(b[2])]))
-	return {"log": log, "errands": errands, "records": records}
+	hospital.hospital_log.sort_custom(func(a, b):
+		var x := [a[0], a[1], HOSPITAL_EVENTS.find(a[2])]
+		return MinHeap.less(x, [b[0], b[1], HOSPITAL_EVENTS.find(b[2])]))
+	hospital.merge({"log": log, "errands": errands, "records": records}, true)
+	return hospital
+
+
+# Больница (#117). На одной границе сначала становятся в очередь и освобождают койки, затем койки
+# достаются очереди по порядку, затем приезжают: перевозка за нулевое время возможна в ту же минуту.
+static func _hospital_step(m: Dictionary, scene: Dictionary, item: Array, heap, out: Dictionary, free: Array, queue: Array,
+		ended: Dictionary, care: Dictionary, where: String, profile: int, key: int, key_behavior: int) -> void:
+	var now: int = item[0]
+	var id: int = item[3]
+	var note := func(t: int, event: String, hospital: int) -> void: out.hospital_log.append([t, id, event, hospital])
+	match item[1]:
+		Kind.NEED:
+			out.beds[id] = {"state": Bed.WAITING, "hospital": -1, "isolated": [NEVER, NEVER]}
+			queue.append([item[2], id])
+			note.call(item[2], "need", -1)
+			heap.push([now, Kind.ASSIGN, now, id])
+		Kind.FREE:
+			var r: Dictionary = out.beds[id]
+			if r.state == Bed.WAITING:
+				queue.erase(queue.filter(func(x): return x[1] == id)[0])
+				note.call(item[2], "unserved", -1)
+			else:
+				free[r.hospital] += 1
+				var event := "release"
+				if r.state == Bed.ADMITTED:
+					event = "death" if ended[id][3] == "D" else "discharge"
+					if event == "discharge":
+						out.stays.filter(func(x): return x.id == id)[0].to_s = now
+				note.call(item[2], event, r.hospital)
+				heap.push([now, Kind.ASSIGN, now, id])
+			r.state = Bed.CLOSED
+		Kind.ASSIGN:  # одного события на границу хватило бы, повторы ничего не меняют
+			queue.sort()
+			while not queue.is_empty() and free.any(func(x): return x > 0):
+				var first: int = queue.pop_front()[1]
+				var home: Array = scene.buildings[scene.residents[first].home]
+				var best := -1
+				for h in free.size():
+					if free[h] > 0 and (best < 0 or _far(home, scene.buildings[m.hospitals[h]]) < _far(home, scene.buildings[m.hospitals[best]])):
+						best = h
+				free[best] -= 1
+				out.beds[first].state = Bed.ASSIGNED
+				out.beds[first].hospital = best
+				out.hospital_log.append([now, first, "bed", best])
+				heap.push([(now + m.transfer_s + 59) / 60 * 60, Kind.ADMIT, now, first])
+		Kind.ADMIT:
+			var r: Dictionary = out.beds[id]
+			if r.state != Bed.ASSIGNED or (ended.has(id) and ended[id][0] <= now):
+				return
+			if not [Mobility.HOME, Mobility.PLACE, Mobility.VISIT].has(where):  # заберут после поездки
+				heap.push([now + 60, Kind.ADMIT, item[2], id])
+				return
+			r.state = Bed.ADMITTED
+			out.admissions[id] = now
+			out.stays.append({"id": id, "from_s": now, "to_s": -1})
+			note.call(now, "admit", r.hospital)
+			if care.get("positive", false):  # уже выявлен или положительный результат в пути
+				return
+			r.positive = Philox.draw(key, id, Draw.HOSPITAL_TEST, 0, 0) < m.sensitivity
+			var t: int = now + Disease.duration(m.result_delay, Philox.draw(key, id, Draw.HOSPITAL_RESULT_DELAY, 0, 0))
+			if r.positive and Philox.draw(key_behavior, id, 0, 0, 0) < m.isolation[profile]:
+				r.isolated = [t, t + m.isolation_s]
+			heap.push([t / 60 * 60 + 60, Kind.HOSPITAL_RESULT, t, id])
+		Kind.HOSPITAL_RESULT:
+			note.call(item[2], "positive" if out.beds[id].positive else "negative", out.beds[id].hospital)
 
 
 # Держит ли медицина дома: день приёма или изоляция. Запись действует с границы, на которой сделана.
-static func keeps_home(records: Dictionary, id: int, t: int) -> bool:
-	if not records.has(id):
+static func keeps_home(care: Dictionary, id: int, t: int) -> bool:
+	if care.beds.has(id) and t >= care.beds[id].isolated[0] and t < care.beds[id].isolated[1]:
+		return true
+	if not care.records.has(id):
 		return false
-	var r: Dictionary = records[id]
+	var r: Dictionary = care.records[id]
 	return (t >= r.isolated[0] and t < r.isolated[1]) or r.days.any(func(d): return t >= d[0] and t < d[1] and t / DAY == d[2])

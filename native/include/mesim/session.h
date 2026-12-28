@@ -25,7 +25,7 @@ namespace mesim {
 
 // Сценарий — JSON с версией схемы (docs/sim-core.md#сценарий). Значения — game_setting.
 // Прежние версии читаются: 1 — без болезни, 2 — без медицины.
-constexpr uint32_t kScenarioSchemaVersion = 3;
+constexpr uint32_t kScenarioSchemaVersion = 4;
 constexpr size_t kMaxScenarioBytes = 1 << 20;
 constexpr size_t kMaxJournalIds = 64;
 
@@ -146,6 +146,9 @@ struct SelectedPerson {
 	std::vector<StageRecord> stages;        // переходы стадий по возрастанию времени
 	bool has_care = false;        // обращался к врачу (#116)
 	CareRecord care;
+	bool has_bed = false;         // болел тяжело, и в сценарии есть больницы (#117)
+	BedRecord bed;
+	std::string hospital_ref;     // пусто — койки ещё нет
 	std::string clinic_ref;       // здание его поликлиники
 };
 
@@ -185,8 +188,11 @@ struct Snapshot {
 	std::vector<StageRecord> patient_stages;        // все его переходы
 	std::vector<InfectionRecord> patient_infected;  // кого заразил он; первая запись — он сам
 	std::vector<CareEvent> patient_care;            // его обращение к врачу
+	std::vector<HospitalEvent> patient_beds;        // его путь через больницу
 	bool has_medicine = false;                 // медицина есть в сценарии
 	uint64_t care[kCareStates] = {};           // обратившихся по состоянию
+	bool has_hospitals = false;                // больницы есть в сценарии (#117)
+	uint64_t beds = 0, beds_busy = 0, beds_waiting = 0;  // коек, занято (вместе с теми, кого везут), ждут койку
 	uint64_t detected = 0;                     // положительных результатов
 	uint64_t missed_visits = 0;
 	bool has_hash = false;

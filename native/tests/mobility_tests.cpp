@@ -201,6 +201,10 @@ std::string log_json(const Scene &s, const LogRecord &r) {
 				return out + q("reroute") + "," + q(trip_mode_name(TripMode(r.a))) + "," + num(r.b) + "," + num(r.c) + "]";
 			}
 			return out + q("reroute") + "," + q(trip_mode_name(TripMode(r.a))) + "]";
+		case LogEvent::hospital:
+			return out + q("hospital") + "]";
+		case LogEvent::discharged:
+			return out + q("discharged") + "]";
 	}
 	(void)s;
 	return out + "]";
@@ -970,6 +974,10 @@ void test_edge_coverage(const std::string &dir) {
 					break;
 				case LogEvent::returned:
 					returned = true;
+					break;
+				case LogEvent::hospital:  // в этих сценах медицины нет
+				case LogEvent::discharged:
+					CHECK(false);
 					break;
 			}
 		}
