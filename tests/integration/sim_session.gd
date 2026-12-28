@@ -126,7 +126,7 @@ func _test_disease() -> void:
 	check(s.start(fixture, text, store).ok and wait_state(s, ["ready"]), "сценарий болезни: %s" % s.get_status())
 	var snap := reach(s, 0)
 	check(snap.has_disease and not snap.disease_shown, "без запроса снимок болезнь не показывает")
-	for key in ["stages", "infections", "patient_zero", "patient_position", "patient_stages", "patient_infected"]:
+	for key in ["stages", "infections", "patient_zero", "patient_position", "patient_stages", "patient_infected", "care", "detected", "patient_care"]:
 		check(not snap.has(key), "без запроса в снимке нет %s" % key)
 	s.request_snapshot(PackedInt32Array(), 0, PackedInt32Array(), false, true)
 	snap = reach(s, 0)
@@ -141,6 +141,7 @@ func _test_disease() -> void:
 	check(snap.selected.size() == 1 and snap.selected[0].disease.stage == snap.patient_stages[-1].stage, "стадия нулевого пациента")
 	check(snap.patient_stages[0].stage == "E" and snap.patient_stages.size() >= 3, "его переходы: %s" % [snap.patient_stages])
 	check(snap.selected[0].journal_pinned and not snap.selected[0].journal.is_empty(), "журнал нулевого пациента")
+	check(snap.care.done >= snap.detected and snap.has("patient_care"), "обращения к врачу: %s" % snap.care)
 	for x in snap.patient_infected:
 		check(x.id != zero and snap.infections[x.kind] > 0, "запись о заражении: %s" % x)
 	print("OK: болезнь: нулевой пациент %d, стадии %s, заразил %d" % [zero, snap.stages, snap.patient_infected.size()])

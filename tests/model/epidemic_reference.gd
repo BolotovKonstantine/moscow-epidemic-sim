@@ -3,32 +3,43 @@ extends SceneTree
 # Тест эталона заражения в настоящих поездках (#113), game/sim/disease/epidemic_reference.gd: присутствия
 # из журнала движения не пересекаются, заражённый и источник в одной группе, численность сходится,
 # порции и частота проверок не меняют результат, при нулевом риске заражений нет, выход совпадает с
-# tests/scenarios/epidemic_mini/expected.json. Обновить после осознанного изменения правил:
+# expected.json сцены. epidemic_long — рейсы длиннее суток: в одном вагоне едут больше суток, а рейсы
+# нескольких суток идут одновременно. Обновить после осознанного изменения правил:
 # godot --headless --path game --script ../tests/model/epidemic_reference.gd -- --update
 # Запуск: godot --headless --path game --script ../tests/model/epidemic_reference.gd
 
 const Reference := preload("res://sim/disease/epidemic_reference.gd")
 const Disease := preload("res://sim/disease/disease_reference.gd")
 
-const SCENE_DIR := "../tests/scenarios/epidemic_mini"
+const SCENES := "../tests/scenarios"
+const DAY := 86400
 
 var failures := 0
 
 
 func _initialize() -> void:
-	var dir := ProjectSettings.globalize_path("res://").path_join(SCENE_DIR).simplify_path()
+	for name in ["epidemic_mini", "epidemic_long"]:
+		print(name)
+		_test_scene(name)
+	print("FAIL: %d" % failures if failures else "OK: все проверки эталона заражения в поездках пройдены")
+	quit(1 if failures else 0)
+
+
+func _test_scene(name: String) -> void:
+	var dir := ProjectSettings.globalize_path("res://").path_join(SCENES).path_join(name).simplify_path()
 	var loaded := Reference.load_file(dir.path_join("scene.json"))
 	if loaded.has("error"):
 		check(false, loaded.error)
 	else:
 		_test_presences(loaded.scene)
 		var out := Reference.run_scene(loaded)
-		_test_infections(loaded, out)
-		_test_trips(loaded, out)
+		_test_infections(loaded, out, ["ride"] if name == "epidemic_long" else ["household", "collective", "ride"])
+		if name == "epidemic_long":
+			_test_long_rides(loaded, out)
+		else:
+			_test_trips(loaded, out)
 		_test_independence(loaded.scene)
 		_test_expected(dir, out)
-	print("FAIL: %d" % failures if failures else "OK: все проверки эталона заражения в поездках пройдены")
-	quit(1 if failures else 0)
 
 
 func check(condition: bool, message: String) -> void:
@@ -45,7 +56,7 @@ func _test_presences(scene: Dictionary) -> void:
 			previous = p[1]
 
 
-func _test_infections(loaded: Dictionary, out: Dictionary) -> void:
+func _test_infections(loaded: Dictionary, out: Dictionary, required: Array) -> void:
 	check(out.violations.is_empty(), "нарушения: %s" % [out.violations])
 	var kinds := {}
 	for x in out.infections:
@@ -57,10 +68,22 @@ func _test_infections(loaded: Dictionary, out: Dictionary) -> void:
 			check(loaded.scene.presences[id].any(func(p): return p[2] == group and p[0] < x[0] and x[0] <= p[1]),
 					"заражение %s: житель %d не в группе" % [x, id])
 	print("заражений по видам групп: ", kinds)
-	for kind in ["household", "collective", "ride"]:
+	for kind in required:
 		check(kinds.get(kind, 0) >= 2, "сцена: мало заражений вида %s" % kind)
 	for c in out.checkpoints:
 		check(c.counts.values().reduce(func(a, b): return a + b) == loaded.scene.persons.size(), "t=%d: численность" % c.t)
+
+
+func _test_long_rides(loaded: Dictionary, out: Dictionary) -> void:
+	var longest := 0  # от начала суток отправления рейса до выхода последнего пассажира
+	for id in loaded.scene.presences.size():
+		for p in loaded.scene.presences[id]:
+			var place: Array = loaded.places[p[2]]
+			if place[0] == "ride":
+				longest = maxi(longest, p[1] - int(place[1]) * DAY)
+	var late: int = out.infections.filter(func(x): return x[3] >= 0 and x[2][0] == "ride" and x[0] >= (int(x[2][1]) + 1) * DAY).size()
+	print("пассажиры едут до %.1f ч от начала суток рейса, заражений в рейсах прошлых суток: %d" % [longest / 3600.0, late])
+	check(longest > 2 * DAY and late >= 1, "сцена: рейсы короче двух суток")
 
 
 # Болезнь меняет поездки (#114): кто и когда не поехал, выводится заново из стадий и журнала решений.

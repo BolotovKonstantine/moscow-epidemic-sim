@@ -66,6 +66,36 @@ public:
 		}
 	}
 
+	// 11 квантилей в часах; без zero — положительные.
+	void quantiles(const json::Value &v, const std::string &where, bool zero, std::array<double, kDurationQuantiles> &out) {
+		if (!v.is_array() || v.items.size() != out.size()) {
+			fail(where + " — 11 квантилей в часах (0, 10, …, 100 %)");
+			return;
+		}
+		for (size_t i = 0; i < out.size(); ++i) {
+			out[i] = number(v.items[i], where, 0.0, 8784.0);
+			if ((!zero && out[i] <= 0.0) || (i > 0 && out[i] < out[i - 1])) {
+				fail(where + (zero ? ": квантили не убывают" : ": квантили положительны и не убывают"));
+			}
+		}
+	}
+
+	// Вероятность из двух множителей: по поведению и по ресурсам семьи.
+	void compliance(const json::Value &v, const std::string &where, StayHomeSettings &out) {
+		if (object(v, where, { "behavior", "resources" })) {
+			levels(*v.get("behavior"), where + ".behavior", { "careless", "average", "careful", "strict" }, out.behavior, 1.0);
+			levels(*v.get("resources"), where + ".resources", { "low", "middle", "upper_middle", "high" }, out.resources, 1.0);
+		}
+	}
+
+	uint32_t whole(const json::Value &v, const std::string &where, uint32_t low, uint32_t high) {
+		if (!v.unsigned_in(low, high)) {
+			fail(where + " — целое от " + std::to_string(low) + " до " + std::to_string(high));
+			return low;
+		}
+		return uint32_t(v.magnitude);
+	}
+
 private:
 	Status status_ = Status::success();
 	static std::string text(double x) { return std::to_string(int64_t(x)); }
@@ -141,19 +171,8 @@ Status parse_disease(const json::Value &v, DiseaseScenario &out) {
 	if (r.object(durations, "disease.durations_h",
 				{ "latent", "presymptomatic", "asymptomatic", "symptomatic", "to_severe", "severe" })) {
 		for (int k = 0; k < kCourseDurations; ++k) {
-			const std::string where = std::string("disease.durations_h.") + kDurations[k];
-			const json::Value &q = *durations.get(kDurations[k]);
-			if (!q.is_array() || q.items.size() != size_t(kDurationQuantiles)) {
-				r.fail(where + " — 11 квантилей в часах (0, 10, …, 100 %)");
-				break;
-			}
-			for (int i = 0; i < kDurationQuantiles; ++i) {
-				double &x = d.settings.durations_h[size_t(k)][size_t(i)];
-				x = r.number(q.items[size_t(i)], where, 0.0, 8784.0);
-				if (x <= 0.0 || (i > 0 && x < d.settings.durations_h[size_t(k)][size_t(i) - 1])) {
-					r.fail(where + ": квантили положительны и не убывают");
-				}
-			}
+			r.quantiles(*durations.get(kDurations[k]), std::string("disease.durations_h.") + kDurations[k], false,
+					d.settings.durations_h[size_t(k)]);
 		}
 	}
 
@@ -175,13 +194,7 @@ Status parse_disease(const json::Value &v, DiseaseScenario &out) {
 		}
 	}
 
-	const json::Value &stay = *v.get("stay_home");
-	if (r.object(stay, "disease.stay_home", { "behavior", "resources" })) {
-		r.levels(*stay.get("behavior"), "disease.stay_home.behavior", { "careless", "average", "careful", "strict" },
-				d.stay_home.behavior, 1.0);
-		r.levels(*stay.get("resources"), "disease.stay_home.resources", { "low", "middle", "upper_middle", "high" },
-				d.stay_home.resources, 1.0);
-	}
+	r.compliance(*v.get("stay_home"), "disease.stay_home", d.stay_home);
 	parse_patient(r, *v.get("patient_zero"), d.patient);
 	if (!r.ok()) {
 		return r.status();
@@ -193,6 +206,46 @@ Status parse_disease(const json::Value &v, DiseaseScenario &out) {
 		return bad("disease: " + st.message);
 	}
 	out = d;
+	return Status::success();
+}
+
+Status parse_medicine(const json::Value &v, const StayHomeSettings &stay_home, MedicineSettings &out) {
+	Reader r;
+	MedicineSettings m;
+	if (!r.object(v, "medicine", { "value_kind", "seek_care", "seek_delay_h", "clinic_visits_per_1000", "clinic_hours", "visit_min",
+										 "arrive_early_min", "booking_lead_h", "test_sensitivity", "result_delay_h", "isolation_days",
+										 "isolation" })) {
+		return r.status();
+	}
+	const json::Value &kind = *v.get("value_kind");
+	if (!kind.is_string() || kind.string != "game_setting") {
+		r.fail("medicine.value_kind должен быть «game_setting»: числа медицины вымышленные");
+	}
+	r.compliance(*v.get("seek_care"), "medicine.seek_care", m.seek_care);
+	r.compliance(*v.get("isolation"), "medicine.isolation", m.isolation);
+	r.quantiles(*v.get("seek_delay_h"), "medicine.seek_delay_h", true, m.seek_delay_h);
+	r.quantiles(*v.get("result_delay_h"), "medicine.result_delay_h", true, m.result_delay_h);
+	m.clinic_visits_per_1000 = r.number(*v.get("clinic_visits_per_1000"), "medicine.clinic_visits_per_1000", 0.0, 1000.0);
+	const json::Value &hours = *v.get("clinic_hours");
+	if (!hours.is_array() || hours.items.size() != 2) {
+		r.fail("medicine.clinic_hours — [открытие, закрытие]");
+	} else {
+		m.clinic_open_h = r.whole(hours.items[0], "medicine.clinic_hours", 0, 23);
+		m.clinic_close_h = r.whole(hours.items[1], "medicine.clinic_hours", 1, 24);
+	}
+	m.visit_min = r.whole(*v.get("visit_min"), "medicine.visit_min", 1, 480);
+	m.arrive_early_min = r.whole(*v.get("arrive_early_min"), "medicine.arrive_early_min", 1, 480);
+	m.booking_lead_h = r.whole(*v.get("booking_lead_h"), "medicine.booking_lead_h", 0, 168);
+	m.test_sensitivity = r.number(*v.get("test_sensitivity"), "medicine.test_sensitivity", 0.0, 1.0);
+	m.isolation_days = r.whole(*v.get("isolation_days"), "medicine.isolation_days", 0, 366);
+	if (!r.ok()) {
+		return r.status();
+	}
+	const Status st = check_medicine_settings(m, stay_home);
+	if (!st.ok()) {
+		return bad("medicine: " + st.message);
+	}
+	out = m;
 	return Status::success();
 }
 

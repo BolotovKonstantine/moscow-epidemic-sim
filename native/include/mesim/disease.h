@@ -29,6 +29,9 @@ constexpr int kDurationQuantiles = 11;  // 0, 10, …, 100 %
 constexpr int kHealthProfilesMax = 16;
 constexpr uint32_t kDiseaseUnit = 1024;  // заразность и восприимчивость 1,0
 
+// Длительность по квантилям 0, 10, …, 100 % с линейной интерполяцией, r — 32 бита розыгрыша.
+uint32_t quantile_duration(const std::array<uint32_t, kDurationQuantiles> &q, uint32_t r);
+
 enum class CourseDuration : uint8_t { latent, presymptomatic, asymptomatic, symptomatic, to_severe, severe, count };
 constexpr int kCourseDurations = static_cast<int>(CourseDuration::count);
 

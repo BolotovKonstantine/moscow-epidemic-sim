@@ -1,6 +1,6 @@
 {
   "format": "mesim-scenario",
-  "schema_version": 2,
+  "schema_version": 3,
   "name": "Тестовая вспышка",
   "package": {"id": "moscow-2021"},
   "seed": 20261013,
@@ -29,6 +29,26 @@
     "stay_home": {
       "behavior": {"careless": 0.3, "average": 0.6, "careful": 0.85, "strict": 0.95},
       "resources": {"low": 0.6, "middle": 0.8, "upper_middle": 0.95, "high": 1.0}
+    }
+  },
+  "medicine": {
+    "value_kind": "game_setting",
+    "seek_care": {
+      "behavior": {"careless": 0.4, "average": 0.6, "careful": 0.8, "strict": 0.95},
+      "resources": {"low": 0.8, "middle": 0.9, "upper_middle": 1.0, "high": 1.0}
+    },
+    "seek_delay_h": [0, 4, 8, 12, 18, 24, 32, 42, 54, 72, 120],
+    "clinic_visits_per_1000": 3,
+    "clinic_hours": [8, 20],
+    "visit_min": 30,
+    "arrive_early_min": 15,
+    "booking_lead_h": 2,
+    "test_sensitivity": 0.8,
+    "result_delay_h": [6, 10, 14, 18, 21, 24, 28, 32, 37, 44, 72],
+    "isolation_days": 7,
+    "isolation": {
+      "behavior": {"careless": 0.5, "average": 0.8, "careful": 0.95, "strict": 1.0},
+      "resources": {"low": 0.75, "middle": 0.9, "upper_middle": 1.0, "high": 1.0}
     }
   }
 }

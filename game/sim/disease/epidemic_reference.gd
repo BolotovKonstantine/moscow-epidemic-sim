@@ -4,12 +4,14 @@ extends RefCounted
 # его журнала получаются присутствия — дома с семьёй, на месте с коллективом, в вагоне рейса, — а
 # заражения и течение считает эталон #111. Болезнь меняет поездки (#114), поэтому расчёт повторяется с
 # решениями по стадиям прошлого прохода, пока проходы не совпадут: решение зависит только от прошлого,
-# и каждый проход верен дальше предыдущего. Формат сцены — tests/scenarios/README.md.
+# и каждый проход верен дальше предыдущего. С объектом medicine так же повторяются запись к врачу, поездки
+# на приём и изоляция (#116, medicine_reference.gd). Формат сцены — tests/scenarios/README.md.
 
 const MobilityScene := preload("res://sim/mobility/mobility_scene.gd")
 const Mobility := preload("res://sim/mobility/mobility_reference.gd")
 const DiseaseScene := preload("res://sim/disease/disease_scene.gd")
 const Disease := preload("res://sim/disease/disease_reference.gd")
+const Medicine := preload("res://sim/disease/medicine_reference.gd")
 const Philox := preload("res://sim/core/philox.gd")
 
 const DAY := 86400
@@ -32,6 +34,7 @@ static func load_file(path: String) -> Dictionary:
 	if moving.has("error"):
 		return moving
 	var disease_data: Dictionary = data.duplicate()
+	disease_data.erase("medicine")
 	for key in OWN_KEYS:
 		disease_data.erase(key)
 	disease_data.groups = []
@@ -74,10 +77,21 @@ static func load_file(path: String) -> Dictionary:
 	var stays := _stay_home(data, scene.seed, n)
 	if stays.has("error"):
 		return stays
+	var medicine := {}
+	var profiles := []
+	for id in n:
+		profiles.append(int(data.behavior[id]) * 4 + int(data.resources[id]))
+	if data.has("medicine"):
+		medicine = Medicine.parse(data.medicine, data.stay_home, moving.scene.buildings.size())
+		if medicine.has("error"):
+			return medicine
+		Medicine.attach(medicine, moving.scene)
 	moving.scene.duration_s = scene.duration_s
 	moving.scene.checkpoints_s = []
 	var standing: int = places.size()
 	var transitions := []
+	var care := {"log": [], "errands": [], "records": {}}
+	var planner = Mobility.new(moving.scene).planner
 	for round in MAX_ROUNDS:
 		var history := []
 		for id in n:
@@ -87,9 +101,11 @@ static func load_file(path: String) -> Dictionary:
 		var skipped := []
 		var out := Mobility.run_scene(moving.scene, [], false, func(id: int, which: int, t: int) -> int:
 			var decision := _decide(history[id], stays.home[id], which, t)
+			if decision == Mobility.GO and which == Mobility.OUTBOUND and Medicine.keeps_home(care.records, id, t):
+				decision = Mobility.SKIP
 			if decision != Mobility.GO:
 				skipped.append([t, id, which])
-			return decision)
+			return decision, care.errands)
 		if not out.violations.is_empty():
 			return {"error": "движение: %s" % [out.violations]}
 		places.resize(standing)
@@ -98,7 +114,10 @@ static func load_file(path: String) -> Dictionary:
 			scene.presences[id].clear()
 		_fill_presences(scene, places, out.log, household, collective)
 		var next: Array = Disease.run_scene(scene).transitions
-		if round > 0 and next == transitions:
+		var next_care := care
+		if not medicine.is_empty():
+			next_care = Medicine.run(medicine, planner, moving.scene, scene.seed, profiles, next, out.log)
+		if round > 0 and next == transitions and next_care.log == care.log and next_care.errands == care.errands:
 			var departures := []
 			departures.resize(n)
 			departures.fill(0)
@@ -107,8 +126,9 @@ static func load_file(path: String) -> Dictionary:
 					departures[x[1]] += 1
 			skipped.sort()
 			return {"scene": scene, "places": places, "stays": stays.home, "skipped": skipped,
-					"departures": departures, "rounds": round + 1}
+					"departures": departures, "rounds": round + 1, "medicine": medicine, "care": care, "moves": out.log}
 		transitions = next
+		care = next_care
 	return {"error": "проходы не сошлись"}
 
 
@@ -138,6 +158,8 @@ static func _decide(history: Array, stays_home: bool, which: int, t: int) -> int
 			stage = x[1]
 	if stage == "D":
 		return Mobility.NEVER
+	if which == Mobility.TO_CLINIC and stage != "Is":
+		return Mobility.SKIP
 	if which == Mobility.OUTBOUND and (stage == "V" or (stage == "Is" and stays_home)):
 		return Mobility.SKIP
 	return Mobility.GO
@@ -147,11 +169,18 @@ static func _decide(history: Array, stays_home: bool, which: int, t: int) -> int
 static func _fill_presences(scene: Dictionary, places: Array, log: Array, household: Array, collective: Array) -> void:
 	var n: int = household.size()
 	var open := []      # на жителя [время входа, группа] или []
-	var back := []      # последняя поездка — обратная
+	var last := []      # вид последней поездки
 	for id in n:
 		open.append([0, household[id]])
-		back.append(false)
-	var rides := {}
+		last.append(Mobility.OUTBOUND)
+	var found := {}     # вагоны и здания приёма
+	var group_at := func(place: Array) -> int:
+		if not found.has(place):
+			found[place] = places.size()
+			places.append(place)
+			scene.groups.append(place[0])
+		return found[place]
+	var clinic := {}    # житель → здание приёма
 	var leave := func(id: int, t: int) -> void:
 		if not open[id].is_empty() and open[id][0] < t:
 			scene.presences[id].append([open[id][0], t, open[id][1]])
@@ -167,19 +196,20 @@ static func _fill_presences(scene: Dictionary, places: Array, log: Array, househ
 		match x[2]:
 			"depart":
 				leave.call(id, x[0])
-				back[id] = x[4] == Mobility.BACK
+				last[id] = x[4]
+				if x[4] == Mobility.TO_CLINIC:
+					clinic[id] = x[5]
+			"arrive" when x[3] == Mobility.VISIT:
+				open[id] = [x[0], group_at.call(["visit", clinic[id]])]
+			"returned" when last[id] == Mobility.FROM_CLINIC:
+				open[id] = [x[0], group_at.call(["visit", clinic[id]])]
 			"arrive":
 				gone[id] = x[3] == Mobility.OUTSIDE
 				stand.call(id, x[0], x[3] == Mobility.HOME, gone[id])
 			"returned":
-				stand.call(id, x[0], not back[id], gone[id])
+				stand.call(id, x[0], last[id] != Mobility.BACK, gone[id])
 			"board":
-				var key := [x[3], x[4], x[5]]
-				if not rides.has(key):
-					rides[key] = places.size()
-					places.append(["ride"] + key)
-					scene.groups.append("ride")
-				open[id] = [x[0], rides[key]]
+				open[id] = [x[0], group_at.call(["ride", x[3], x[4], x[5]])]
 			"alight":
 				leave.call(id, x[0])
 	for id in n:
@@ -192,4 +222,6 @@ static func run_scene(loaded: Dictionary) -> Dictionary:
 		x[2] = loaded.places[x[2]] if x[2] >= 0 else []
 	out.skipped = loaded.skipped
 	out.departures = loaded.departures
+	if not loaded.medicine.is_empty():
+		out.medicine = loaded.care.log
 	return out

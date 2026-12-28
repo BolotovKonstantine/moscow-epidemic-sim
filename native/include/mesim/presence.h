@@ -8,7 +8,8 @@
 
 // Группы совместного присутствия (#113, docs/infection.md#где-люди-заражаются): движение сообщает входы
 // и выходы, расчёт заражения (transmission.h) их складывает. Коды групп сплошные: семьи, коллективы,
-// здания посещений, затем вагоны рейсов двух блоков — чётных и нечётных суток отправления.
+// здания посещений, затем вагоны рейсов блоками по суткам отправления. Блоков столько, чтобы самый долгий
+// рейс закончился раньше, чем его блок займут новые сутки: обычно два.
 
 namespace mesim {
 
@@ -23,10 +24,11 @@ struct PresenceLayout {
 	uint32_t collectives = 0;
 	uint32_t visits = 0;
 	uint32_t rides = 0;  // вагонов в блоке одних суток
+	uint32_t ride_blocks = 2;
 
 	uint32_t first_visit() const { return households + collectives; }
-	uint32_t first_ride(uint32_t day) const { return first_visit() + visits + (day & 1) * rides; }
-	uint64_t total() const { return uint64_t(households) + collectives + visits + 2 * uint64_t(rides); }
+	uint32_t first_ride(uint32_t day) const { return first_visit() + visits + (day % ride_blocks) * rides; }
+	uint64_t total() const { return uint64_t(households) + collectives + visits + uint64_t(ride_blocks) * rides; }
 	PresenceKind kind(uint32_t group) const {
 		return group < households ? PresenceKind::household :
 				group < first_visit() ? PresenceKind::collective :

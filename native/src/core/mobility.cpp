@@ -382,11 +382,19 @@ Status MobilitySim::init(const TripPlanner &planner, PathCache &cache, const Fle
 		(*wheel)->init(pool_->size());
 	}
 	uint64_t numbers = 0, wagons = 0;
+	uint64_t longest = 0;  // рейс от первой остановки до последней, с
 	for (uint32_t r = 0; r < net.route_count(); ++r) {
 		const uint64_t n = runs_per_day_bound(net, r);
 		numbers += n;
 		wagons += n * fleet.wagons[net.route_mode[r]];
+		uint64_t ride = 0;
+		for (uint32_t k = net.route_first[r]; k < net.route_first[r + 1]; ++k) {
+			ride += net.pos_ride_s[k];
+		}
+		longest = std::max(longest, ride);
 	}
+	// Рейс суток d кончается раньше (d + 1) суток + longest — до начала суток, которые займут его блок.
+	const uint64_t ride_blocks = 1 + std::max<uint64_t>(1, (longest + kDay - 1) / kDay);
 	if (numbers >= kOtherEntityBase) {
 		return Status::error(StatusCode::limit_exceeded, "движение: рейсов в сутках больше пространства ID событий");
 	}
@@ -397,10 +405,11 @@ Status MobilitySim::init(const TripPlanner &planner, PathCache &cache, const Fle
 				(groups.collectives > 0 && groups.collective_members == nullptr)) {
 			return Status::error(StatusCode::invalid_argument, "движение: неполные группы присутствия");
 		}
-		if (uint64_t(groups.households) + groups.collectives + net.buildings + 2 * wagons >= kOtherEntityBase) {
+		if (uint64_t(groups.households) + groups.collectives + net.buildings + ride_blocks * wagons >= kOtherEntityBase) {
 			return Status::error(StatusCode::limit_exceeded, "движение: слишком много групп присутствия");
 		}
-		layout_ = PresenceLayout{ groups.households, groups.collectives, net.buildings, uint32_t(wagons) };
+		layout_ = PresenceLayout{ groups.households, groups.collectives, net.buildings, uint32_t(wagons), uint32_t(ride_blocks) };
+		blocks_.assign(layout_.ride_blocks, RideBlock());
 	}
 	st = build_clusters();
 	if (!st.ok()) {
@@ -565,6 +574,8 @@ void MobilitySim::reset() {
 	ref_.reset();
 	next_.reset();
 	path_.reset();
+	errands_.clear();
+	replaced_.clear();
 	std::fill_n(counts_, kWhereabouts, uint64_t(0));
 	gen_.clear();
 	days_generated_ = 0;
@@ -575,9 +586,7 @@ void MobilitySim::reset() {
 	layout_ = PresenceLayout();
 	observer_ = nullptr;
 	gate_ = nullptr;
-	for (RideBlock &block : blocks_) {
-		block = RideBlock();
-	}
+	blocks_.clear();
 	log_.clear();
 	journals_.clear();
 	journal_refused_ = 0;
@@ -652,6 +661,7 @@ Status MobilitySim::run_window(uint32_t end) {
 		});
 	}
 	residents_due_->take(minute, due_[0]);
+	drop_replaced(minute, due_[0]);
 	runs_due_->take(minute, due_[1]);
 	checks_due_->take(minute, due_[2]);
 	const size_t residents = due_[0].size(), runs = due_[1].size();
@@ -1061,6 +1071,7 @@ Whereabouts MobilitySim::origin_of(uint32_t id) const {
 		case TripKind::back:
 			return place_kind(id);
 		case TripKind::visit_back:
+		case TripKind::clinic_back:
 			return Whereabouts::visit;
 		default:
 			return Whereabouts::home;
@@ -1072,9 +1083,99 @@ Whereabouts MobilitySim::destination_of(uint32_t id) const {
 		case TripKind::outbound:
 			return place_kind(id);
 		case TripKind::visit:
+		case TripKind::clinic:
 			return Whereabouts::visit;
 		default:
 			return Whereabouts::home;
+	}
+}
+
+// ---------- Разовые поездки (#116) ----------
+
+size_t MobilitySim::errand_index(uint32_t id) const {
+	return size_t(std::lower_bound(errands_.begin(), errands_.end(), id,
+			[](const ActiveErrand &e, uint32_t v) { return e.errand.id < v; }) - errands_.begin());
+}
+
+const Errand &MobilitySim::errand(uint32_t id) const {
+	return errands_[errand_index(id)].errand;
+}
+
+void MobilitySim::finish_errand(uint32_t id) {
+	errands_[errand_index(id)].done = true;
+	kind_[id] = uint8_t(TripKind::outbound);
+}
+
+Status MobilitySim::plan_trips(const std::vector<TripRequest> &requests, TripPlan *out) {
+	std::vector<RouteWorkspace *> workspaces;
+	for (const std::unique_ptr<Lane> &lane : lanes_) {
+		workspaces.push_back(&lane->workspace(*net_));
+	}
+	PlanOptions options;
+	options.pool = pool_.get();
+	options.workspaces = &workspaces;
+	PlanStats stats;
+	return planner_->plan(requests.data(), requests.size(), out, cache_, options, stats);
+}
+
+Status MobilitySim::start_errands(const std::vector<Errand> &list, std::vector<uint8_t> &started) {
+	started.assign(list.size(), 0);
+	errands_.erase(std::remove_if(errands_.begin(), errands_.end(), [](const ActiveErrand &e) { return e.done; }), errands_.end());
+	const size_t kept = errands_.size();
+	for (size_t i = 0; i < list.size(); ++i) {
+		const Errand &e = list[i];
+		if (e.id >= pop_.persons || e.depart < now_ || e.building >= net_->buildings || e.there.mode == TripMode::none ||
+				e.back.mode == TripMode::none) {
+			return Status::error(StatusCode::invalid_argument, "движение: неверная разовая поездка");
+		}
+		if (loc_[e.id] != uint8_t(Whereabouts::home) || kind(e.id) == TripKind::clinic || e.depart >= options_.horizon) {
+			continue;
+		}
+		if (next_[e.id] != kNoEvent) {
+			replaced_[next_[e.id] / kSecondsPerMinute].push_back(e.id);
+		}
+		kind_[e.id] = uint8_t(TripKind::clinic);
+		next_[e.id] = e.depart;
+		residents_due_->push(0, e.depart, e.id);
+		errands_.push_back({ e, false });
+		started[i] = 1;
+	}
+	auto by_id = [](const ActiveErrand &a, const ActiveErrand &b) { return a.errand.id < b.errand.id; };
+	std::sort(errands_.begin() + std::ptrdiff_t(kept), errands_.end(), by_id);
+	std::inplace_merge(errands_.begin(), errands_.begin() + std::ptrdiff_t(kept), errands_.end(), by_id);
+	return Status::success();
+}
+
+// Убрать по одной записи на каждый уступивший выезд этой минуты.
+void MobilitySim::drop_replaced(uint32_t minute, std::vector<uint32_t> &due) {
+	const auto it = replaced_.find(minute);
+	if (it == replaced_.end()) {
+		return;
+	}
+	std::vector<uint32_t> &ids = it->second;
+	std::sort(ids.begin(), ids.end());
+	std::vector<uint8_t> dropped(ids.size(), 0);
+	size_t keep = 0;
+	for (uint32_t id : due) {
+		size_t i = size_t(std::lower_bound(ids.begin(), ids.end(), id) - ids.begin());
+		while (i < ids.size() && ids[i] == id && dropped[i]) {
+			++i;
+		}
+		if (i < ids.size() && ids[i] == id) {
+			dropped[i] = 1;
+		} else {
+			due[keep++] = id;
+		}
+	}
+	due.resize(keep);
+	replaced_.erase(it);
+}
+
+void MobilitySim::begin_at(Lane &lane, uint32_t id, uint32_t t) {
+	if (t == lane.now) {
+		begin_trip(lane, id);
+	} else {
+		schedule_resident(lane, id, t);
 	}
 }
 
@@ -1082,8 +1183,17 @@ Whereabouts MobilitySim::destination_of(uint32_t id) const {
 void MobilitySim::settle(Lane &lane, uint32_t id, uint32_t t) {
 	const Whereabouts w = Whereabouts(loc_[id]);
 	if (w == Whereabouts::visit) {
-		++lane.violations.state;  // уход с посещения назначает прибытие (after_arrival)
+		if (kind(id) == TripKind::clinic_back) {  // обратная поездка отменена: снова от этого здания
+			kind_[id] = uint8_t(TripKind::clinic_back);
+			ref_[id] = errand(id).building;
+			begin_at(lane, id, t > lane.now ? lane.now + 60 * kSecondsPerMinute : t);
+		} else {
+			++lane.violations.state;  // уход с посещения назначает прибытие (after_arrival)
+		}
 		return;
+	}
+	if (kind(id) == TripKind::clinic || kind(id) == TripKind::clinic_back) {
+		finish_errand(id);
 	}
 	ScheduledTrip trip;
 	if (!schedule_->next_trip(id, w == Whereabouts::home, t, trip) || trip.time >= options_.horizon) {
@@ -1105,8 +1215,14 @@ void MobilitySim::settle(Lane &lane, uint32_t id, uint32_t t) {
 }
 
 void MobilitySim::after_arrival(Lane &lane, uint32_t id, TripKind arrived) {
+	if (arrived == TripKind::clinic) {
+		const Errand &e = errand(id);
+		kind_[id] = uint8_t(TripKind::clinic_back);
+		begin_at(lane, id, lane.now < e.by ? e.until : lane.now);
+		return;
+	}
 	ScheduledTrip trip;
-	if (schedule_->after_arrival(id, arrived, lane.now, ref_[id], trip)) {
+	if (arrived != TripKind::clinic_back && schedule_->after_arrival(id, arrived, lane.now, ref_[id], trip)) {
 		if (trip.time >= options_.horizon) {
 			return;
 		}
@@ -1138,6 +1254,14 @@ void MobilitySim::plan_for(uint32_t id, TripPlan &plan, TripRequest &request) co
 		request.period = plan.period;
 		return;
 	}
+	if (kind == TripKind::clinic || kind == TripKind::clinic_back) {
+		const Errand &e = errand(id);
+		plan = kind == TripKind::clinic ? e.there : e.back;
+		request.from = kind == TripKind::clinic ? pop_.home[id] : e.building;
+		request.to = kind == TripKind::clinic ? e.building : pop_.home[id];
+		request.period = plan.period;
+		return;
+	}
 	// Посещение — пешком по прямой с коэффициентом пешего пути.
 	request.from = kind == TripKind::visit ? pop_.home[id] : ref_[id];
 	request.to = kind == TripKind::visit ? ref_[id] : pop_.home[id];
@@ -1154,6 +1278,8 @@ void MobilitySim::begin_trip(Lane &lane, uint32_t id) {
 			++lane.stats.skipped;
 			if (decision == TripDecision::skip) {
 				settle(lane, id, lane.now + 1);
+			} else if (kind(id) == TripKind::clinic) {
+				finish_errand(id);
 			}
 			return;
 		}
@@ -1250,6 +1376,9 @@ void MobilitySim::release_path(Lane &lane, uint32_t id) {
 
 void MobilitySim::leg_done(Lane &lane, uint32_t id) {
 	if (loc_[id] == uint8_t(Whereabouts::back)) {
+		if (kind(id) == TripKind::clinic_back) {
+			ref_[id] = errand(id).building;
+		}
 		set_loc(lane, id, origin_of(id));
 		report(lane, id, standing_group(id), true);
 		record(lane, id, LogEvent::returned);
@@ -1264,6 +1393,9 @@ void MobilitySim::leg_done(Lane &lane, uint32_t id) {
 
 void MobilitySim::arrive(Lane &lane, uint32_t id) {
 	const Whereabouts w = destination_of(id);
+	if (kind(id) == TripKind::clinic) {
+		ref_[id] = errand(id).building;
+	}
 	set_loc(lane, id, w);
 	report(lane, id, standing_group(id), true);
 	record(lane, id, LogEvent::arrive, uint32_t(w));
@@ -1645,12 +1777,13 @@ Status MobilitySim::generate_day(uint32_t day) {
 	if (all.size() > numbers_) {
 		return Status::error(StatusCode::limit_exceeded, "движение: рейсов в сутках больше предела номеров");
 	}
-	RideBlock &block = blocks_[day & 1];
 	const bool presence = layout_.rides > 0;
+	RideBlock unused;
+	RideBlock &block = presence ? blocks_[day % layout_.ride_blocks] : unused;
 	if (presence) {
 		for (const Run &run : runs_) {
-			if (run.active && run.day + 2 <= day) {
-				return Status::error(StatusCode::limit_exceeded, "движение: рейс дольше суток");
+			if (run.active && run.day + layout_.ride_blocks <= day) {
+				return Status::error(StatusCode::limit_exceeded, "движение: рейс не закончился до повторного использования его групп");
 			}
 		}
 		block.day = day;
@@ -1950,7 +2083,7 @@ bool MobilitySim::members(uint32_t group, std::vector<uint32_t> &out) const {
 		case PresenceKind::visit:
 			return false;
 		default: {
-			const Run &run = runs_[blocks_[place.a & 1].slot[place.b]];
+			const Run &run = runs_[blocks_[place.a % layout_.ride_blocks].slot[place.b]];
 			if (run.active && run.day == place.a && run.number == place.b) {
 				for (const Rider &rider : run.onboard) {
 					if (rider.wagon == place.c) {
@@ -2013,6 +2146,10 @@ uint32_t MobilitySim::trip_endpoint(uint32_t id, bool origin) const {
 			return origin ? pop_.place[id] : pop_.home[id];
 		case TripKind::visit:
 			return origin ? pop_.home[id] : ref_[id];  // посещения пешком: ref_ — здание
+		case TripKind::clinic:
+			return origin ? pop_.home[id] : errand(id).building;
+		case TripKind::clinic_back:
+			return origin ? errand(id).building : pop_.home[id];
 		default:
 			return origin ? ref_[id] : pop_.home[id];
 	}
@@ -2282,6 +2419,10 @@ uint64_t MobilitySim::memory_bytes() const {
 	}
 	for (uint32_t c = 0; c < cluster_count_; ++c) {
 		bytes += sizeof(Cluster) + clusters_[c].inbox.capacity() * sizeof(StopEvent);
+	}
+	bytes += errands_.capacity() * sizeof(ActiveErrand);
+	for (const auto &minute : replaced_) {
+		bytes += sizeof(minute) + 4 * sizeof(void *) + minute.second.capacity() * sizeof(uint32_t);
 	}
 	for (const KeptTree &t : trees_) {
 		bytes += sizeof(KeptTree) + t.tree->memory_bytes();

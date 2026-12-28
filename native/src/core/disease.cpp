@@ -35,13 +35,6 @@ uint32_t draw(uint64_t key, uint32_t id, uint32_t n) {
 	return philox4x32_10(PhiloxCounter{ { id, n, 0, 0 } }, PhiloxKey{ { uint32_t(key), uint32_t(key >> 32) } }).c[0];
 }
 
-// Линейно между квантилями 0, 10, …, 100 %.
-uint32_t duration(const std::array<uint32_t, kDurationQuantiles> &q, uint32_t r) {
-	const uint64_t x = uint64_t(r) * (kDurationQuantiles - 1);
-	const size_t i = size_t(x >> 32);
-	return q[i] + uint32_t(uint64_t(q[i + 1] - q[i]) * uint32_t(x) >> 32);
-}
-
 bool in_range(double v, double low, double high) {
 	return v >= low && v <= high;  // NaN — нет
 }
@@ -51,6 +44,13 @@ Status bad(const char *what) {
 }
 
 } // namespace
+
+// Линейно между квантилями 0, 10, …, 100 %.
+uint32_t quantile_duration(const std::array<uint32_t, kDurationQuantiles> &q, uint32_t r) {
+	const uint64_t x = uint64_t(r) * (kDurationQuantiles - 1);
+	const size_t i = size_t(x >> 32);
+	return q[i] + uint32_t(uint64_t(q[i + 1] - q[i]) * uint32_t(x) >> 32);
+}
 
 const char *stage_name(Stage stage) {
 	static const char *const kNames[kStages] = { "S", "E", "Ip", "Ia", "Is", "V", "H", "R", "D" };
@@ -170,7 +170,7 @@ StageChange next_stage_change(const DiseaseParams &params, uint64_t key, uint32_
 		uint32_t t) {
 	const Stage to = next_stage(params, key, id, health, stage);
 	auto after = [&](CourseDuration d, CourseDraw n) {
-		return StageChange{ to, t + duration(params.duration_s[int(d)], draw(key, id, n)) };
+		return StageChange{ to, t + quantile_duration(params.duration_s[int(d)], draw(key, id, n)) };
 	};
 	switch (stage) {
 		case Stage::E:

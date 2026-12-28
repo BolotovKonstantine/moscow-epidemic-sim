@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -34,8 +35,9 @@ constexpr int kWhereabouts = static_cast<int>(Whereabouts::count);
 const char *whereabouts_name(Whereabouts w);
 
 // Поездка дня: туда (дом → место), обратно (место → дом), посещение (дом → здание посещения) и
-// возвращение с посещения. Номера туда/обратно — как в журнале эталона (0, 1).
-enum class TripKind : uint8_t { outbound, back, visit, visit_back, count };
+// возвращение с посещения; приём у врача (дом → поликлиника, #116) и возвращение с него. Номера — как в
+// журнале эталона.
+enum class TripKind : uint8_t { outbound, back, visit, visit_back, clinic, clinic_back, count };
 
 // Транспорт (game_setting, таблицы transit_modes и mobility пакета): вместимость рейса (0 — рейс
 // никого не берёт) и число вагонов по виду, предел ожидания в очереди, интервал по спросу (#44):
@@ -94,6 +96,17 @@ public:
 	virtual ~TripGate() = default;
 	// Функция чистая: вызывается из разных потоков и может повториться с тем же ответом.
 	virtual TripDecision decide(uint32_t id, TripKind kind, uint32_t t) const = 0;
+};
+
+// Разовая поездка из дома (приём у врача, #116): место выезда по расписанию она занимает только у того,
+// кто в начале минуты стоит дома. Пришедший раньше by остаётся в здании до until, опоздавший сразу едет
+// обратно; потом — обычное расписание. Планы — по обычным правилам выбора пути.
+struct Errand {
+	uint32_t id = 0;
+	uint32_t depart = 0;
+	uint32_t by = 0, until = 0;
+	uint32_t building = 0;
+	TripPlan there, back;
 };
 
 // Жители для движения. Концы — коды сети (здания, затем внешние входы). plan_index — первая из двух
@@ -329,6 +342,16 @@ public:
 	void set_presence_observer(PresenceObserver *observer) { observer_ = observer; }
 	// Решение о каждом выезде (nullptr — ездят все); задаётся до начала движения.
 	void set_trip_gate(const TripGate *gate) { gate_ = gate; }
+	// Между окнами движения: назначить разовые поездки с выездом не раньше now(); started[i] = 0 — житель не
+	// дома, поездки не будет. У жителя не больше одной такой поездки сразу.
+	Status start_errands(const std::vector<Errand> &errands, std::vector<uint8_t> &started);
+	// Житель сейчас в здании, куда приехал разовой поездкой.
+	bool at_errand(uint32_t id) const {
+		return loc_[id] == uint8_t(Whereabouts::visit) && kind(id) == TripKind::clinic_back;
+	}
+	const TripPlanner &planner() const { return *planner_; }
+	// Спланировать разовые поездки между окнами потоками и буферами движения; пути — в общий кеш.
+	Status plan_trips(const std::vector<TripRequest> &requests, TripPlan *out);
 	WorkerPool &workers() { return *pool_; }
 	PresenceLayout presence_layout() const override { return layout_; }
 	void standing_groups(uint32_t first, uint32_t count, uint32_t *out) const override;
@@ -439,6 +462,15 @@ private:
 	uint32_t now_ = 0;
 	bool initializing_ = false;
 
+	// Разовые поездки по возрастанию ID; законченные помечает поток жителя, убирает start_errands.
+	struct ActiveErrand {
+		Errand errand;
+		bool done = false;
+	};
+	std::vector<ActiveErrand> errands_;
+	// Выезды по расписанию, уступившие место разовым: записи минуты, которые колесо ещё отдаст.
+	std::map<uint32_t, std::vector<uint32_t>> replaced_;
+
 	// Жители (SoA).
 	Buffer<uint8_t> loc_;       // Whereabouts
 	Buffer<uint8_t> kind_;      // TripKind текущей или запланированной поездки | kRerouted
@@ -473,7 +505,7 @@ private:
 		std::vector<uint32_t> slot;
 		std::vector<uint32_t> route;
 	};
-	RideBlock blocks_[2];
+	std::vector<RideBlock> blocks_;  // по layout_.ride_blocks
 
 	std::vector<LogRecord> log_;
 	std::vector<Journal> journals_;  // по возрастанию ID
@@ -490,6 +522,11 @@ private:
 	void after_arrival(Lane &lane, uint32_t id, TripKind arrived);
 	void plan_for(uint32_t id, TripPlan &plan, TripRequest &request) const;
 	void begin_trip(Lane &lane, uint32_t id);
+	void begin_at(Lane &lane, uint32_t id, uint32_t t);  // выезд сейчас или событием в t
+	size_t errand_index(uint32_t id) const;
+	const Errand &errand(uint32_t id) const;
+	void finish_errand(uint32_t id);
+	void drop_replaced(uint32_t minute, std::vector<uint32_t> &due);
 	void after(Lane &lane, uint32_t id, uint32_t secs);
 	void walk(Lane &lane, uint32_t id, uint32_t secs, uint8_t leg);
 	void leg_done(Lane &lane, uint32_t id);

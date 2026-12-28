@@ -22,6 +22,7 @@
 #include "mesim/assignment.h"
 #include "mesim/city_data.h"
 #include "mesim/disease.h"
+#include "mesim/medicine.h"
 #include "mesim/illness_trips.h"
 #include "mesim/mobility.h"
 #include "mesim/population.h"
@@ -92,6 +93,8 @@ int main(int argc, char **argv) {
 	const uint32_t reroute_window = argc > 7 ? uint32_t(std::strtoul(argv[7], nullptr, 10)) : 300;
 	const bool with_disease = argc > 8;
 	const double ill_share = with_disease ? std::strtod(argv[8], nullptr) : 0.0;
+	// Приёмов в рабочий день на 1000 прикреплённых: больше нуля — с обращением к врачу (#116).
+	const double clinic_visits = argc > 9 ? std::strtod(argv[9], nullptr) : 0.0;
 	std::setvbuf(stdout, nullptr, _IOLBF, 0);
 	const uint64_t session_seed = seed + 6;  // места, расписания и рейсы (разные потоки RNG)
 	std::printf("{\n  \"core\": \"%s\", \"seed\": %llu, \"session_seed\": %llu, \"threads\": %u, \"days\": %u, "
@@ -293,6 +296,7 @@ int main(int argc, char **argv) {
 	DiseaseSim disease;
 	TransmissionSim transmission;
 	IllnessTrips illness_trips;
+	MedicineSim medicine;
 	if (with_disease) {
 		const auto ts = Clock::now();
 		DiseaseSettings settings;
@@ -300,6 +304,11 @@ int main(int argc, char **argv) {
 			q.fill(24.0 * 30);
 		}
 		settings.durations_h[int(CourseDuration::latent)].fill(24.0);
+		if (clinic_visits > 0.0) {  // симптомы — в первые сутки, иначе к врачу никто не поедет
+			for (int i = 0; i < kDurationQuantiles; ++i) {
+				settings.durations_h[int(CourseDuration::presymptomatic)][size_t(i)] = 1.0 + 2.0 * i;
+			}
+		}
 		for (Stage stage : { Stage::Ip, Stage::Ia, Stage::Is, Stage::V }) {
 			settings.infectiousness[int(stage)] = 1.0;
 		}
@@ -333,10 +342,34 @@ int main(int argc, char **argv) {
 		}
 		sim.set_presence_observer(&transmission);
 		sim.set_trip_gate(&illness_trips);
+		if (clinic_visits > 0.0) {
+			MedicineSettings m;  // обращаются все больные: худший случай для времени
+			m.seek_care.behavior.fill(1.0);
+			m.seek_care.resources.fill(1.0);
+			m.isolation.behavior.fill(1.0);
+			m.isolation.resources.fill(1.0);
+			for (int i = 0; i < kDurationQuantiles; ++i) {
+				m.seek_delay_h[size_t(i)] = double(i);
+				m.result_delay_h[size_t(i)] = 6.0 + 3.0 * i;
+			}
+			m.clinic_visits_per_1000 = clinic_visits;
+			std::vector<uint32_t> clinics;
+			st = clinics_from_city(city, net, clinics);
+			if (st.ok()) {
+				st = medicine.init(sim, disease, illness_trips, transmission, m, StayHomeSettings(), session_seed,
+						population.profile.data(), population.home.data(), trips.car.data(), clinics, MedicineOptions());
+			}
+			if (!st.ok()) {
+				return fail(st);
+			}
+			sim.set_presence_observer(&medicine);
+			sim.set_trip_gate(&medicine);
+		}
 		std::printf("  \"disease\": {\"ill_share\": %g, \"seeds\": %llu, \"init_s\": %.2f},\n", ill_share,
 				(unsigned long long)transmission.stats().seeds, seconds_since(ts));
 	}
 	TransmissionStats prev_ill = transmission.stats();
+	MedicineStats prev_care = medicine.stats();
 	SimClock clock;
 	st = clock.init(ClockConfig(), 0);
 	if (!st.ok()) {
@@ -427,6 +460,18 @@ int main(int argc, char **argv) {
 			}
 			std::printf("}, \"skipped_trips\": %llu, \"disease_mb\": %.1f, \"transmission_mb\": %.1f}", (unsigned long long)(s.skipped - prev.skipped), disease.memory_bytes() / 1e6, transmission.memory_bytes() / 1e6);
 			prev_ill = x;
+			if (clinic_visits > 0.0) {
+				const MedicineStats &c = medicine.stats();
+				std::printf(", \"medicine\": {\"step_s\": %.2f, \"plan_s\": %.2f, \"waiting\": %llu, \"mb\": %.1f", c.step_s - prev_care.step_s,
+						c.plan_s - prev_care.plan_s, (unsigned long long)medicine.counts()[size_t(CareState::booked)],
+						medicine.memory_bytes() / 1e6);
+				for (size_t k = 0; k < c.events.size(); ++k) {
+					std::printf(", \"%s\": %llu", care_event_name(CareEventKind(k)), (unsigned long long)(c.events[k] - prev_care.events[k]));
+				}
+				std::printf("}");
+				prev_care = c;
+				conserved = conserved && medicine.conserved();
+			}
 			conserved = conserved && disease.conserved();
 		}
 		std::printf("}%s\n", d + 1 < days ? "," : "");
