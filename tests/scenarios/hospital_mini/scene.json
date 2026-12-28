@@ -59,6 +59,7 @@
     "hospital_areas": [5000, 11000],
     "beds_per_1000": 90,
     "transfer_h": 1.5,
+    "report_delay_h": 12,
     "hospital_death_factor": 0.25
   }
 }

@@ -166,6 +166,9 @@ Status parse_scenario(const std::string &text, ScenarioConfig &out) {
 		if (st.ok() && out.medicine.has_hospitals && schema->magnitude < 4) {
 			return scenario_error("medicine.beds_per_1000, transfer_h и hospital_death_factor — с версии схемы 4");
 		}
+		if (st.ok() && out.medicine.has_reports && schema->magnitude < 5) {
+			return scenario_error("medicine.report_delay_h — с версии схемы 5");
+		}
 		return st;
 	}
 	return Status::success();
@@ -213,7 +216,8 @@ uint64_t Snapshot::memory_bytes() const {
 	b += point_xy.capacity() * sizeof(float) + point_id.capacity() * sizeof(uint32_t) + point_where.capacity() +
 			point_stage.capacity();
 	b += patient_care.capacity() * sizeof(CareEvent) + patient_beds.capacity() * sizeof(HospitalEvent) + patient_stages.capacity() * sizeof(StageRecord) +
-			patient_infected.capacity() * sizeof(InfectionRecord);
+			patient_infected.capacity() * sizeof(InfectionRecord) + report_days.capacity() * sizeof(ReportDay) +
+			disease_days.capacity() * sizeof(DiseaseDay);
 	for (const SelectedPerson &p : selected) {
 		b += sizeof(SelectedPerson) + p.infection_chain.capacity() * sizeof(uint32_t) + p.stages.capacity() * sizeof(StageRecord) +
 				p.journal.capacity() * sizeof(LogRecord) +
@@ -955,6 +959,10 @@ void Session::fill_snapshot(const SnapshotRequest &request, Snapshot &out) const
 	out.patient_infected.clear();
 	out.patient_care.clear();
 	out.has_medicine = false;
+	out.has_reports = false;
+	out.report_days.clear();
+	out.report_cases = out.report_deaths = 0;
+	out.disease_days.clear();
 	std::fill(std::begin(out.care), std::end(out.care), 0);
 	out.detected = out.missed_visits = 0;
 	out.patient_beds.clear();
@@ -976,8 +984,23 @@ void Session::fill_snapshot(const SnapshotRequest &request, Snapshot &out) const
 	}
 	out.has_disease = s.scenario.has_disease;
 	out.disease_shown = out.has_disease && request.with_disease;
+	const CaseReports &reports = s.medicine.reports();
+	out.has_reports = s.has_medicine() && reports.active();
+	if (out.has_reports) {
+		out.report_days = reports.days(uint32_t(out.time));
+		out.report_cases = reports.cases();
+		out.report_deaths = reports.deaths();
+	}
+	const HospitalSim &hospital = s.medicine.hospital();
+	if (s.has_medicine() && hospital.active() && (out.has_reports || out.disease_shown)) {
+		out.has_hospitals = true;
+		out.beds = hospital.total_beds();
+		out.beds_busy = hospital.busy_beds();
+		out.beds_waiting = hospital.waiting();
+	}
 	if (out.disease_shown) {
 		std::copy(s.disease.counts().begin(), s.disease.counts().end(), out.stages);
+		out.disease_days = s.disease.days();
 		const auto &infections = s.transmission.stats().infections;
 		std::copy(infections.begin(), infections.end(), out.infections);
 		out.patient_zero = s.patient;
@@ -990,11 +1013,6 @@ void Session::fill_snapshot(const SnapshotRequest &request, Snapshot &out) const
 			out.detected = s.medicine.detected();
 			out.missed_visits = s.medicine.stats().events[size_t(CareEventKind::miss)];
 			out.patient_care = s.medicine.log();
-			const HospitalSim &hospital = s.medicine.hospital();
-			out.has_hospitals = hospital.active();
-			out.beds = hospital.total_beds();
-			out.beds_busy = hospital.busy_beds();
-			out.beds_waiting = hospital.waiting();
 			out.patient_beds = hospital.log();
 		}
 	}

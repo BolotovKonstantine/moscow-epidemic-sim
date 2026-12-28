@@ -235,4 +235,6 @@ static func run_scene(loaded: Dictionary) -> Dictionary:
 		out.medicine = loaded.care.log
 		if loaded.medicine.has("hospitals"):
 			out.hospital = loaded.care.hospital_log
+		if loaded.medicine.has("report_delay"):
+			out.reports = Medicine.reports(loaded.medicine, loaded.care, out.transitions, loaded.scene.duration_s)
 	return out

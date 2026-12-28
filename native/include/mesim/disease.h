@@ -90,6 +90,12 @@ struct StageRecord {
 	Stage from = Stage::S, to = Stage::S;
 };
 
+// Переходы одних суток по их времени — истинный ряд (#118): entered[E] — заражения, entered[D] — смерти.
+struct DiseaseDay {
+	std::array<uint64_t, kStages> entered{};
+	std::array<uint64_t, kStages> left{};
+};
+
 struct DiseaseOptions {
 	unsigned threads = 0;  // 0 — по числу ядер; результат от числа потоков не зависит
 	bool log_all = false;  // все переходы (малые сцены)
@@ -140,6 +146,7 @@ public:
 	// вычисляется заново, журнал для этого не нужен.
 	std::vector<StageRecord> course(uint32_t id, uint32_t t, bool without_latent) const;
 	std::vector<StageRecord> changes() const;  // переходы последнего advance_to, порядок любой
+	std::vector<DiseaseDay> days() const;  // сутки 0 … сутки now()
 	void prefetch(uint32_t id) const {
 #if defined(__GNUC__) || defined(__clang__)
 		__builtin_prefetch(state_.data() + id);
@@ -156,6 +163,7 @@ private:
 		uint64_t transitions = 0;
 		std::vector<StageRecord> log;
 		std::vector<StageRecord> changes;
+		std::vector<DiseaseDay> days;
 	};
 	DiseaseParams params_;
 	DiseaseOptions options_;

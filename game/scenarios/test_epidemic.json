@@ -1,6 +1,6 @@
 {
   "format": "mesim-scenario",
-  "schema_version": 4,
+  "schema_version": 5,
   "name": "Тестовая вспышка",
   "package": {"id": "moscow-2021"},
   "seed": 20261013,
@@ -52,6 +52,7 @@
     },
     "beds_per_1000": 2,
     "transfer_h": 2,
-    "hospital_death_factor": 0.4
+    "hospital_death_factor": 0.4,
+    "report_delay_h": 24
   }
 }

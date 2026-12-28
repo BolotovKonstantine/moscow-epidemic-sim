@@ -68,7 +68,7 @@ void test_parse() {
 	CHECK(code(scenario_text("", "\"id\": \"x\", \"hash\": \"y\"")) == StatusCode::format_error);
 	CHECK(code(scenario_text("", "\"id\": \"\"")) == StatusCode::format_error);
 	CHECK(code("{\"format\": \"other\", \"schema_version\": 1}") == StatusCode::format_error);
-	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 5}") == StatusCode::version_mismatch);
+	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 6}") == StatusCode::version_mismatch);
 	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 1, \"package\": {\"id\": \"x\"}, \"seed\": -1, \"days\": 1}") ==
 			StatusCode::format_error);
 	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 1, \"package\": {\"id\": \"x\"}, \"seed\": 1, \"days\": 0}") ==
@@ -420,18 +420,26 @@ void test_parse_disease(const std::string &scenarios) {
 	CHECK(m.seek_delay_h[10] == 120.0 && m.result_delay_h[0] == 6.0 && m.clinic_visits_per_1000 == 3.0 && m.isolation_days == 7);
 	CHECK(m.clinic_open_h == 8 && m.clinic_close_h == 20 && m.visit_min == 30 && m.arrive_early_min == 15 && m.booking_lead_h == 2);
 	CHECK(m.has_hospitals && m.hospital.beds_per_1000 == 2.0 && m.hospital.transfer_h == 2.0 && m.hospital.death_factor == 0.4);
-	// Без трёх полей больницы нет: сценарии версии 3 читаются по-прежнему.
-	std::string old = epidemic_text(scenarios, "\"schema_version\": 4", "\"schema_version\": 3");
-	const size_t cut = old.find(",\n    \"beds_per_1000\""), cut_end = old.find("0.4", old.find("hospital_death_factor")) + 3;
+	CHECK(m.has_reports && m.report_delay_h == 24.0);
+	// Без отчётов и больниц — сценарии версий 4 и 3, читаются по-прежнему.
+	std::string beds_only = epidemic_text(scenarios, "\"schema_version\": 5", "\"schema_version\": 4");
+	const std::string delay = ",\n    \"report_delay_h\": 24";
+	const size_t delay_at = beds_only.find(delay);
+	CHECK(delay_at != std::string::npos);
+	CHECK(parse_scenario(beds_only.erase(delay_at, delay.size()), sc).ok() && sc.medicine.has_hospitals && !sc.medicine.has_reports);
+	std::string old = epidemic_text(scenarios, "\"schema_version\": 5", "\"schema_version\": 3");
+	const size_t cut = old.find(",\n    \"beds_per_1000\""), cut_end = old.find("24", old.find("report_delay_h")) + 2;
 	CHECK(cut != std::string::npos && parse_scenario(old.erase(cut, cut_end - cut), sc).ok() && sc.has_medicine && !sc.medicine.has_hospitals);
 	// Каждая порча — отказ с путём поля.
 	struct Case {
 		const char *from, *to, *field;
 	};
 	const Case cases[] = {
-		{ "\"schema_version\": 4", "\"schema_version\": 1", "disease" },
-		{ "\"schema_version\": 4", "\"schema_version\": 2", "medicine" },
-		{ "\"schema_version\": 4", "\"schema_version\": 3", "beds_per_1000" },
+		{ "\"schema_version\": 5", "\"schema_version\": 1", "disease" },
+		{ "\"schema_version\": 5", "\"schema_version\": 2", "medicine" },
+		{ "\"schema_version\": 5", "\"schema_version\": 3", "beds_per_1000" },
+		{ "\"schema_version\": 5", "\"schema_version\": 4", "report_delay_h" },
+		{ "\"report_delay_h\": 24", "\"report_delay_h\": -1", "medicine.report_delay_h" },
 		{ "\"beds_per_1000\": 2", "\"beds_per_1000\": -2", "medicine.beds_per_1000" },
 		{ "\"beds_per_1000\": 2,", "", "medicine.beds_per_1000" },
 		{ "\"transfer_h\": 2", "\"transfer_h\": 200", "medicine.transfer_h" },
@@ -748,6 +756,8 @@ void test_hospital(const std::string &fixture, const std::string &tmp, const std
 	sc.disease.settings.durations_h[int(CourseDuration::severe)].fill(72.0);
 	sc.medicine.seek_care.behavior.fill(0.0);
 	sc.medicine.test_sensitivity = 1.0;
+	sc.medicine.result_delay_h.fill(20.0);
+	sc.medicine.report_delay_h = 30.0;
 	sc.medicine.hospital = { 1.0, 0.5, 0.0 };  // одна койка; в больнице не умирают
 	sc.disease.stay_home.behavior.fill(0.0);
 	SessionOptions opt;
@@ -765,8 +775,18 @@ void test_hospital(const std::string &fixture, const std::string &tmp, const std
 	r.with_disease = true;
 	Snapshot snap;
 	bool seen = false, right = true;
+	uint32_t reported = kNoEvent;  // когда мэр впервые увидел случай
 	for (uint32_t t = 3600; t <= 20 * kDay; t += 3600) {
 		CHECK(a.advance_to(t).ok());
+		// Мэру — отчёт и койки, но не истинный ряд; чтение снимка состояние не меняет.
+		SnapshotRequest plain;
+		plain.with_hash = true;
+		a.fill_snapshot(plain, snap);
+		const uint64_t hash = snap.state_hash;
+		right = right && snap.has_reports && snap.has_hospitals && snap.beds == 1 && snap.disease_days.empty() && snap.detected == 0;
+		reported = snap.report_cases > 0 && reported == kNoEvent ? t : reported;
+		a.fill_snapshot(plain, snap);
+		right = right && snap.state_hash == hash;
 		a.fill_snapshot(r, snap);
 		const SelectedPerson &p = snap.selected[0];
 		if (p.location.where != Whereabouts::hospital) {
@@ -781,6 +801,11 @@ void test_hospital(const std::string &fixture, const std::string &tmp, const std
 	const SelectedPerson &p = snap.selected[0];
 	CHECK(snap.has_hospitals && snap.detected == 1 && !p.has_care && p.has_bed && p.bed.positive && p.stage == uint8_t(Stage::R));
 	CHECK(snap.beds_busy == 0 && snap.beds_waiting == 0 && p.bed.closed == p.bed.need + 72 * 3600);
+	const uint32_t report = p.bed.result + 30 * 3600;  // виден на первой границе часа не раньше отчёта
+	CHECK(p.bed.result == p.bed.admitted + 20 * 3600 && reported == (report + 3599) / 3600 * 3600);
+	CHECK(snap.report_cases == 1 && snap.report_deaths == 0 && snap.report_days.size() == 21 && snap.report_days[report / kDay].cases == 1);
+	CHECK(snap.disease_days.size() == 21 && snap.disease_days[0].entered[int(Stage::E)] == 1);
+	CHECK(snap.disease_days[p.bed.closed / kDay].entered[int(Stage::R)] == 1);
 	std::vector<HospitalEventKind> kinds;
 	for (const HospitalEvent &e : snap.patient_beds) {
 		kinds.push_back(e.kind);

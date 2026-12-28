@@ -297,7 +297,8 @@ Status HospitalSim::admit(uint32_t now, const std::function<bool(uint32_t)> &det
 	return Status::success();
 }
 
-Status HospitalSim::step(uint32_t now, const std::vector<StageRecord> &changes, const std::function<bool(uint32_t)> &detected) {
+Status HospitalSim::step(uint32_t now, const std::vector<StageRecord> &changes, const std::function<bool(uint32_t)> &detected,
+		std::vector<DetectedCase> &found) {
 	if (!active()) {
 		return Status::success();
 	}
@@ -310,6 +311,9 @@ Status HospitalSim::step(uint32_t now, const std::vector<StageRecord> &changes, 
 		for (uint32_t index : results_.begin()->second) {
 			const BedRecord &r = records_[index];
 			note(r.result, r, r.positive ? HospitalEventKind::positive : HospitalEventKind::negative);
+			if (r.positive) {
+				found.push_back({ r.id, r.result });
+			}
 		}
 		results_.erase(results_.begin());
 	}

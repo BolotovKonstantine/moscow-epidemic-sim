@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "mesim/case_reports.h"
 #include "mesim/disease.h"
 #include "mesim/illness_trips.h"
 #include "mesim/mobility.h"
@@ -120,7 +121,9 @@ public:
 
 	// Граница минуты now: changes — переходы с прошлой границы по (время, ID); detected — житель уже выявлен
 	// или его положительный результат в пути.
-	Status step(uint32_t now, const std::vector<StageRecord> &changes, const std::function<bool(uint32_t)> &detected);
+	// found — сюда добавляются положительные результаты этой границы.
+	Status step(uint32_t now, const std::vector<StageRecord> &changes, const std::function<bool(uint32_t)> &detected,
+			std::vector<DetectedCase> &found);
 
 	const BedRecord *record(uint32_t id) const;  // nullptr — тяжёлым не был
 	const std::vector<BedRecord> &records() const { return records_; }

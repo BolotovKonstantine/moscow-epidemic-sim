@@ -24,16 +24,17 @@ public:
 	}
 
 	// Объект ровно с этими полями.
-	// optional — поля, которых может не быть; если есть одно, нужны все.
+	// group — поля, которых может не быть; если есть одно, нужны все. single — просто необязательное.
 	bool object(const json::Value &v, const std::string &where, std::initializer_list<const char *> keys,
-			std::initializer_list<const char *> optional = {}) {
+			std::initializer_list<const char *> group = {}, const char *single = nullptr) {
 		if (!v.is_object()) {
 			fail(where + " — объект");
 			return false;
 		}
 		for (const auto &member : v.members) {
 			if (std::find(keys.begin(), keys.end(), member.first) == keys.end() &&
-					std::find(optional.begin(), optional.end(), member.first) == optional.end()) {
+					std::find(group.begin(), group.end(), member.first) == group.end() &&
+					(single == nullptr || member.first != single)) {
 				fail("неизвестное поле " + where + " «" + member.first + "»");
 				return false;
 			}
@@ -44,8 +45,8 @@ public:
 				return false;
 			}
 		}
-		const bool any = std::any_of(optional.begin(), optional.end(), [&v](const char *key) { return v.get(key) != nullptr; });
-		for (const char *key : optional) {
+		const bool any = std::any_of(group.begin(), group.end(), [&v](const char *key) { return v.get(key) != nullptr; });
+		for (const char *key : group) {
 			if (any && v.get(key) == nullptr) {
 				fail("нет поля " + where + "." + key + " (нужно вместе с соседними)");
 				return false;
@@ -225,7 +226,7 @@ Status parse_medicine(const json::Value &v, const StayHomeSettings &stay_home, M
 	if (!r.object(v, "medicine", { "value_kind", "seek_care", "seek_delay_h", "clinic_visits_per_1000", "clinic_hours", "visit_min",
 										 "arrive_early_min", "booking_lead_h", "test_sensitivity", "result_delay_h", "isolation_days",
 										 "isolation" },
-				{ "beds_per_1000", "transfer_h", "hospital_death_factor" })) {
+				{ "beds_per_1000", "transfer_h", "hospital_death_factor" }, "report_delay_h")) {
 		return r.status();
 	}
 	const json::Value &kind = *v.get("value_kind");
@@ -254,6 +255,10 @@ Status parse_medicine(const json::Value &v, const StayHomeSettings &stay_home, M
 		m.hospital.beds_per_1000 = r.number(*v.get("beds_per_1000"), "medicine.beds_per_1000", 0.0, 1000.0);
 		m.hospital.transfer_h = r.number(*v.get("transfer_h"), "medicine.transfer_h", 0.0, 168.0);
 		m.hospital.death_factor = r.number(*v.get("hospital_death_factor"), "medicine.hospital_death_factor", 0.0, 1.0);
+	}
+	m.has_reports = v.get("report_delay_h") != nullptr;
+	if (m.has_reports) {
+		m.report_delay_h = r.number(*v.get("report_delay_h"), "medicine.report_delay_h", 0.0, 720.0);
 	}
 	if (!r.ok()) {
 		return r.status();

@@ -40,6 +40,8 @@ struct MedicineSettings {
 	StayHomeSettings isolation;      // не меньше stay_home болезни по каждому множителю
 	bool has_hospitals = false;      // без больниц тяжёлым никто не помогает
 	HospitalSettings hospital;
+	bool has_reports = false;        // без отчётов мэр ничего не видит
+	double report_delay_h = 0.0;     // от результата или смерти до отчёта мэру
 };
 
 Status check_medicine_settings(const MedicineSettings &settings, const StayHomeSettings &stay_home);
@@ -122,6 +124,7 @@ public:
 	bool conserved() const;  // счётчики сходятся с записями, никто из обратившихся не потерян
 	const MedicineStats &stats() const { return stats_; }
 	const HospitalSim &hospital() const { return hospital_; }
+	const CaseReports &reports() const { return reports_; }
 	// Выявленные: положительный результат получен после приёма или в больнице.
 	uint64_t detected() const {
 		return stats_.events[size_t(CareEventKind::positive)] + hospital_.stats().events[size_t(HospitalEventKind::positive)];
@@ -159,6 +162,8 @@ private:
 	std::array<uint32_t, kDurationQuantiles> seek_delay_{};
 	DiseaseTest test_;
 	HospitalSim hospital_;
+	CaseReports reports_;
+	std::vector<DetectedCase> found_;  // положительные результаты этой границы
 	uint32_t open_s_ = 0, close_s_ = 0, visit_s_ = 0, early_s_ = 0, lead_s_ = 0;
 	std::vector<Clinic> clinic_;
 	std::vector<uint32_t> clinic_of_;  // здание → ближайшая поликлиника; без жителей — kRouteNone
@@ -185,6 +190,7 @@ private:
 	void check_visit(uint32_t now, uint32_t index);
 	Status book(uint32_t now, const std::vector<Event> &batch);
 	Status depart(const std::vector<Event> &batch);
+	void report(uint32_t now);
 	Status step(uint32_t now);
 };
 
