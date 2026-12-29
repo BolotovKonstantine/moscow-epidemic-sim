@@ -5,7 +5,7 @@
 #include "json.h"
 #include "mesim/session.h"
 
-// Разбор объектов disease (#115) и medicine (#116) сценария. Внутренний заголовок ядра.
+// Разбор объектов disease (#115) и medicine (#116, #117) сценария. Внутренний заголовок ядра.
 
 namespace mesim {
 

@@ -275,6 +275,9 @@ func _test_disease() -> void:
 	for level: String in config.medicine.seek_care.resources:
 		config.medicine.seek_care.resources[level] = 1.0
 	config.medicine.seek_delay_h.fill(1.0)
+	for level: String in config.disease.health:   # и тяжёлые: в карточке нужна больница
+		config.disease.health[level].p_severe = 0.6
+	config.medicine.beds_per_1000 = 3
 	file.store_string(JSON.stringify(config))
 	file.close()
 	var client := SimSessionClient.new()
@@ -351,6 +354,7 @@ func _test_disease() -> void:
 	var checked := 0
 	var linked := false
 	var cared := 0
+	var bedded := 0
 	for id: int in stage_of:
 		if stage_of[id] == 0 or id == zero or checked >= 12:
 			continue
@@ -366,6 +370,10 @@ func _test_disease() -> void:
 		if d.has("care"):
 			cared += 1
 			check(text.contains("[b]Врач[/b]") and text.contains(PersonCard._ref(d.care.clinic_ref)), "карточка %d: врач" % id)
+		if d.has("bed"):
+			bedded += 1
+			check(text.contains("[b]Больница[/b]") and (int(d.bed.assigned) < 0 or text.contains(PersonCard._ref(d.bed.hospital_ref))), "карточка %d: больница" % id)
+			check(client.selected_person().where != "hospital" or text.contains("В больнице · здание"), "карточка %d: где он" % id)
 		check(d.chain[0] == d.source and d.chain[-1] == zero, "цепочка до нулевого пациента: %s" % d.chain)
 		if d.chain.size() > 1 and not linked:
 			linked = true
@@ -373,8 +381,9 @@ func _test_disease() -> void:
 			snap = await fresh(client, time)
 			check(map.person_id == int(d.source) and int(client.selected_person().id) == int(d.source), "ссылка выбирает источник")
 			check(client.selected_person().disease.chain == d.chain.slice(1), "цепочка источника — продолжение")
-	check(checked > 5 and linked and cared > 0, "проверено заражённых: %d, обратились: %d" % [checked, cared])
+	check(checked > 5 and linked and cared > 0 and bedded > 0, "проверено заражённых: %d, обратились: %d, тяжёлых: %d" % [checked, cared, bedded])
 	check(panel._care.visible and panel._care.text.begins_with("Врач: выявлено"), "итог по врачам в панели")
+	check(panel._care.text.contains("занято коек"), "итог по койкам в панели")
 
 	# Выключение снова скрывает всё.
 	panel._disease.button_pressed = false

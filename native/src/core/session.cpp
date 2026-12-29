@@ -162,7 +162,11 @@ Status parse_scenario(const std::string &text, ScenarioConfig &out) {
 			return scenario_error("medicine — только вместе с disease");
 		}
 		out.has_medicine = true;
-		return parse_medicine(*medicine, out.disease.stay_home, out.medicine);
+		st = parse_medicine(*medicine, out.disease.stay_home, out.medicine);
+		if (st.ok() && out.medicine.has_hospitals && schema->magnitude < 4) {
+			return scenario_error("medicine.beds_per_1000, transfer_h и hospital_death_factor — с версии схемы 4");
+		}
+		return st;
 	}
 	return Status::success();
 }
@@ -208,7 +212,7 @@ uint64_t Snapshot::memory_bytes() const {
 	b += (tile_present.capacity() + tile_moving.capacity()) * sizeof(uint32_t);
 	b += point_xy.capacity() * sizeof(float) + point_id.capacity() * sizeof(uint32_t) + point_where.capacity() +
 			point_stage.capacity();
-	b += patient_care.capacity() * sizeof(CareEvent) + patient_stages.capacity() * sizeof(StageRecord) +
+	b += patient_care.capacity() * sizeof(CareEvent) + patient_beds.capacity() * sizeof(HospitalEvent) + patient_stages.capacity() * sizeof(StageRecord) +
 			patient_infected.capacity() * sizeof(InfectionRecord);
 	for (const SelectedPerson &p : selected) {
 		b += sizeof(SelectedPerson) + p.infection_chain.capacity() * sizeof(uint32_t) + p.stages.capacity() * sizeof(StageRecord) +
@@ -243,6 +247,7 @@ struct Session::State {
 	TransmissionSim transmission;
 	MedicineSim medicine;
 	std::vector<uint32_t> clinics;  // здания поликлиник пакета, если медицина есть в сценарии
+	std::vector<HospitalSite> hospitals;
 	uint32_t patient = kNoSource;
 	// Журнал нулевого пациента идёт с начала; без with_disease он выглядит как у обычного выбранного:
 	// с границы его команды.
@@ -408,6 +413,12 @@ void Session::State::fill_disease(uint32_t id, SelectedPerson &p) const {
 		p.care = *care;
 		p.clinic_ref = endpoint_ref(medicine.clinic_building(care->clinic));
 	}
+	const HospitalSim &hospital = medicine.hospital();
+	if (const BedRecord *bed = hospital.record(id)) {
+		p.has_bed = true;
+		p.bed = *bed;
+		p.hospital_ref = bed->hospital != kNoHospital ? endpoint_ref(hospital.building(bed->hospital)) : std::string();
+	}
 	// Источник заражён раньше заражённого им, поэтому цепочка конечна.
 	InfectionRecord next = p.infection;
 	while (next.source != kNoSource) {
@@ -458,7 +469,7 @@ Status Session::State::start_medicine() {
 	options.start_weekday = scenario.clock.start_weekday;
 	options.watch = patient;
 	const Status st = medicine.init(sim, disease, illness, transmission, scenario.medicine, scenario.disease.stay_home, scenario.seed,
-			population.profile.data(), population.home.data(), trips.car.data(), clinics, options);
+			population.profile.data(), population.home.data(), trips.car.data(), clinics, hospitals, options);
 	if (st.ok()) {
 		sim.set_presence_observer(&medicine);
 		sim.set_trip_gate(&medicine);
@@ -612,6 +623,9 @@ Status Session::create(const std::string &package_dir, const ScenarioConfig &sce
 
 	if (s->has_medicine()) {
 		st = clinics_from_city(city, s->net, s->clinics);
+		if (st.ok() && scenario.medicine.has_hospitals) {
+			st = hospitals_from_city(city, s->net, s->hospitals);
+		}
 		if (!st.ok()) {
 			return fail(st);
 		}
@@ -943,6 +957,9 @@ void Session::fill_snapshot(const SnapshotRequest &request, Snapshot &out) const
 	out.has_medicine = false;
 	std::fill(std::begin(out.care), std::end(out.care), 0);
 	out.detected = out.missed_visits = 0;
+	out.patient_beds.clear();
+	out.has_hospitals = false;
+	out.beds = out.beds_busy = out.beds_waiting = 0;
 	out.has_hash = false;
 	out.state_hash = 0;
 	if (!s_) {
@@ -970,9 +987,15 @@ void Session::fill_snapshot(const SnapshotRequest &request, Snapshot &out) const
 		out.has_medicine = s.has_medicine();
 		if (out.has_medicine) {
 			std::copy(s.medicine.counts().begin(), s.medicine.counts().end(), out.care);
-			out.detected = s.medicine.stats().events[size_t(CareEventKind::positive)];
+			out.detected = s.medicine.detected();
 			out.missed_visits = s.medicine.stats().events[size_t(CareEventKind::miss)];
 			out.patient_care = s.medicine.log();
+			const HospitalSim &hospital = s.medicine.hospital();
+			out.has_hospitals = hospital.active();
+			out.beds = hospital.total_beds();
+			out.beds_busy = hospital.busy_beds();
+			out.beds_waiting = hospital.waiting();
+			out.patient_beds = hospital.log();
 		}
 	}
 	out.tile_x0 = s.tile_x0;

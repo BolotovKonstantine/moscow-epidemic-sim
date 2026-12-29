@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 #include "mesim/buffer.h"
@@ -11,8 +12,8 @@
 
 // Состояние болезни каждого жителя и переходы между стадиями (#112, docs/infection.md): течение
 // разыгрывается от (житель, номер розыгрыша), поэтому план переходов не хранится — следующий переход
-// вычисляется при текущем. Кого и когда заразить, решает расчёт групп присутствия (#113); медицина и
-// стадия H — #117. На сцене tests/scenarios/infection_mini переходы совпадают с эталоном #111.
+// вычисляется при текущем. Кого и когда заразить, решает расчёт групп присутствия (#113), кого положить в
+// больницу — медицина (#117, hospital.h). На сцене tests/scenarios/infection_mini переходы совпадают с эталоном #111.
 
 namespace mesim {
 
@@ -68,7 +69,7 @@ Status make_disease_params(const DiseaseSettings &settings, uint32_t min_latent_
 uint32_t infection_risk_limit(uint32_t r);
 uint32_t infection_risk_limit(uint64_t transmission_key, uint32_t id);
 
-// Стадия после stage: ветки течения не зависят от времени. У S, R, D и H (до #117) — та же стадия.
+// Стадия после stage без больницы: ветки течения не зависят от времени. У S, R, D и H — та же стадия.
 Stage next_stage(const DiseaseParams &params, uint64_t course_key, uint32_t id, uint32_t health, Stage stage);
 
 struct StageChange {
@@ -79,6 +80,10 @@ struct StageChange {
 // Следующий переход жителя, вошедшего в стадию stage в момент t. Чистая функция.
 StageChange next_stage_change(const DiseaseParams &params, uint64_t course_key, uint32_t id, uint32_t health,
 		Stage stage, uint32_t t);
+
+// Порог смерти при лечении (docs/medicine.md#исход-тяжёлой-болезни): death — порог без помощи, factor —
+// доля риска в больнице в единицах 2⁻¹⁶, waited — сколько из total секунд тяжёлого периода прошло без койки.
+uint64_t treated_death(uint64_t death, uint32_t factor, uint32_t waited, uint32_t total);
 
 struct StageRecord {
 	uint32_t time = 0, id = 0;
@@ -108,16 +113,24 @@ public:
 	// invalid_state — житель не в S или его следующий переход уже должен был случиться.
 	Status infect(uint32_t id, uint32_t t, bool without_latent = false);
 
+	// Положить в больницу в момент now(): V → H исполнит следующий advance_to первым. onset — когда житель
+	// стал тяжёлым, factor — как у treated_death. Время исхода прежнее, меняется только вероятность смерти.
+	// invalid_state — житель не в V или исход уже наступает.
+	Status admit(uint32_t id, uint32_t onset, uint32_t factor);
+	size_t pending_admissions() const { return pending_.size(); }
+
 	uint32_t now() const { return now_; }
 	// Исполнить переходы со временем строго меньше t (t ≥ now()).
 	Status advance_to(uint32_t t);
 
 	size_t persons() const { return state_.size(); }
 	Stage stage(uint32_t id) const { return Stage(state_[id] & 15); }
-	// Стадия в момент t ≥ now(), если до него не случится новых заражений: у заражённых переходы известны.
+	// Стадия в момент t ≥ now(), если до него не случится новых заражений и поступлений в больницу:
+	// остальные переходы известны. Поступление, уже назначенное admit, учтено.
 	Stage stage_at(uint32_t id, uint32_t t) const;
 	uint32_t health(uint32_t id) const { return state_[id] >> 4; }
-	uint32_t next_change(uint32_t id) const { return next_[id]; }  // kNoEvent — нет
+	// kNoEvent — нет. У V это исход: поступление в больницу заранее неизвестно.
+	uint32_t next_change(uint32_t id) const { return next_[id]; }
 	uint32_t infectiousness(uint32_t id) const { return params_.infectiousness[state_[id] & 15]; }
 	const std::array<uint64_t, kStages> &counts() const { return counts_; }
 	uint64_t transitions() const { return transitions_; }
@@ -157,7 +170,15 @@ private:
 	std::unique_ptr<WorkerPool> own_pool_;
 	WorkerPool *pool_ = nullptr;
 	std::vector<uint32_t> due_;
+	// Поступившие в больницу: порог смерти с учётом лечения. Меняется только между окнами.
+	struct Admission {
+		uint32_t time = 0;
+		uint64_t death = 0;
+	};
+	std::unordered_map<uint32_t, Admission> admitted_;
+	std::vector<uint32_t> pending_;  // ждут перехода V → H в now_
 
+	Stage after(uint32_t id, Stage stage) const;  // next_stage с учётом больницы
 	// Время у переходов одного жителя растёт, поэтому next_ — это и время текущей записи в колесе.
 	void enter(Lane &lane, uint32_t id, Stage to, uint32_t t);
 	void run_until(unsigned lane, uint32_t id, uint32_t end);

@@ -1,6 +1,6 @@
 {
   "format": "mesim-scenario",
-  "schema_version": 3,
+  "schema_version": 4,
   "name": "Тестовая вспышка",
   "package": {"id": "moscow-2021"},
   "seed": 20261013,
@@ -49,6 +49,9 @@
     "isolation": {
       "behavior": {"careless": 0.5, "average": 0.8, "careful": 0.95, "strict": 1.0},
       "resources": {"low": 0.75, "middle": 0.9, "upper_middle": 1.0, "high": 1.0}
-    }
+    },
+    "beds_per_1000": 2,
+    "transfer_h": 2,
+    "hospital_death_factor": 0.4
   }
 }

@@ -31,7 +31,8 @@ const char *state_name(int state) {
 }
 
 const char *log_event_name(mesim::LogEvent e) {
-	static const char *const kNames[] = { "depart", "queue", "board", "alight", "arrive", "cancel", "returned", "reroute" };
+	static const char *const kNames[] = { "depart", "queue", "board", "alight", "arrive", "cancel", "returned", "reroute",
+		"hospital", "discharged" };
 	const size_t i = size_t(e);
 	return i < sizeof(kNames) / sizeof(kNames[0]) ? kNames[i] : "?";
 }
@@ -137,6 +138,20 @@ Dictionary disease_dict(const mesim::SelectedPerson &p) {
 		care["positive"] = c.positive;
 		care["isolated_until"] = int64_t(c.isolated_until);
 		d["care"] = care;
+	}
+	if (p.has_bed) {
+		const mesim::BedRecord &b = p.bed;
+		Dictionary bed;
+		bed["state"] = String(mesim::bed_state_name(b.state));
+		bed["hospital_ref"] = String::utf8(p.hospital_ref.c_str());
+		bed["need"] = int64_t(b.need);
+		bed["assigned"] = or_minus_one(b.assigned, mesim::kNoEvent);
+		bed["admitted"] = or_minus_one(b.admitted, mesim::kNoEvent);
+		bed["closed"] = or_minus_one(b.closed, mesim::kNoEvent);
+		bed["result"] = or_minus_one(b.result, mesim::kNoEvent);
+		bed["positive"] = b.positive;
+		bed["isolated_until"] = int64_t(b.isolated_until);
+		d["bed"] = bed;
 	}
 	return d;
 }
@@ -707,6 +722,21 @@ void add_disease(const mesim::Snapshot &s, Dictionary &out) {
 			events.push_back(d);
 		}
 		out["patient_care"] = events;
+		if (s.has_hospitals) {  // больница (#117)
+			Dictionary beds;
+			beds["total"] = int64_t(s.beds);
+			beds["busy"] = int64_t(s.beds_busy);
+			beds["waiting"] = int64_t(s.beds_waiting);
+			out["beds"] = beds;
+			Array stays;
+			for (const mesim::HospitalEvent &e : s.patient_beds) {
+				Dictionary d;
+				d["time"] = int64_t(e.time);
+				d["event"] = String(mesim::hospital_event_name(e.kind));
+				stays.push_back(d);
+			}
+			out["patient_beds"] = stays;
+		}
 	}
 }
 

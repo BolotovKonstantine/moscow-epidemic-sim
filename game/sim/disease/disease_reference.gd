@@ -1,7 +1,8 @@
 extends RefCounted
 
 # Независимый эталон заражения и течения болезни (#111) для сверки нативного ядра (#112, #113).
-# Вход — готовые присутствия жителей в группах, без движения и медицины. Правила —
+# Вход — готовые присутствия жителей в группах, без движения и медицины; время поступления в больницу
+# (#117) даёт medicine_reference.gd полями admissions и hospital_factor. Правила —
 # docs/infection.md: накопленный риск сравнивается с личным порогом жителя, момент заражения
 # находится точно, поэтому результат не зависит от частоты проверок. Все величины целые.
 # Эталон ядро не вызывает и не оптимизирован: история групп хранится целиком.
@@ -12,8 +13,8 @@ const MinHeap := preload("res://sim/core/min_heap.gd")
 const STREAM_TRANSMISSION := 5
 const STREAM_COURSE := 6
 const NONE := -1
-const STAGES := ["S", "E", "Ip", "Ia", "Is", "V", "R", "D"]
-const ALLOWED := ["S>E", "E>Ip", "Ip>Ia", "Ip>Is", "Ia>R", "Is>R", "Is>V", "V>R", "V>D"]
+const STAGES := ["S", "E", "Ip", "Ia", "Is", "V", "H", "R", "D"]
+const ALLOWED := ["S>E", "E>Ip", "Ip>Ia", "Ip>Is", "Ia>R", "Is>R", "Is>V", "V>H", "V>R", "V>D", "H>R", "H>D"]
 const LN2_Q26 := 46516320  # ln 2 в единицах 2⁻²⁶
 # Номера розыгрышей течения: у жителя одно заражение за партию, поэтому время в счётчик не входит.
 enum Draw { LATENT, PRESYMPTOMATIC, SYMPTOMATIC, INFECTIOUS, SEVERE, TO_SEVERE, DEATH, SEVERE_TIME }
@@ -220,8 +221,13 @@ func _infect(id: int, t: int, group: int, source: int, without_latent: bool) -> 
 		else:
 			at += duration(d.to_severe, _draw(id, Draw.TO_SEVERE))
 			plan.append([at, "V"])
-			at += duration(d.severe, _draw(id, Draw.SEVERE_TIME))
-			plan.append([at, "D" if _draw(id, Draw.DEATH) < p.death else "R"])
+			var end := at + duration(d.severe, _draw(id, Draw.SEVERE_TIME))
+			var death: int = p.death
+			var admitted: int = scene.get("admissions", {}).get(id, NONE)
+			if admitted > at and admitted < end:  # больница меняет только вероятность смерти (docs/medicine.md)
+				plan.append([admitted, "H"])
+				death = treated_death(death, scene.hospital_factor, admitted - at, end - at)
+			plan.append([end, "D" if _draw(id, Draw.DEATH) < death else "R"])
 	course[id] = plan
 	if without_latent:
 		_next_stage(id, t)
@@ -229,6 +235,12 @@ func _infect(id: int, t: int, group: int, source: int, without_latent: bool) -> 
 		if at <= now and now > 0:
 			violations.append("житель %d: переход раньше проверки" % id)
 		heap.push([plan[0][0], id, Kind.STAGE, 0])
+
+
+# Порог смерти при лечении: factor — доля риска в больнице в единицах 2⁻¹⁶, waited — секунд без койки из
+# total секунд тяжёлого периода.
+static func treated_death(death: int, factor: int, waited: int, total: int) -> int:
+	return (death * (factor + (65536 - factor) * waited / total)) >> 16
 
 
 func _next_stage(id: int, t: int) -> void:

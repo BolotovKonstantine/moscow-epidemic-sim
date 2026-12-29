@@ -18,7 +18,7 @@ namespace mesim {
 namespace {
 
 // Номера розыгрышей: у жителя одно обращение за партию.
-enum Draw : uint32_t { kSeek, kSeekDelay, kTest, kResultDelay };
+enum Draw : uint32_t { kSeek, kSeekDelay, kTest };  // за kTest — задержка результата, 4 и 5 — у больницы
 
 constexpr double kMaxDelayH = 8784.0;
 constexpr uint8_t kClinicFacility = 1;  // код clinic колонки kind таблицы facilities
@@ -101,7 +101,7 @@ Status check_medicine_settings(const MedicineSettings &s, const StayHomeSettings
 	if (s.isolation_days > 366) {
 		return bad("изоляция — до 366 суток");
 	}
-	return Status::success();
+	return s.has_hospitals ? check_hospital_settings(s.hospital) : Status::success();
 }
 
 Status clinics_from_city(const CityData &city, const RouteNetwork &net, std::vector<uint32_t> &buildings) {
@@ -137,9 +137,10 @@ bool MedicineSim::Event::operator>(const Event &o) const {
 
 // ---------- Подготовка ----------
 
-Status MedicineSim::init(MobilitySim &mobility, const DiseaseSim &disease, const IllnessTrips &trips, PresenceObserver &inner,
+Status MedicineSim::init(MobilitySim &mobility, DiseaseSim &disease, const IllnessTrips &trips, PresenceObserver &inner,
 		const MedicineSettings &settings, const StayHomeSettings &stay_home, uint64_t seed, const uint16_t *profile,
-		const uint32_t *home, const uint8_t *car, const std::vector<uint32_t> &clinics, const MedicineOptions &options) {
+		const uint32_t *home, const uint8_t *car, const std::vector<uint32_t> &clinics, const std::vector<HospitalSite> &hospitals,
+		const MedicineOptions &options) {
 	mobility_ = nullptr;
 	const Status st = check_medicine_settings(settings, stay_home);
 	if (!st.ok()) {
@@ -156,25 +157,26 @@ Status MedicineSim::init(MobilitySim &mobility, const DiseaseSim &disease, const
 	disease_ = &disease;
 	trips_ = &trips;
 	inner_ = &inner;
-	profile_ = profile;
 	home_ = home;
 	car_ = car;
 	options_ = options;
 	key_ = rng_stream_key(seed, RngStream::medicine);
-	behavior_key_ = rng_stream_key(seed, RngStream::behavior);
 	seek_ = thresholds(settings.seek_care);
-	isolate_ = thresholds(settings.isolation);
-	sensitivity_ = uint64_t(std::floor(settings.test_sensitivity * 4294967296.0));
+	test_.key = key_;
+	test_.behavior_key = rng_stream_key(seed, RngStream::behavior);
+	test_.sensitivity = uint64_t(std::floor(settings.test_sensitivity * 4294967296.0));
+	test_.isolate = thresholds(settings.isolation);
+	test_.isolation_s = settings.isolation_days * kSecondsPerDay;
+	test_.profile = profile;
 	for (size_t i = 0; i < seek_delay_.size(); ++i) {
 		seek_delay_[i] = seconds(settings.seek_delay_h[i]);
-		result_delay_[i] = seconds(settings.result_delay_h[i]);
+		test_.delay[i] = seconds(settings.result_delay_h[i]);
 	}
 	open_s_ = settings.clinic_open_h * 3600;
 	close_s_ = settings.clinic_close_h * 3600;
 	visit_s_ = settings.visit_min * kSecondsPerMinute;
 	early_s_ = settings.arrive_early_min * kSecondsPerMinute;
 	lead_s_ = settings.booking_lead_h * 3600;
-	isolation_s_ = settings.isolation_days * kSecondsPerDay;
 
 	std::vector<RoutePoint> points;
 	clinic_.clear();
@@ -220,6 +222,13 @@ Status MedicineSim::init(MobilitySim &mobility, const DiseaseSim &disease, const
 	plans_.clear();
 	log_.clear();
 	stats_ = MedicineStats();
+	hospital_.clear();
+	if (settings.has_hospitals) {
+		const Status ready = hospital_.init(mobility, disease, settings.hospital, hospitals, test_, home, options.log_all, options.watch);
+		if (!ready.ok()) {
+			return ready;
+		}
+	}
 	mobility_ = &mobility;
 	return Status::success();
 }
@@ -283,11 +292,6 @@ uint32_t MedicineSim::draw(uint32_t id, uint32_t n) const {
 	return philox4x32_10({ { id, n, 0, 0 } }, { { uint32_t(key_), uint32_t(key_ >> 32) } }).c[0];
 }
 
-size_t MedicineSim::profile_class(uint32_t id) const {
-	const ProfileCodes codes = decode_profile(profile_[id]);
-	return size_t(codes.behavior) * kSocioLevels + codes.socio;
-}
-
 // ---------- Расчёт на границе минуты ----------
 
 // Приёмы рабочего дня идут равномерно по часам работы, с точностью до минуты. Время раньше earliest
@@ -320,7 +324,7 @@ void MedicineSim::take_changes(uint32_t now) {
 	});
 	for (const StageRecord &s : changed_) {
 		if (s.to == Stage::Is) {
-			if (draw(s.id, kSeek) < seek_[profile_class(s.id)]) {
+			if (draw(s.id, kSeek) < seek_[test_.profile_class(s.id)]) {
 				const uint32_t t = s.time + quantile_duration(seek_delay_, draw(s.id, kSeekDelay));
 				push(std::max(now, boundary_after(t)), Step::book, t, add_record(s.id));
 			}
@@ -333,7 +337,6 @@ void MedicineSim::take_changes(uint32_t now) {
 			}
 		}
 	}
-	changed_.clear();
 }
 
 void MedicineSim::check_visit(uint32_t now, uint32_t index) {
@@ -355,13 +358,11 @@ void MedicineSim::check_visit(uint32_t now, uint32_t index) {
 	const Stage stage = disease_->stage(r.id);
 	note(now, r, CareEventKind::visit);
 	set_state(r, CareState::tested);
-	r.result = now + quantile_duration(result_delay_, draw(r.id, kResultDelay));
-	r.positive = (stage == Stage::Is || stage == Stage::V) && draw(r.id, kTest) < sensitivity_;
-	// Тот же розыгрыш, что у решения остаться дома при симптомах (#114).
-	if (r.positive && RngDraws(behavior_key_, r.id, 0, 0).next_u32() < isolate_[profile_class(r.id)]) {
-		r.isolated_until = r.result + isolation_s_;
-		++stats_.isolated;
-	}
+	const DiseaseTest::Result result = test_.take(r.id, now, stage == Stage::Is || stage == Stage::V, kTest);
+	r.result = result.time;
+	r.positive = result.positive;
+	r.isolated_until = result.isolated_until;
+	stats_.isolated += r.isolated_until != 0;
 	push(boundary_after(r.result), Step::result, r.result, index);
 }
 
@@ -490,6 +491,13 @@ Status MedicineSim::step(uint32_t now) {
 		}
 	}
 	stats_.max_waiting = std::max(stats_.max_waiting, counts_[size_t(CareState::booked)]);
+	if (st.ok()) {
+		st = hospital_.step(now, changed_, [this](uint32_t id) {
+			const CareRecord *r = record(id);
+			return r != nullptr && r->positive;
+		});
+	}
+	changed_.clear();
 	return st;
 }
 
@@ -503,7 +511,7 @@ Status MedicineSim::on_window(uint32_t begin, uint32_t end, const std::vector<co
 	}
 	const auto start = std::chrono::steady_clock::now();
 	for (const StageRecord &s : disease_->changes()) {
-		if (s.to == Stage::Is || s.from == Stage::Is) {
+		if (s.to == Stage::Is || s.from == Stage::Is || (hospital_.active() && (s.from == Stage::V || s.from == Stage::H))) {
 			changed_.push_back(s);
 		}
 	}
@@ -523,6 +531,9 @@ TripDecision MedicineSim::decide(uint32_t id, TripKind kind, uint32_t t) const {
 	const Stage stage = disease_->stage_at(id, t);  // внутри окна стадия могла смениться
 	if (stage != Stage::Is && stage != Stage::R) {
 		return d;
+	}
+	if (hospital_.active() && hospital_.isolated(id, t)) {
+		return TripDecision::skip;
 	}
 	const CareRecord *r = record(id);
 	if (r == nullptr) {
@@ -548,7 +559,7 @@ bool MedicineSim::conserved() const {
 	return counts == counts_ && records_.size() == stats_.seekers && event(CareEventKind::book) >= closed &&
 			event(CareEventKind::book) <= closed + event(CareEventKind::cancel) &&
 			event(CareEventKind::visit) == counts_[size_t(CareState::tested)] + counts_[size_t(CareState::done)] &&
-			counts_[size_t(CareState::done)] == event(CareEventKind::positive) + event(CareEventKind::negative);
+			counts_[size_t(CareState::done)] == event(CareEventKind::positive) + event(CareEventKind::negative) && hospital_.conserved();
 }
 
 std::vector<CareEvent> MedicineSim::log() const {
@@ -562,7 +573,7 @@ std::vector<CareEvent> MedicineSim::log() const {
 uint64_t MedicineSim::memory_bytes() const {
 	return records_.capacity() * sizeof(CareRecord) + (index_.capacity() + clinic_of_.capacity()) * sizeof(uint32_t) +
 			clinic_.capacity() * sizeof(Clinic) + events_.capacity() * sizeof(Event) + log_.capacity() * sizeof(CareEvent) +
-			plans_.size() * (sizeof(TripPair) + 4 * sizeof(void *)) + plans_.bucket_count() * sizeof(void *);
+			plans_.size() * (sizeof(TripPair) + 4 * sizeof(void *)) + plans_.bucket_count() * sizeof(void *) + hospital_.memory_bytes();
 }
 
 uint64_t MedicineSim::state_hash() const {
@@ -579,6 +590,9 @@ uint64_t MedicineSim::state_hash() const {
 	}
 	for (const Clinic &c : clinic_) {
 		add(uint64_t(c.day) << 32 | c.next);
+	}
+	if (hospital_.active()) {
+		add(hospital_.state_hash());
 	}
 	return h;
 }

@@ -39,12 +39,12 @@ godot --headless --path game --script ../tests/model/event_reference.gd -- --upd
 godot --headless --path game --script ../tests/model/disease_reference.gd     # эталон заражения и течения болезни (#111)
 godot --headless --path game --script ../tests/model/disease_reference.gd -- --update  # перезаписать expected.json сцены заражения
 godot --headless --path game --script ../tests/model/epidemic_reference.gd    # эталон заражения в поездках (#113), --update — как выше
-godot --headless --path game --script ../tests/model/medicine_reference.gd    # эталон обращения к врачу (#116), --update — как выше
+godot --headless --path game --script ../tests/model/medicine_reference.gd    # эталон обращения к врачу (#116) и больниц (#117), --update — как выше
 godot --path game                                                           # запустить приложение (карта)
 godot --path game -- --map-dir=/путь/к/участкам                             # другой каталог участков
 godot --path game -- --map-cache-mb=64                                      # другой лимит кеша участков
 godot --path game -- --session --session-store=../data/processed/session-store  # сразу запустить город (#45)
-godot --path game -- --session=res://scenarios/test_epidemic.json           # то же с болезнью (#115); на карте её ещё нет (#119)
+godot --path game -- --session=res://scenarios/test_epidemic.json           # то же с болезнью (#115), врачами и больницами (#116, #117)
 godot --headless --path game --export-debug "macOS" ../build/exports/macos/MoscowEpidemicSim.app
 godot --headless --path game --export-release "macOS" ../build/exports/macos-release/MoscowEpidemicSim.app
 benchmarks/map_view/run.sh                                                  # замер карты на release-экспорте (#17)

@@ -1,16 +1,22 @@
 extends SceneTree
 
-# Тест эталона обращения к врачу (#116), game/sim/disease/medicine_reference.gd: вместимость поликлиник не
+# Тест эталона обращения к врачу (#116) и больницы (#117), game/sim/disease/medicine_reference.gd: вместимость поликлиник не
 # превышена, очередь идёт по порядку записи и никого не теряет, на приёме житель действительно в
 # поликлинике, изолированный не выезжает, выход совпадает с expected.json сцен.
 # clinic_early — приёмы в первые часы сценария и короткая болезнь: запас на дорогу длиннее времени от начала,
 # часть жителей выздоравливает в дороге.
+# hospital_mini и hospital_early — коек меньше, чем тяжёлых: занято не больше коек, очередь по порядку, риск
+# смерти по доле времени без койки, в больнице не ездят и не заражаются; во второй болезнь короткая, больных
+# забирают с места, с приёма и после поездки, а часть до больницы не доезжает.
 # Обновить после осознанного изменения правил:
 # godot --headless --path game --script ../tests/model/medicine_reference.gd -- --update
 # Запуск: godot --headless --path game --script ../tests/model/medicine_reference.gd
 
 const Reference := preload("res://sim/disease/epidemic_reference.gd")
+const Medicine := preload("res://sim/disease/medicine_reference.gd")
+const Disease := preload("res://sim/disease/disease_reference.gd")
 const Mobility := preload("res://sim/mobility/mobility_reference.gd")
+const Philox := preload("res://sim/core/philox.gd")
 
 const SCENES := "../tests/scenarios"
 const DAY := 86400
@@ -19,7 +25,8 @@ var failures := 0
 
 
 func _initialize() -> void:
-	for scene in ["clinic_mini", "clinic_early"]:
+	_test_rules()
+	for scene in ["clinic_mini", "clinic_early", "hospital_mini", "hospital_early"]:
 		_test_scene(scene)
 	print("FAIL: %d" % failures if failures else "OK: все проверки эталона обращения к врачу пройдены")
 	quit(1 if failures else 0)
@@ -34,9 +41,13 @@ func _test_scene(scene: String) -> void:
 	else:
 		var out := Reference.run_scene(loaded)
 		check(out.violations.is_empty(), "нарушения: %s" % [out.violations])
-		_test_queue(loaded, out, ["book", "visit", "miss", "cancel", "positive"] + ([] if scene == "clinic_early" else ["negative"]))
+		var hospital := scene.begins_with("hospital")
+		_test_queue(loaded, out, [] if hospital else ["book", "visit", "miss", "cancel", "positive"]
+				+ ([] if scene == "clinic_early" else ["negative"]))
 		_test_visits(loaded, out)
-		if scene == "clinic_early":
+		if hospital:
+			_test_hospital(loaded, out, scene == "hospital_early")
+		elif scene == "clinic_early":
 			_test_early(loaded, out)
 		else:
 			_test_isolation(loaded, out)
@@ -126,9 +137,110 @@ func _test_isolation(loaded: Dictionary, out: Dictionary) -> void:
 	check(isolated >= 1 and held >= 1, "сцена: изоляция никого не удержала")
 
 
+# Пример «Одна койка, двое тяжёлых» из docs/medicine.md и делёж коек.
+func _test_rules() -> void:
+	var p := func(x: float) -> int: return int(floorf(x * 4294967296.0))
+	var k := 16384  # 0,25
+	for x in [[0, 0.1], [40, 0.22], [100, 0.4]]:
+		var got := Disease.treated_death(p.call(0.4), k, x[0] * 3600, 100 * 3600)
+		check(absf(got / 4294967296.0 - x[1]) < 1e-4, "риск после %d ч без койки: %f" % [x[0], got / 4294967296.0])
+	check(Medicine.share_beds(10, [1, 1, 2]) == [3, 2, 5], "койки: остаток — меньшему номеру при равенстве")
+	check(Medicine.share_beds(3, [0, 0]) == [2, 1], "койки: без площадей — поровну")
+	check(Medicine.share_beds(2, [5, 0, 5]) == [1, 0, 1] and Medicine.share_beds(0, [7]) == [0], "койки: нулевая площадь")
+
+
+func _test_hospital(loaded: Dictionary, out: Dictionary, early: bool) -> void:
+	var m: Dictionary = loaded.medicine
+	var kinds := {}
+	var bed := {}       # житель → [граница, больница]
+	var admitted := {}
+	var busy := []
+	busy.resize(m.beds.size())
+	busy.fill(0)
+	# Освобождение видно с границы минуты после исхода; на одной границе — раньше выдачи.
+	var steps := []
+	for x in out.hospital:
+		kinds[x[2]] = kinds.get(x[2], 0) + 1
+		match x[2]:
+			"bed":
+				bed[x[1]] = [x[0], x[3]]
+				steps.append([x[0], 1, x[3]])
+			"admit":
+				admitted[x[1]] = x[0]
+				check(bed[x[1]][1] == x[3] and x[0] >= bed[x[1]][0] + m.transfer_s, "поступление %s: не туда или рано" % [x])
+			"release", "discharge", "death":
+				steps.append([x[0] / 60 * 60 + 60, 0, x[3]])
+	print("журнал больницы: ", kinds, ", коек ", m.beds)
+	for kind in ["need", "bed", "admit", "positive", "negative", "discharge", "death"] + (["release", "unserved"] if early else []):
+		check(kinds.get(kind, 0) >= 1, "сцена: нет события %s" % kind)
+	steps.sort()
+	var full := false
+	for x in steps:
+		busy[x[2]] += 1 if x[1] == 1 else -1
+		check(busy[x[2]] >= 0 and busy[x[2]] <= m.beds[x[2]], "больница %d: занято %d из %d" % [x[2], busy[x[2]], m.beds[x[2]]])
+		full = full or busy == m.beds
+	check(full, "сцена: нехватки коек нет")
+
+	var severe := {}    # житель → [начало V, исход, стадия исхода]
+	for x in out.transitions:
+		if x[3] == "V":
+			severe[x[1]] = [x[0], -1, ""]
+		elif x[3] == "H":
+			check(admitted.get(x[1], -1) == x[0], "житель %d: переход в H не при поступлении" % x[1])
+		elif x[2] == "V" or x[2] == "H":
+			check(severe[x[1]][1] < 0, "житель %d: два исхода" % x[1])
+			severe[x[1]] = [severe[x[1]][0], x[0], x[3]]
+	# Койки достаются по порядку (время перехода в V, житель).
+	var order := bed.keys()
+	order.sort_custom(func(a, b): return [severe[a][0], a] < [severe[b][0], b])
+	for i in range(1, order.size()):
+		check(bed[order[i - 1]][0] <= bed[order[i]][0], "очередь: %d раньше %d" % [order[i], order[i - 1]])
+	var key := Philox.stream_key(loaded.scene.seed, Disease.STREAM_COURSE)
+	var saved := 0
+	for id in severe:
+		var v: Array = severe[id]
+		if v[1] < 0:
+			continue
+		var u: int = Philox.draw(key, id, Disease.Draw.DEATH, 0, 0)
+		var p: int = loaded.scene.persons[id].death
+		var waited: float = 1.0 if not admitted.has(id) else float(admitted[id] - v[0]) / (v[1] - v[0])
+		var limit: float = p * (m.factor / 65536.0 + (1.0 - m.factor / 65536.0) * waited)
+		if absf(u - limit) > 2.0 ** 18:  # ядро и эталон округляют долю до 2⁻¹⁶
+			check((v[2] == "D") == (u < limit), "житель %d: исход %s при риске %f" % [id, v[2], limit / 4294967296.0])
+		check(v[2] == "R" or u < p, "житель %d умер из-за больницы" % id)
+		saved += int(v[2] == "R" and u < p)
+	print("поступили %d из %d тяжёлых, койка спасла %d" % [admitted.size(), severe.size(), saved])
+	check(saved >= 1 and bed.keys().any(func(id): return bed[id][0] - severe[id][0] > 3600), "сцена: никто не ждал койку или не спасён")
+
+	var from := {}
+	var late := 0
+	for id in admitted:
+		var until: int = loaded.scene.duration_s
+		var where := Mobility.HOME
+		for x in loaded.moves:
+			if x[1] != id:
+				continue
+			if x[2] == "discharged":
+				until = x[0]
+			elif x[0] < admitted[id]:
+				where = x[3] if x[2] == "arrive" else where
+			elif x[2] != "hospital":
+				check(x[0] >= until, "житель %d в больнице, а движется: %s" % [id, x])
+		check((until < loaded.scene.duration_s) == (severe[id][1] >= 0 and severe[id][2] == "R" and severe[id][1] / 60 * 60 + 60 < loaded.scene.duration_s),
+				"житель %d: выписка не по исходу" % id)
+		check(loaded.scene.presences[id].all(func(p): return p[1] <= admitted[id] or p[0] >= until), "житель %d в группе и в больнице" % id)
+		from[where] = from.get(where, 0) + 1
+		late += int(admitted[id] > (bed[id][0] + m.transfer_s + 59) / 60 * 60)
+	print("забрали: ", from, ", ждали конца поездки: ", late)
+	if early:
+		check(from.has(Mobility.HOME) and from.has(Mobility.PLACE) and from.has(Mobility.VISIT) and late >= 1, "сцена: забрали не отовсюду")
+
+
 func _test_expected(dir: String, out: Dictionary) -> void:
 	var parts := []
-	for key in ["checkpoints", "departures", "infections", "medicine", "skipped", "transitions", "violations"]:
+	for key in ["checkpoints", "departures", "hospital", "infections", "medicine", "skipped", "transitions", "violations"]:
+		if not out.has(key):
+			continue
 		var lines: Array = out[key].map(func(item): return "    " + JSON.stringify(item, "", true))
 		parts.append("  \"%s\": [\n%s\n  ]" % [key, ",\n".join(lines)])
 	var text := "{\n%s\n}\n" % ",\n".join(parts)

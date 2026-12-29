@@ -29,7 +29,7 @@ class MinuteWheel;
 class WorkerPool;
 
 // Где житель: ровно одно значение в каждый момент.
-enum class Whereabouts : uint8_t { home, place, outside, visit, walk, car, wait, ride, back, count };
+enum class Whereabouts : uint8_t { home, place, outside, visit, walk, car, wait, ride, back, hospital, count };
 constexpr int kWhereabouts = static_cast<int>(Whereabouts::count);
 // Имена как в эталоне; back — «return» (возвращение после отмены).
 const char *whereabouts_name(Whereabouts w);
@@ -109,6 +109,14 @@ struct Errand {
 	TripPlan there, back;
 };
 
+// Житель поступает в больницу (#117) или выписан домой. В больнице он не ездит и ни в какую группу
+// присутствия не входит; назначенный выезд пропадает, после выписки — обычное расписание.
+struct HospitalMove {
+	uint32_t id = 0;
+	uint32_t building = 0;  // только при поступлении
+	bool admitted = true;
+};
+
 // Жители для движения. Концы — коды сети (здания, затем внешние входы). plan_index — первая из двух
 // записей (туда, обратно) в plans или kRouteNone, если регулярных поездок нет. Указатели не владеют
 // данными и должны жить, пока жив MobilitySim.
@@ -141,11 +149,11 @@ private:
 	uint32_t horizon_;
 };
 
-enum class LogEvent : uint8_t { depart, queue, board, alight, arrive, cancel, returned, reroute };
+enum class LogEvent : uint8_t { depart, queue, board, alight, arrive, cancel, returned, reroute, hospital, discharged };
 
 // Запись журнала: depart — (вид поездки TripMode, TripKind); queue и cancel — (маршрут, позиция);
 // board и alight — (сутки рейса, номер, вагон); arrive — (Whereabouts); reroute — (вид нового пути
-// TripMode, начальная и конечная остановки транспортом, у пешего 0, 0).
+// TripMode, начальная и конечная остановки транспортом, у пешего 0, 0); hospital — (здание).
 struct LogRecord {
 	uint32_t time = 0;
 	uint32_t id = 0;
@@ -164,7 +172,7 @@ struct RunInfo {
 	uint32_t day = 0, number = 0, route = 0, depart = 0;
 };
 
-// Место жителя для снимка: home/place/visit — здание; outside — номер входа; wait — маршрут,
+// Место жителя для снимка: home/place/visit/hospital — здание; outside — номер входа; wait — маршрут,
 // позиция, время предела; ride — сутки, номер рейса, вагон; walk/car/return — время конца участка.
 struct Location {
 	Whereabouts where = Whereabouts::home;
@@ -349,6 +357,13 @@ public:
 	bool at_errand(uint32_t id) const {
 		return loc_[id] == uint8_t(Whereabouts::visit) && kind(id) == TripKind::clinic_back;
 	}
+	// Между окнами движения: перемещения исполнятся в момент now() началом следующего окна. Забрать можно
+	// только того, кто стоит дома, на месте или на посещении (can_admit).
+	Status move_hospital(const std::vector<HospitalMove> &moves);
+	bool can_admit(uint32_t id) const {
+		const Whereabouts w = Whereabouts(loc_[id]);
+		return w == Whereabouts::home || w == Whereabouts::place || w == Whereabouts::visit;
+	}
 	const TripPlanner &planner() const { return *planner_; }
 	// Спланировать разовые поездки между окнами потоками и буферами движения; пути — в общий кеш.
 	Status plan_trips(const std::vector<TripRequest> &requests, TripPlan *out);
@@ -470,6 +485,7 @@ private:
 	std::vector<ActiveErrand> errands_;
 	// Выезды по расписанию, уступившие место разовым: записи минуты, которые колесо ещё отдаст.
 	std::map<uint32_t, std::vector<uint32_t>> replaced_;
+	std::vector<HospitalMove> moves_;  // исполнит следующее окно
 
 	// Жители (SoA).
 	Buffer<uint8_t> loc_;       // Whereabouts
@@ -480,7 +496,7 @@ private:
 	// now − moved_ (пройденный путь без ожидания). Время прихода в очередь не хранится: в очереди
 	// событие жителя — предел ожидания, приход = его время − max_wait.
 	Buffer<uint32_t> moved_;
-	// wait — позиция очереди; ride — слот рейса; посещение — здание; после предела ожидания (новый
+	// wait — позиция очереди; ride — слот рейса; посещение и больница — здание; после предела ожидания (новый
 	// путь или возвращение) — позиция очереди, где ждал (начало участка для положения в снимке).
 	Buffer<uint32_t> ref_;
 	Buffer<uint32_t> next_;     // время следующего события или kNoEvent
@@ -526,6 +542,7 @@ private:
 	size_t errand_index(uint32_t id) const;
 	const Errand &errand(uint32_t id) const;
 	void finish_errand(uint32_t id);
+	void run_hospital_moves();
 	void drop_replaced(uint32_t minute, std::vector<uint32_t> &due);
 	void after(Lane &lane, uint32_t id, uint32_t secs);
 	void walk(Lane &lane, uint32_t id, uint32_t secs, uint8_t leg);

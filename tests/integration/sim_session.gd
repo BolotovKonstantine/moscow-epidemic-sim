@@ -65,12 +65,14 @@ func wait_state(session: RefCounted, states: Array, limit := WAIT_MSEC) -> bool:
 
 
 ## Дождаться игрового времени (run_until) и снимка на нём.
-func reach(session: RefCounted, time: int) -> Dictionary:
+# with_disease — ждать снимка по новому запросу: на том же времени прежний ещё опубликован.
+func reach(session: RefCounted, time: int, with_disease := false) -> Dictionary:
 	session.run_until(time)
 	var started := Time.get_ticks_msec()
 	while Time.get_ticks_msec() - started < WAIT_MSEC:
 		var snap: Dictionary = session.get_snapshot(true)
-		if session.get_status().time == time and snap.get("time", -1) == time and session.get_status().run_until == -1:
+		if session.get_status().time == time and snap.get("time", -1) == time and session.get_status().run_until == -1 \
+				and (snap.disease_shown or not with_disease):
 			return snap
 		OS.delay_msec(2)
 	check(false, "не дошли до времени %d: %s" % [time, session.get_status()])
@@ -126,10 +128,10 @@ func _test_disease() -> void:
 	check(s.start(fixture, text, store).ok and wait_state(s, ["ready"]), "сценарий болезни: %s" % s.get_status())
 	var snap := reach(s, 0)
 	check(snap.has_disease and not snap.disease_shown, "без запроса снимок болезнь не показывает")
-	for key in ["stages", "infections", "patient_zero", "patient_position", "patient_stages", "patient_infected", "care", "detected", "patient_care"]:
+	for key in ["stages", "infections", "patient_zero", "patient_position", "patient_stages", "patient_infected", "care", "detected", "patient_care", "beds", "patient_beds"]:
 		check(not snap.has(key), "без запроса в снимке нет %s" % key)
 	s.request_snapshot(PackedInt32Array(), 0, PackedInt32Array(), false, true)
-	snap = reach(s, 0)
+	snap = reach(s, 0, true)
 	check(snap.disease_shown and snap.stages.E == 1 and snap.stages.S == snap.persons - 1, "один нулевой пациент: %s" % snap.stages)
 	var zero: int = snap.patient_zero
 	s.request_snapshot(PackedInt32Array(), 0, PackedInt32Array([zero]), true, true)
@@ -141,7 +143,9 @@ func _test_disease() -> void:
 	check(snap.selected.size() == 1 and snap.selected[0].disease.stage == snap.patient_stages[-1].stage, "стадия нулевого пациента")
 	check(snap.patient_stages[0].stage == "E" and snap.patient_stages.size() >= 3, "его переходы: %s" % [snap.patient_stages])
 	check(snap.selected[0].journal_pinned and not snap.selected[0].journal.is_empty(), "журнал нулевого пациента")
-	check(snap.care.done >= snap.detected and snap.has("patient_care"), "обращения к врачу: %s" % snap.care)
+	check(snap.care.done + snap.stages.H + snap.stages.R + snap.stages.D >= snap.detected and snap.has("patient_care"), "обращения к врачу: %s" % snap.care)
+	check(snap.beds.total == snap.persons * 2 / 1000 and snap.beds.busy <= snap.beds.total and snap.has("patient_beds"), "койки: %s" % snap.beds)
+	check(snap.counts.hospital >= snap.stages.H and snap.beds.busy >= snap.stages.H, "в больнице: %s, койки %s" % [snap.counts, snap.beds])
 	for x in snap.patient_infected:
 		check(x.id != zero and snap.infections[x.kind] > 0, "запись о заражении: %s" % x)
 	print("OK: болезнь: нулевой пациент %d, стадии %s, заразил %d" % [zero, snap.stages, snap.patient_infected.size()])

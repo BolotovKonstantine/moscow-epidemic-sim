@@ -49,8 +49,14 @@ const CARE_EVENTS := {
 	"book": "запись к врачу", "no_path": "до поликлиники нет пути", "miss": "не успел на приём, новая запись", "visit": "был на приёме, сдал анализ",
 	"cancel": "запись отменена: болезнь изменилась", "negative": "анализ отрицательный", "positive": "анализ положительный, выявлен",
 }
+const BED_EVENTS := {
+	"need": "нужна койка: болезнь стала тяжёлой", "bed": "выделена койка", "admit": "поступил в больницу",
+	"negative": "анализ в больнице отрицательный", "positive": "анализ в больнице положительный, выявлен",
+	"release": "болезнь закончилась до поступления", "unserved": "болезнь закончилась, койки не досталось",
+	"discharge": "выписан домой", "death": "умер в больнице",
+}
 const CHAIN_SHOWN := 8         # звеньев цепочки заражения в карточке
-const ARRIVED := {"home": "дома", "place": "на месте занятий", "outside": "вне региона", "visit": "на посещении"}
+const ARRIVED := {"home": "дома", "place": "на месте занятий", "outside": "вне региона", "visit": "на посещении", "hospital": "в больнице"}
 const AGE_GROUPS := [[0, 5], [6, 17], [18, 29], [30, 44], [45, 59], [60, 74], [75, 200]]   # docs/model.md
 # Флаги назначения места (PlaceFlag ядра).
 const PLACE_FLAGS := {1: "назначено сверх вместимости", 2: "мест этого вида в регионе нет", 4: "до мест вида нет пути"}
@@ -217,6 +223,11 @@ static func _disease(p: Dictionary, snap: Dictionary, clock: Callable) -> Packed
 			for event: Dictionary in snap.get("patient_care", []):
 				lines.append("  • %s · %s%s" % [clock.call(int(event.time)), CARE_EVENTS.get(event.event, UNKNOWN),
 					" на %s" % clock.call(int(event.slot)) if int(event.slot) >= 0 else ""])
+	if d.has("bed"):
+		lines.append_array(_bed(d.bed, int(snap.get("time", 0)), clock))
+		if int(p.id) == zero:
+			for event: Dictionary in snap.get("patient_beds", []):
+				lines.append("  • %s · %s" % [clock.call(int(event.time)), BED_EVENTS.get(event.event, UNKNOWN)])
 	if int(p.id) == zero:
 		var infected: Array = snap.get("patient_infected", [])
 		lines.append("  заразил: %d · %s" % [infected.size(), _model("по выбору модели")])
@@ -249,6 +260,30 @@ static func _care(c: Dictionary, now: int, clock: Callable) -> PackedStringArray
 		lines.append("  пропущено приёмов: %d" % int(c.missed))
 	if c.state == "done" and now < int(c.isolated_until):
 		lines.append("  в изоляции до %s" % clock.call(int(c.isolated_until)))
+	return lines
+
+
+## Больница (#117): очередь на койку, перевозка, лечение. Нехватка коек болезнь не останавливает.
+static func _bed(b: Dictionary, now: int, clock: Callable) -> PackedStringArray:
+	var head := ""
+	match b.state:
+		"waiting":
+			head = "ждёт койку с %s" % clock.call(int(b.need))
+		"assigned":
+			head = "койка выделена %s, в пути" % clock.call(int(b.assigned))
+		"admitted":
+			head = "лежит с %s" % clock.call(int(b.admitted))
+		"closed":
+			if int(b.admitted) >= 0:
+				head = "лежал с %s до %s" % [clock.call(int(b.admitted)), clock.call(int(b.closed))]
+			else:
+				head = "не доехал до конца болезни" if int(b.assigned) >= 0 else "койки не досталось"
+	var where := " · здание %s · %s" % [_ref(b.hospital_ref), _estimated("ближайшая со свободной койкой")] if int(b.assigned) >= 0 else ""
+	var lines := PackedStringArray(["  [b]Больница[/b]: %s%s" % [head, where]])
+	if int(b.result) >= 0 and now > int(b.result):
+		lines.append("  анализ при поступлении: %s, %s" % ["положительный, выявлен" if b.positive else "отрицательный", clock.call(int(b.result))])
+	if now >= int(b.result) and now < int(b.isolated_until):
+		lines.append("  в изоляции до %s" % clock.call(int(b.isolated_until)))
 	return lines
 
 
@@ -301,6 +336,8 @@ static func _where(p: Dictionary, clock: Callable) -> String:
 			return "Едет: %s · рейс суток %d №%d, вагон %d · у остановки %s" % [route, int(p.a) + 1, int(p.b), int(p.c) + 1, loc]
 		"return":
 			return "Возвращается после отмены к началу поездки · до %s" % clock.call(int(p.a))
+		"hospital":
+			return "В больнице · здание " + loc
 	return UNKNOWN
 
 
@@ -375,11 +412,15 @@ static func _record(r: Dictionary, routes: Dictionary, clock: Callable) -> Strin
 		"alight":
 			text = "высадка: рейс суток %d №%d" % [int(r.a) + 1, int(r.b)]
 		"arrive":
-			text = "прибытие: %s" % ARRIVED.get(SimSessionClient.WHEREABOUTS[clampi(int(r.a), 0, 8)], "")
+			text = "прибытие: %s" % ARRIVED.get(SimSessionClient.WHEREABOUTS[clampi(int(r.a), 0, SimSessionClient.WHEREABOUTS.size() - 1)], "")
 		"cancel":
 			text = "отмена после предела ожидания: %s" % route.call(int(r.a))
 		"returned":
 			text = "вернулся в начало поездки"
+		"hospital":
+			text = "забрали в больницу"
+		"discharged":
+			text = "выписан из больницы домой"
 		"reroute":
 			text = "новый путь: %s" % TRIP_MODES.get(["none", "walk", "car", "transit"][clampi(int(r.a), 0, 3)], "")
 		_:

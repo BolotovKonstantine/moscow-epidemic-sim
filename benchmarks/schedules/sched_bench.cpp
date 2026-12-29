@@ -95,6 +95,8 @@ int main(int argc, char **argv) {
 	const double ill_share = with_disease ? std::strtod(argv[8], nullptr) : 0.0;
 	// Приёмов в рабочий день на 1000 прикреплённых: больше нуля — с обращением к врачу (#116).
 	const double clinic_visits = argc > 9 ? std::strtod(argv[9], nullptr) : 0.0;
+	// Коек на 1000 жителей (#117); больше 0 — половина больных становится тяжёлой в первые двое суток.
+	const double beds = argc > 10 ? std::strtod(argv[10], nullptr) : 0.0;
 	std::setvbuf(stdout, nullptr, _IOLBF, 0);
 	const uint64_t session_seed = seed + 6;  // места, расписания и рейсы (разные потоки RNG)
 	std::printf("{\n  \"core\": \"%s\", \"seed\": %llu, \"session_seed\": %llu, \"threads\": %u, \"days\": %u, "
@@ -313,6 +315,13 @@ int main(int argc, char **argv) {
 			settings.infectiousness[int(stage)] = 1.0;
 		}
 		settings.health.assign(kHealthLevels, { 1.0, 0.5, 0.1, 0.1 });
+		if (beds > 0.0) {
+			for (int i = 0; i < kDurationQuantiles; ++i) {
+				settings.durations_h[int(CourseDuration::to_severe)][size_t(i)] = 1.0 + 3.0 * i;
+				settings.durations_h[int(CourseDuration::severe)][size_t(i)] = 6.0 + 6.0 * i;
+			}
+			settings.health.assign(kHealthLevels, { 1.0, 0.8, 0.5, 0.3 });
+		}
 		DiseaseParams params;
 		TransmissionOptions transmission_options;
 		transmission_options.rate_per_h = { { 0.02, 0.03, 0.1, 0.1 } };
@@ -355,9 +364,15 @@ int main(int argc, char **argv) {
 			m.clinic_visits_per_1000 = clinic_visits;
 			std::vector<uint32_t> clinics;
 			st = clinics_from_city(city, net, clinics);
+			std::vector<HospitalSite> hospitals;
+			if (st.ok() && beds > 0.0) {
+				m.has_hospitals = true;
+				m.hospital = { beds, 2.0, 0.3 };
+				st = hospitals_from_city(city, net, hospitals);
+			}
 			if (st.ok()) {
 				st = medicine.init(sim, disease, illness_trips, transmission, m, StayHomeSettings(), session_seed,
-						population.profile.data(), population.home.data(), trips.car.data(), clinics, MedicineOptions());
+						population.profile.data(), population.home.data(), trips.car.data(), clinics, hospitals, MedicineOptions());
 			}
 			if (!st.ok()) {
 				return fail(st);
@@ -370,6 +385,7 @@ int main(int argc, char **argv) {
 	}
 	TransmissionStats prev_ill = transmission.stats();
 	MedicineStats prev_care = medicine.stats();
+	HospitalStats prev_beds;
 	SimClock clock;
 	st = clock.init(ClockConfig(), 0);
 	if (!st.ok()) {
@@ -470,6 +486,17 @@ int main(int argc, char **argv) {
 				}
 				std::printf("}");
 				prev_care = c;
+				if (beds > 0.0) {
+					const HospitalSim &hospital = medicine.hospital();
+					const HospitalStats &b = hospital.stats();
+					std::printf(", \"hospital\": {\"beds\": %llu, \"busy\": %llu, \"waiting\": %llu", (unsigned long long)hospital.total_beds(),
+							(unsigned long long)hospital.busy_beds(), (unsigned long long)hospital.waiting());
+					for (size_t k = 0; k < b.events.size(); ++k) {
+						std::printf(", \"%s\": %llu", hospital_event_name(HospitalEventKind(k)), (unsigned long long)(b.events[k] - prev_beds.events[k]));
+					}
+					std::printf("}");
+					prev_beds = b;
+				}
 				conserved = conserved && medicine.conserved();
 			}
 			conserved = conserved && disease.conserved();

@@ -68,7 +68,7 @@ void test_parse() {
 	CHECK(code(scenario_text("", "\"id\": \"x\", \"hash\": \"y\"")) == StatusCode::format_error);
 	CHECK(code(scenario_text("", "\"id\": \"\"")) == StatusCode::format_error);
 	CHECK(code("{\"format\": \"other\", \"schema_version\": 1}") == StatusCode::format_error);
-	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 4}") == StatusCode::version_mismatch);
+	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 5}") == StatusCode::version_mismatch);
 	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 1, \"package\": {\"id\": \"x\"}, \"seed\": -1, \"days\": 1}") ==
 			StatusCode::format_error);
 	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 1, \"package\": {\"id\": \"x\"}, \"seed\": 1, \"days\": 0}") ==
@@ -419,13 +419,23 @@ void test_parse_disease(const std::string &scenarios) {
 	CHECK(sc.has_medicine && m.seek_care.behavior[0] == 0.4 && m.seek_care.resources[1] == 0.9 && m.isolation.behavior[2] == 0.95);
 	CHECK(m.seek_delay_h[10] == 120.0 && m.result_delay_h[0] == 6.0 && m.clinic_visits_per_1000 == 3.0 && m.isolation_days == 7);
 	CHECK(m.clinic_open_h == 8 && m.clinic_close_h == 20 && m.visit_min == 30 && m.arrive_early_min == 15 && m.booking_lead_h == 2);
+	CHECK(m.has_hospitals && m.hospital.beds_per_1000 == 2.0 && m.hospital.transfer_h == 2.0 && m.hospital.death_factor == 0.4);
+	// Без трёх полей больницы нет: сценарии версии 3 читаются по-прежнему.
+	std::string old = epidemic_text(scenarios, "\"schema_version\": 4", "\"schema_version\": 3");
+	const size_t cut = old.find(",\n    \"beds_per_1000\""), cut_end = old.find("0.4", old.find("hospital_death_factor")) + 3;
+	CHECK(cut != std::string::npos && parse_scenario(old.erase(cut, cut_end - cut), sc).ok() && sc.has_medicine && !sc.medicine.has_hospitals);
 	// Каждая порча — отказ с путём поля.
 	struct Case {
 		const char *from, *to, *field;
 	};
 	const Case cases[] = {
-		{ "\"schema_version\": 3", "\"schema_version\": 1", "disease" },
-		{ "\"schema_version\": 3", "\"schema_version\": 2", "medicine" },
+		{ "\"schema_version\": 4", "\"schema_version\": 1", "disease" },
+		{ "\"schema_version\": 4", "\"schema_version\": 2", "medicine" },
+		{ "\"schema_version\": 4", "\"schema_version\": 3", "beds_per_1000" },
+		{ "\"beds_per_1000\": 2", "\"beds_per_1000\": -2", "medicine.beds_per_1000" },
+		{ "\"beds_per_1000\": 2,", "", "medicine.beds_per_1000" },
+		{ "\"transfer_h\": 2", "\"transfer_h\": 200", "medicine.transfer_h" },
+		{ "\"hospital_death_factor\": 0.4", "\"hospital_death_factor\": 1.4", "medicine.hospital_death_factor" },
 		{ "\"clinic_visits_per_1000\": 3", "\"clinic_visits_per_1000\": -1", "medicine.clinic_visits_per_1000" },
 		{ "\"clinic_hours\": [8, 20]", "\"clinic_hours\": [20, 8]", "часы приёма" },
 		{ "\"clinic_hours\": [8, 20]", "\"clinic_hours\": [8]", "medicine.clinic_hours" },
@@ -725,6 +735,77 @@ void test_medicine(const std::string &fixture, const std::string &tmp, const std
 			result.time / 3600.0);
 }
 
+// Один тяжёлый пациент и больница (#117): журналы, место на карте, карточка и исход сходятся.
+void test_hospital(const std::string &fixture, const std::string &tmp, const std::string &scenarios) {
+	ScenarioConfig sc;
+	CHECK(parse_scenario(epidemic_text(scenarios, "\"moscow-2021\"", "\"synthetic-mini-city\""), sc).ok());
+	sc.days = 20;
+	sc.disease.contact_rate_per_h.fill(0.0);
+	sc.disease.patient.without_latent = true;
+	for (DiseaseSettings::Health &h : sc.disease.settings.health) {
+		h.p_symptomatic = h.p_severe = h.p_death = 1.0;
+	}
+	sc.disease.settings.durations_h[int(CourseDuration::severe)].fill(72.0);
+	sc.medicine.seek_care.behavior.fill(0.0);
+	sc.medicine.test_sensitivity = 1.0;
+	sc.medicine.hospital = { 1.0, 0.5, 0.0 };  // одна койка; в больнице не умирают
+	sc.disease.stay_home.behavior.fill(0.0);
+	SessionOptions opt;
+	opt.store_dir = tmp + "/store";
+	Session a;
+	const Status st = a.create(fixture, sc, opt);
+	CHECK(st.ok());
+	if (!st.ok()) {
+		std::fprintf(stderr, "%s\n", st.message.c_str());
+		return;
+	}
+	const uint32_t zero = a.patient_zero();
+	SnapshotRequest r;
+	r.selected = { zero };
+	r.with_disease = true;
+	Snapshot snap;
+	bool seen = false, right = true;
+	for (uint32_t t = 3600; t <= 20 * kDay; t += 3600) {
+		CHECK(a.advance_to(t).ok());
+		a.fill_snapshot(r, snap);
+		const SelectedPerson &p = snap.selected[0];
+		if (p.location.where != Whereabouts::hospital) {
+			continue;
+		}
+		seen = true;
+		right = right && snap.counts[int(Whereabouts::hospital)] == 1 && snap.stages[int(Stage::H)] + snap.stages[int(Stage::R)] == 1 && snap.beds == 1;
+		right = right && !p.trip.current && p.trip.mode == TripMode::none && p.location_ref == p.hospital_ref && !p.hospital_ref.empty();
+		right = right && (p.bed.state != BedState::admitted || snap.beds_busy == 1);
+	}
+	CHECK(seen && right && a.conserved() && a.violation_count() == 0);
+	const SelectedPerson &p = snap.selected[0];
+	CHECK(snap.has_hospitals && snap.detected == 1 && !p.has_care && p.has_bed && p.bed.positive && p.stage == uint8_t(Stage::R));
+	CHECK(snap.beds_busy == 0 && snap.beds_waiting == 0 && p.bed.closed == p.bed.need + 72 * 3600);
+	std::vector<HospitalEventKind> kinds;
+	for (const HospitalEvent &e : snap.patient_beds) {
+		kinds.push_back(e.kind);
+	}
+	const std::vector<HospitalEventKind> want = { HospitalEventKind::need, HospitalEventKind::bed, HospitalEventKind::admit,
+		HospitalEventKind::positive, HospitalEventKind::discharge };
+	CHECK(kinds == want);
+	uint32_t in = kNoEvent, out = kNoEvent;
+	bool after = false;
+	for (const LogRecord &e : p.journal) {
+		in = e.event == LogEvent::hospital ? e.time : in;
+		out = e.event == LogEvent::discharged ? e.time : out;
+		after = after || (out != kNoEvent && e.event == LogEvent::depart);
+		CHECK(in == kNoEvent || out != kNoEvent || e.event == LogEvent::hospital);
+	}
+	CHECK(in == p.bed.admitted && out == (p.bed.closed / 60 + 1) * 60 && after);
+	bool stages = false;
+	for (const StageRecord &s : p.stages) {
+		stages = stages || (s.from == Stage::V && s.to == Stage::H && s.time == in);
+	}
+	CHECK(stages && p.stages.back().from == Stage::H && p.stages.back().to == Stage::R);
+	std::printf("больница: житель %u тяжело заболел на %.1f ч, поступил на %.1f ч, выписан на %.1f ч\n", zero, p.bed.need / 3600.0,
+			in / 3600.0, out / 3600.0);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -739,6 +820,7 @@ int main(int argc, char **argv) {
 	test_parse_disease(argv[3]);
 	test_disease(argv[1], argv[2], argv[3]);
 	test_medicine(argv[1], argv[2], argv[3]);
+	test_hospital(argv[1], argv[2], argv[3]);
 	std::printf("session_tests: %d checks, %d failures\n", g_checks, g_failures);
 	return g_failures == 0 ? 0 : 1;
 }

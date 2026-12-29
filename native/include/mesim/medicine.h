@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "mesim/disease.h"
+#include "mesim/hospital.h"
 #include "mesim/illness_trips.h"
 #include "mesim/mobility.h"
 #include "mesim/population.h"
@@ -17,8 +18,8 @@
 // поликлинику, ждёт приёма в общей очереди, едет на него обычной поездкой, сдаёт анализ и при
 // положительном результате выявлен и может изолироваться. Запись, выявление и изоляция — отдельные
 // флаги, не стадии. Решения принимаются между окнами на границах минут по порядку (время, ID), поэтому
-// от числа потоков не зависят. На сцене tests/scenarios/clinic_mini совпадает с эталоном
-// game/sim/disease/medicine_reference.gd.
+// от числа потоков не зависят. Больница (#117, hospital.h) решает после врачей той же границы. На сценах
+// tests/scenarios/clinic_* и hospital_* совпадает с эталоном game/sim/disease/medicine_reference.gd.
 
 namespace mesim {
 
@@ -37,6 +38,8 @@ struct MedicineSettings {
 	double test_sensitivity = 1.0;
 	uint32_t isolation_days = 7;
 	StayHomeSettings isolation;      // не меньше stay_home болезни по каждому множителю
+	bool has_hospitals = false;      // без больниц тяжёлым никто не помогает
+	HospitalSettings hospital;
 };
 
 Status check_medicine_settings(const MedicineSettings &settings, const StayHomeSettings &stay_home);
@@ -99,10 +102,11 @@ class MedicineSim : public PresenceObserver, public TripGate {
 public:
 	// inner — расчёт заражения: получает окна движения раньше медицины и ведёт болезнь. disease — с
 	// keep_changes. trips — решения больных о поездках (#114). Все живут, пока жив этот объект;
-	// profile (номер профиля жителя) и home нужны всё время.
-	Status init(MobilitySim &mobility, const DiseaseSim &disease, const IllnessTrips &trips, PresenceObserver &inner,
+	// profile (номер профиля жителя) и home нужны всё время. hospitals — если больницы есть в settings.
+	Status init(MobilitySim &mobility, DiseaseSim &disease, const IllnessTrips &trips, PresenceObserver &inner,
 			const MedicineSettings &settings, const StayHomeSettings &stay_home, uint64_t seed, const uint16_t *profile,
-			const uint32_t *home, const uint8_t *car, const std::vector<uint32_t> &clinics, const MedicineOptions &options);
+			const uint32_t *home, const uint8_t *car, const std::vector<uint32_t> &clinics, const std::vector<HospitalSite> &hospitals,
+			const MedicineOptions &options);
 
 	Status on_window(uint32_t begin, uint32_t end, const std::vector<const std::vector<PresenceEvent> *> &events) override;
 	// К решению по болезни: в день приёма и в изоляции из дома не ездят на работу и посещения.
@@ -117,6 +121,11 @@ public:
 	const std::array<uint64_t, kCareStates> &counts() const { return counts_; }
 	bool conserved() const;  // счётчики сходятся с записями, никто из обратившихся не потерян
 	const MedicineStats &stats() const { return stats_; }
+	const HospitalSim &hospital() const { return hospital_; }
+	// Выявленные: положительный результат получен после приёма или в больнице.
+	uint64_t detected() const {
+		return stats_.events[size_t(CareEventKind::positive)] + hospital_.stats().events[size_t(HospitalEventKind::positive)];
+	}
 	std::vector<CareEvent> log() const;  // по (время, житель, вид)
 	uint64_t memory_bytes() const;
 	uint64_t state_hash() const;
@@ -142,15 +151,15 @@ private:
 	const DiseaseSim *disease_ = nullptr;
 	const IllnessTrips *trips_ = nullptr;
 	PresenceObserver *inner_ = nullptr;
-	const uint16_t *profile_ = nullptr;
 	const uint32_t *home_ = nullptr;
 	const uint8_t *car_ = nullptr;
 	MedicineOptions options_;
-	uint64_t key_ = 0, behavior_key_ = 0;
-	std::array<uint64_t, size_t(kBehaviorLevels) * kSocioLevels> seek_{}, isolate_{};
-	uint64_t sensitivity_ = 0;
-	std::array<uint32_t, kDurationQuantiles> seek_delay_{}, result_delay_{};
-	uint32_t open_s_ = 0, close_s_ = 0, visit_s_ = 0, early_s_ = 0, lead_s_ = 0, isolation_s_ = 0;
+	uint64_t key_ = 0;
+	std::array<uint64_t, size_t(kBehaviorLevels) * kSocioLevels> seek_{};
+	std::array<uint32_t, kDurationQuantiles> seek_delay_{};
+	DiseaseTest test_;
+	HospitalSim hospital_;
+	uint32_t open_s_ = 0, close_s_ = 0, visit_s_ = 0, early_s_ = 0, lead_s_ = 0;
 	std::vector<Clinic> clinic_;
 	std::vector<uint32_t> clinic_of_;  // здание → ближайшая поликлиника; без жителей — kRouteNone
 	std::vector<CareRecord> records_;
@@ -172,7 +181,6 @@ private:
 	void note(uint32_t time, const CareRecord &r, CareEventKind kind, uint32_t slot = kNoEvent);
 	uint32_t next_visit(Clinic &clinic, uint32_t earliest) const;
 	uint32_t draw(uint32_t id, uint32_t n) const;
-	size_t profile_class(uint32_t id) const;
 	void take_changes(uint32_t now);
 	void check_visit(uint32_t now, uint32_t index);
 	Status book(uint32_t now, const std::vector<Event> &batch);

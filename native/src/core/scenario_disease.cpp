@@ -24,13 +24,16 @@ public:
 	}
 
 	// Объект ровно с этими полями.
-	bool object(const json::Value &v, const std::string &where, std::initializer_list<const char *> keys) {
+	// optional — поля, которых может не быть; если есть одно, нужны все.
+	bool object(const json::Value &v, const std::string &where, std::initializer_list<const char *> keys,
+			std::initializer_list<const char *> optional = {}) {
 		if (!v.is_object()) {
 			fail(where + " — объект");
 			return false;
 		}
 		for (const auto &member : v.members) {
-			if (std::find(keys.begin(), keys.end(), member.first) == keys.end()) {
+			if (std::find(keys.begin(), keys.end(), member.first) == keys.end() &&
+					std::find(optional.begin(), optional.end(), member.first) == optional.end()) {
 				fail("неизвестное поле " + where + " «" + member.first + "»");
 				return false;
 			}
@@ -38,6 +41,13 @@ public:
 		for (const char *key : keys) {
 			if (v.get(key) == nullptr) {
 				fail("нет поля " + where + "." + key);
+				return false;
+			}
+		}
+		const bool any = std::any_of(optional.begin(), optional.end(), [&v](const char *key) { return v.get(key) != nullptr; });
+		for (const char *key : optional) {
+			if (any && v.get(key) == nullptr) {
+				fail("нет поля " + where + "." + key + " (нужно вместе с соседними)");
 				return false;
 			}
 		}
@@ -214,7 +224,8 @@ Status parse_medicine(const json::Value &v, const StayHomeSettings &stay_home, M
 	MedicineSettings m;
 	if (!r.object(v, "medicine", { "value_kind", "seek_care", "seek_delay_h", "clinic_visits_per_1000", "clinic_hours", "visit_min",
 										 "arrive_early_min", "booking_lead_h", "test_sensitivity", "result_delay_h", "isolation_days",
-										 "isolation" })) {
+										 "isolation" },
+				{ "beds_per_1000", "transfer_h", "hospital_death_factor" })) {
 		return r.status();
 	}
 	const json::Value &kind = *v.get("value_kind");
@@ -238,6 +249,12 @@ Status parse_medicine(const json::Value &v, const StayHomeSettings &stay_home, M
 	m.booking_lead_h = r.whole(*v.get("booking_lead_h"), "medicine.booking_lead_h", 0, 168);
 	m.test_sensitivity = r.number(*v.get("test_sensitivity"), "medicine.test_sensitivity", 0.0, 1.0);
 	m.isolation_days = r.whole(*v.get("isolation_days"), "medicine.isolation_days", 0, 366);
+	m.has_hospitals = v.get("beds_per_1000") != nullptr;
+	if (m.has_hospitals) {
+		m.hospital.beds_per_1000 = r.number(*v.get("beds_per_1000"), "medicine.beds_per_1000", 0.0, 1000.0);
+		m.hospital.transfer_h = r.number(*v.get("transfer_h"), "medicine.transfer_h", 0.0, 168.0);
+		m.hospital.death_factor = r.number(*v.get("hospital_death_factor"), "medicine.hospital_death_factor", 0.0, 1.0);
+	}
 	if (!r.ok()) {
 		return r.status();
 	}
