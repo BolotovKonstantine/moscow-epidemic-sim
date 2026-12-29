@@ -6,7 +6,7 @@
   "seed": 20261013,
   "start_weekday": 0,
   "interval_s": 300,
-  "days": 28,
+  "days": 84,
   "disease": {
     "value_kind": "game_setting",
     "patient_zero": {"stage": "E", "draw": {"age": [25, 60], "regular_trips": true}},
