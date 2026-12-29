@@ -370,6 +370,8 @@ int main(int argc, char **argv) {
 				m.hospital = { beds, 2.0, 0.3 };
 				st = hospitals_from_city(city, net, hospitals);
 			}
+			m.has_reports = true;  // отчёты мэру (#118)
+			m.report_delay_h = 24.0;
 			if (st.ok()) {
 				st = medicine.init(sim, disease, illness_trips, transmission, m, StayHomeSettings(), session_seed,
 						population.profile.data(), population.home.data(), trips.car.data(), clinics, hospitals, MedicineOptions());
@@ -497,6 +499,8 @@ int main(int argc, char **argv) {
 					std::printf("}");
 					prev_beds = b;
 				}
+				std::printf(", \"reported\": {\"cases\": %llu, \"deaths\": %llu}", (unsigned long long)medicine.reports().cases(),
+						(unsigned long long)medicine.reports().deaths());
 				conserved = conserved && medicine.conserved();
 			}
 			conserved = conserved && disease.conserved();
