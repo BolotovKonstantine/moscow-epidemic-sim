@@ -897,6 +897,116 @@ void test_hospital(const std::string &fixture, const std::string &tmp, const std
 			in / 3600.0, out / 3600.0);
 }
 
+// Сквозная проверка этапа 4 (#122): вспышка с врачами, больницами и отчётами от одного пациента. Интервалы
+// 5, 10 и 15 минут и снимки с болезнью ничего не меняют; каждый выявленный прослеживается от отчёта до
+// нулевого пациента, а отчёт равен положительным результатам, пришедшим не позже чем за задержку.
+void test_outbreak(const std::string &fixture, const std::string &tmp, const std::string &scenarios) {
+	constexpr int kDays = 28;
+	SessionOptions opt;
+	opt.store_dir = tmp + "/store";
+	Session s[3];
+	ScenarioConfig sc;
+	CHECK(parse_scenario(epidemic_text(scenarios, "\"moscow-2021\"", "\"synthetic-mini-city\""), sc).ok());
+	sc.days = kDays;
+	for (double &x : sc.disease.contact_rate_per_h) {
+		x *= 4.0;  // мини-город мал: иначе вспышка гаснет
+	}
+	const uint32_t intervals[3] = { 300, 600, 900 };
+	for (int i = 0; i < 3; ++i) {
+		sc.clock.interval_s = intervals[i];
+		const Status st = s[i].create(fixture, sc, opt);
+		CHECK(st.ok());
+		if (!st.ok()) {
+			std::fprintf(stderr, "%s\n", st.message.c_str());
+			return;
+		}
+	}
+	const uint32_t n = uint32_t(s[0].persons());
+	SnapshotRequest shown;  // точки всего города и болезнь — только у первой сессии
+	shown.with_disease = true;
+	shown.max_points = kSnapshotPointLimit;
+	Snapshot snap;
+	s[0].fill_snapshot(shown, snap);
+	for (uint32_t y = 0; y < snap.tile_ny; ++y) {
+		for (uint32_t x = 0; x < snap.tile_nx; ++x) {
+			shown.tiles.push_back(snap.tile_x0 + int32_t(x));
+			shown.tiles.push_back(snap.tile_y0 + int32_t(y));
+		}
+	}
+	bool same = true, conserved = true;
+	for (int64_t t = 6 * 3600; t <= kDays * kDay; t += 6 * 3600) {
+		uint64_t hash[3];
+		for (int i = 0; i < 3; ++i) {
+			CHECK(s[i].advance_to(t).ok());
+			conserved = conserved && s[i].conserved() && s[i].violation_count() == 0;
+			hash[i] = s[i].state_hash();
+		}
+		same = same && hash[1] == hash[0] && hash[2] == hash[0];
+		s[0].fill_snapshot(shown, snap);
+		uint64_t total = 0;
+		for (uint64_t x : snap.stages) {
+			total += x;
+		}
+		conserved = conserved && total == n && s[0].state_hash() == hash[0];
+	}
+	CHECK(same);
+	CHECK(conserved);
+
+	const uint32_t now = uint32_t(s[0].now());
+	const uint32_t delay = uint32_t(sc.medicine.report_delay_h * 3600.0);
+	uint64_t infected = 0, detected = 0, reported = 0, dead_detected = 0;
+	bool traced = true, allowed = true, after_symptoms = true;
+	for (uint32_t id = 0; id < n; ++id) {
+		InfectionRecord r;
+		const bool ill = s[0].transmission().origin(id, r);
+		traced = traced && ill == (s[0].disease().stage(id) != Stage::S);
+		const CareRecord *care = s[0].medicine().record(id);
+		const BedRecord *bed = s[0].medicine().hospital().record(id);
+		if (!ill) {
+			traced = traced && care == nullptr && bed == nullptr;
+			continue;
+		}
+		++infected;
+		// Цепочка источников: времена убывают, конец — нулевой пациент, единственный без источника.
+		InfectionRecord link = r;
+		uint32_t length = 0;
+		while (link.source != kNoSource && length < n) {
+			InfectionRecord up;
+			traced = traced && s[0].transmission().origin(link.source, up) && up.time < link.time;
+			link = up;
+			++length;
+		}
+		traced = traced && link.id == s[0].patient_zero() && length < n;
+		const std::vector<StageRecord> course = s[0].disease().course(id, r.time, false);
+		uint32_t symptoms = kNoEvent;
+		for (size_t k = 0; k < course.size(); ++k) {
+			const Stage from = k == 0 ? Stage::S : course[k - 1].to;
+			allowed = allowed && stage_transition_allowed(from, course[k].to) && (k == 0 || course[k].time > course[k - 1].time);
+			symptoms = course[k].to == Stage::Is ? course[k].time : symptoms;
+		}
+		uint32_t result = kNoEvent;
+		if (care != nullptr && care->positive && care->state == CareState::done) {
+			result = care->result;
+		} else if (bed != nullptr && bed->positive && bed->result < now) {
+			result = bed->result;
+		}
+		if (result != kNoEvent) {
+			++detected;
+			after_symptoms = after_symptoms && symptoms != kNoEvent && symptoms < result;
+			reported += result + delay <= now;
+			dead_detected += s[0].disease().stage(id) == Stage::D;
+		}
+	}
+	CHECK(traced);
+	CHECK(allowed);
+	CHECK(after_symptoms);
+	CHECK(infected > 100 && detected > 10 && detected == snap.detected);
+	CHECK(snap.has_reports && snap.report_cases == reported && reported <= detected && snap.report_deaths <= dead_detected);
+	std::printf("вспышка за %d суток: заражены %llu, выявлены %llu, в отчёте %llu, умерли среди выявленных %llu\n", kDays,
+			(unsigned long long)infected, (unsigned long long)detected, (unsigned long long)reported,
+			(unsigned long long)dead_detected);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -912,6 +1022,7 @@ int main(int argc, char **argv) {
 	test_disease(argv[1], argv[2], argv[3]);
 	test_medicine(argv[1], argv[2], argv[3]);
 	test_hospital(argv[1], argv[2], argv[3]);
+	test_outbreak(argv[1], argv[2], argv[3]);
 	std::printf("session_tests: %d checks, %d failures\n", g_checks, g_failures);
 	return g_failures == 0 ? 0 : 1;
 }
