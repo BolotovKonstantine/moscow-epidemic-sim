@@ -435,7 +435,7 @@ void Session::State::fill_disease(uint32_t id, SelectedPerson &p) const {
 	if (p.infection.place.route < net.route_count()) {
 		p.infection_mode = net.route_mode[p.infection.place.route];
 	}
-	p.stages = disease.course(id, p.infection.time, id == patient && scenario.disease.patient.without_latent);
+	p.stages = disease.course(id, p.infection.time, p.infection.source == kNoSource && scenario.disease.patient.without_latent);
 	if (const CareRecord *care = medicine.record(id)) {
 		p.has_care = true;
 		p.care = *care;

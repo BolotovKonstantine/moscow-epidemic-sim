@@ -177,7 +177,7 @@ int main(int argc, char **argv) {
 		if (care != nullptr && care->positive && care->state == CareState::done) {
 			o.detected = std::min(o.detected, care->result);
 			++detected;
-		} else if (bed != nullptr && bed->positive && bed->result <= uint32_t(session.now())) {
+		} else if (bed != nullptr && bed->positive && bed->result < uint32_t(session.now())) {
 			o.detected = std::min(o.detected, bed->result);
 			++detected;
 		}

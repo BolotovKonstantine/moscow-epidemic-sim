@@ -642,6 +642,22 @@ void test_disease(const std::string &fixture, const std::string &tmp, const std:
 	CHECK(e.advance_to(kDay).ok() && e.state_hash() != hashes[0] && e.conserved() && e.violation_count() == 0);
 	series.disease_seed = sc.seed;
 	CHECK(e.create(fixture, sc, series, &stored).ok() && e.patient_zero() == zero);
+	// Без латентного периода все пациенты начинают с Ip, и восстановленное течение это учитывает.
+	ScenarioConfig ready = sc;
+	ready.disease.patient.without_latent = true;
+	CHECK(e.create(fixture, ready, series).ok() && e.disease().counts()[int(Stage::Ip)] == 5);
+	SnapshotRequest patients;
+	patients.with_disease = true;
+	for (uint32_t id = 0; id < e.persons(); ++id) {
+		if (e.disease().stage(id) == Stage::Ip) {
+			patients.selected.push_back(id);
+		}
+	}
+	e.fill_snapshot(patients, snap);
+	CHECK(snap.selected.size() == 5);
+	for (const SelectedPerson &p : snap.selected) {
+		CHECK(!p.stages.empty() && p.stages.back().to == Stage::Ip);
+	}
 	series.patients = 0;
 	CHECK(!e.create(fixture, sc, series).ok());
 	// Единственный подходящий житель: один пациент возможен, двое — нет. Возраст, который встречается один
