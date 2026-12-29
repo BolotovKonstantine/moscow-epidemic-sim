@@ -1,0 +1,257 @@
+// Серия вспышек на полном регионе (#120): в одном прогоне N нулевых пациентов, каждый со своей вспышкой.
+// Источник каждого заражения известен, поэтому заражённые раскладываются по вспышкам, а пока больных
+// намного меньше жителей, вспышки почти не мешают друг другу. Город (жители, места, рейсы) — по seed
+// сценария, болезнь — по своему seed.
+// Выводит JSON: заражения по суткам и время удвоения, долю затухших, размер вспышек, вклад семьи, работы,
+// учёбы, посещений и транспорта, число заражённых одним больным, время до первого выявленного.
+// Запуск: mesim_outbreak_bench <пакет> <сценарий.json> <хранилище> <потоки> <суток> <пациентов> <seed болезни>
+//         [частоты контактов 1/ч: семья,коллектив,посещение,рейс]
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+#include "mesim/session.h"
+#include "mesim/version.h"
+
+using namespace mesim;
+
+namespace {
+
+constexpr uint32_t kDay = 86400;
+enum Context { kHousehold, kWork, kStudy, kVisit, kRide, kContexts };
+const char *const kContextNames[kContexts] = { "household", "work", "study", "visit", "ride" };
+
+double seconds_since(std::chrono::steady_clock::time_point start) {
+	return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+
+int fail(const Status &s) {
+	std::fprintf(stderr, "ошибка %s: %s\n", status_code_name(s.code), s.message.c_str());
+	return 1;
+}
+
+Context context_of(const Session &session, const InfectionRecord &r) {
+	switch (r.place.kind) {
+		case PresenceKind::household: return kHousehold;
+		case PresenceKind::visit: return kVisit;
+		case PresenceKind::ride: return kRide;
+		default: return session.person_role(r.id) == Role::worker ? kWork : kStudy;
+	}
+}
+
+template <typename T>
+void print_quantiles(const char *name, std::vector<T> v) {
+	std::sort(v.begin(), v.end());
+	auto at = [&](double q) { return v.empty() ? 0.0 : double(v[size_t(q * double(v.size() - 1) + 0.5)]); };
+	std::printf("  \"%s\": {\"n\": %zu, \"p10\": %.1f, \"median\": %.1f, \"p90\": %.1f, \"max\": %.1f},\n", name, v.size(), at(0.1),
+			at(0.5), at(0.9), at(1.0));
+}
+
+struct Outbreak {
+	uint32_t infected = 0;  // без нулевого пациента
+	uint32_t active = 0;    // ещё болеют или в латентном периоде
+	uint32_t detected = kNoEvent;  // секунда первого положительного результата
+};
+
+} // namespace
+
+int main(int argc, char **argv) {
+	if (argc < 8) {
+		std::fprintf(stderr, "использование: mesim_outbreak_bench <пакет> <сценарий.json> <хранилище> <потоки> <суток> "
+							 "<пациентов> <seed болезни> [семья,коллектив,посещение,рейс]\n");
+		return 2;
+	}
+	std::setvbuf(stdout, nullptr, _IOLBF, 0);
+	ScenarioConfig scenario;
+	Status st = read_scenario(argv[2], scenario);
+	if (!st.ok()) {
+		return fail(st);
+	}
+	if (!scenario.has_disease) {
+		std::fprintf(stderr, "в сценарии нет болезни\n");
+		return 2;
+	}
+	SessionOptions options;
+	options.store_dir = argv[3];
+	options.threads = unsigned(std::strtoul(argv[4], nullptr, 10));
+	const uint32_t days = uint32_t(std::strtoul(argv[5], nullptr, 10));
+	scenario.days = days;
+	options.patients = uint32_t(std::strtoul(argv[6], nullptr, 10));
+	options.own_disease_seed = true;
+	options.disease_seed = std::strtoull(argv[7], nullptr, 10);
+	auto &rate = scenario.disease.contact_rate_per_h;
+	if (argc > 8 && std::sscanf(argv[8], "%lf,%lf,%lf,%lf", &rate[0], &rate[1], &rate[2], &rate[3]) != 4) {
+		std::fprintf(stderr, "частоты контактов: четыре числа через запятую\n");
+		return 2;
+	}
+	Session session;
+	SessionReport report;
+	auto t0 = std::chrono::steady_clock::now();
+	st = session.create(argv[1], scenario, options, &report);
+	if (!st.ok()) {
+		return fail(st);
+	}
+	std::printf("{\n  \"core\": \"%s\", \"package\": \"%s\", \"scenario\": \"%s\", \"city_seed\": %llu, \"disease_seed\": %llu,\n",
+			core_version_string(), session.package_context().c_str(), argv[2], (unsigned long long)scenario.seed,
+			(unsigned long long)options.disease_seed);
+	std::printf("  \"persons\": %llu, \"patients\": %u, \"days\": %u, \"threads\": %u, \"prepare_s\": %.1f, \"plans_from_store\": %s,\n",
+			(unsigned long long)session.persons(), options.patients, days, options.threads, seconds_since(t0),
+			report.plans_from_store ? "true" : "false");
+	std::printf("  \"contact_rate_per_h\": [%g, %g, %g, %g],\n", rate[0], rate[1], rate[2], rate[3]);
+
+	t0 = std::chrono::steady_clock::now();
+	for (uint32_t d = 1; d <= days; ++d) {
+		const auto day_start = std::chrono::steady_clock::now();
+		st = session.advance_to(int64_t(d) * kDay);
+		if (!st.ok()) {
+			return fail(st);
+		}
+		std::fprintf(stderr, "сутки %u: %.1f с, заражены %llu\n", d, seconds_since(day_start),
+				(unsigned long long)(session.persons() - session.disease().counts()[int(Stage::S)]));
+	}
+	const double run_s = seconds_since(t0);
+
+	// Заражённые по времени: источник всегда записан раньше того, кого он заразил, или в ту же секунду.
+	const TransmissionSim &transmission = session.transmission();
+	const DiseaseSim &disease = session.disease();
+	const uint32_t n = uint32_t(session.persons());
+	constexpr uint32_t kNone = 0xFFFFFFFFu;
+	std::vector<InfectionRecord> records;
+	std::vector<uint32_t> outbreak(n, kNone), infected_by(n, 0);
+	for (uint32_t id = 0; id < n; ++id) {
+		InfectionRecord r;
+		if (disease.stage(id) != Stage::S && transmission.origin(id, r)) {
+			records.push_back(r);
+		}
+	}
+	std::sort(records.begin(), records.end(), [](const InfectionRecord &a, const InfectionRecord &b) {
+		return a.time != b.time ? a.time < b.time : a.id < b.id;
+	});
+	std::vector<Outbreak> outbreaks;
+	std::vector<std::array<uint64_t, kContexts>> daily(days);
+	std::array<uint64_t, kContexts> by_context{};
+	std::vector<double> generation_days;
+	std::vector<uint32_t> infected_at(n, 0);
+	uint64_t unknown_source = 0, detected = 0;
+	for (const InfectionRecord &r : records) {
+		infected_at[r.id] = r.time;
+		if (r.source == kNoSource) {
+			outbreak[r.id] = uint32_t(outbreaks.size());
+			outbreaks.emplace_back();
+		}
+	}
+	for (const InfectionRecord &r : records) {
+		if (r.source == kNoSource) {
+			continue;
+		}
+		const Context c = context_of(session, r);
+		++by_context[c];
+		++daily[std::min(r.time / kDay, days - 1)][c];
+		++infected_by[r.source];
+		generation_days.push_back(double(r.time - infected_at[r.source]) / kDay);
+		outbreak[r.id] = outbreak[r.source];
+		unknown_source += outbreak[r.id] == kNone;
+		if (outbreak[r.id] != kNone) {
+			++outbreaks[outbreak[r.id]].infected;
+		}
+	}
+	for (const InfectionRecord &r : records) {
+		if (outbreak[r.id] == kNone) {
+			continue;
+		}
+		Outbreak &o = outbreaks[outbreak[r.id]];
+		const Stage s = disease.stage(r.id);
+		o.active += s != Stage::R && s != Stage::D;
+		if (!scenario.has_medicine) {
+			continue;
+		}
+		// Только пришедшие результаты: исход анализа записан заранее. Анализ делают и в поликлинике, и в больнице.
+		const CareRecord *care = session.medicine().record(r.id);
+		const BedRecord *bed = session.medicine().hospital().record(r.id);
+		if (care != nullptr && care->positive && care->state == CareState::done) {
+			o.detected = std::min(o.detected, care->result);
+			++detected;
+		} else if (bed != nullptr && bed->positive && bed->result < uint32_t(session.now())) {
+			o.detected = std::min(o.detected, bed->result);
+			++detected;
+		}
+	}
+
+	std::printf("  \"new_infections\": [");
+	std::vector<uint64_t> total(days, 0);
+	for (uint32_t d = 0; d < days; ++d) {
+		for (uint64_t x : daily[d]) {
+			total[d] += x;
+		}
+		std::printf("%s%llu", d ? ", " : "", (unsigned long long)total[d]);
+	}
+	std::printf("],\n");
+	// Удвоение — по отношению заражений последней недели к предыдущей: недельный ритм сокращается.
+	if (days >= 14) {
+		double last = 0.0, before = 0.0;
+		for (uint32_t d = 0; d < 7; ++d) {
+			last += double(total[days - 1 - d]);
+			before += double(total[days - 8 - d]);
+		}
+		const double growth = before > 0.0 ? last / before : 0.0;
+		std::printf("  \"weekly_growth\": %.3f, \"doubling_days\": ", growth);
+		if (growth > 1.0) {
+			std::printf("%.2f,\n", 7.0 * std::log(2.0) / std::log(growth));
+		} else {
+			std::printf("null,\n");
+		}
+	}
+	const double infections = double(records.size() - outbreaks.size());
+	std::printf("  \"infections\": %.0f, \"by_context\": {", infections);
+	for (int c = 0; c < kContexts; ++c) {
+		std::printf("%s\"%s\": %.3f", c ? ", " : "", kContextNames[c], infections > 0 ? double(by_context[c]) / infections : 0.0);
+	}
+	std::printf("},\n");
+	// Сколько заразил один больной: только заражённые, чьё течение (кроме тяжёлого) уже закончилось бы.
+	constexpr uint32_t kCourse = 21 * kDay;
+	uint64_t sources = 0, caused = 0, none = 0;
+	for (const InfectionRecord &r : records) {
+		if (uint64_t(r.time) + kCourse <= uint64_t(days) * kDay) {
+			++sources;
+			caused += infected_by[r.id];
+			none += infected_by[r.id] == 0;
+		}
+	}
+	std::printf("  \"infected_by_one\": {\"sources\": %llu, \"mean\": %.3f, \"none_share\": %.3f},\n", (unsigned long long)sources,
+			sources ? double(caused) / double(sources) : 0.0, sources ? double(none) / double(sources) : 0.0);
+	print_quantiles("generation_days", generation_days);
+	std::vector<uint32_t> sizes;
+	std::vector<double> detected_day;
+	uint64_t extinct = 0, first_none = 0;
+	for (const Outbreak &o : outbreaks) {
+		extinct += o.active == 0;
+		first_none += o.infected == 0;
+		if (o.active != 0) {
+			sizes.push_back(o.infected);
+		}
+		if (o.detected != kNoEvent) {
+			detected_day.push_back(double(o.detected) / kDay);
+		}
+	}
+	const double count = double(std::max<size_t>(outbreaks.size(), 1));
+	std::printf("  \"outbreaks\": %zu, \"extinct_share\": %.3f, \"nobody_infected_share\": %.3f, \"detected_share\": %.3f,\n",
+			outbreaks.size(), double(extinct) / count, double(first_none) / count, double(detected_day.size()) / count);
+	print_quantiles("alive_outbreak_infected", sizes);
+	print_quantiles("first_detected_day", detected_day);
+	const auto &stages = disease.counts();
+	std::printf("  \"severe_now\": %llu, \"in_hospital_now\": %llu, \"dead\": %llu,\n", (unsigned long long)stages[int(Stage::V)],
+			(unsigned long long)stages[int(Stage::H)], (unsigned long long)stages[int(Stage::D)]);
+	const bool detected_match = !scenario.has_medicine || detected == session.medicine().detected();
+	std::printf("  \"detected\": %llu, \"detected_match\": %s,\n", (unsigned long long)detected, detected_match ? "true" : "false");
+	const bool ok = session.conserved() && session.violation_count() == 0 && unknown_source == 0 && detected_match;
+	std::printf("  \"run_s\": %.1f, \"day_s\": %.2f, \"conserved\": %s, \"violations\": %llu, \"unknown_source\": %llu, \"state_hash\": \"%016llx\"\n}\n",
+			run_s, run_s / days, session.conserved() ? "true" : "false", (unsigned long long)session.violation_count(),
+			(unsigned long long)unknown_source, (unsigned long long)session.state_hash());
+	return ok ? 0 : 1;
+}

@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <set>
 
 #include "json.h"
 #include "mesim/assignment.h"
@@ -253,6 +254,8 @@ struct Session::State {
 	std::vector<uint32_t> clinics;  // здания поликлиник пакета, если медицина есть в сценарии
 	std::vector<HospitalSite> hospitals;
 	uint32_t patient = kNoSource;
+	std::vector<uint32_t> more_patients;  // остальные нулевые пациенты серии (SessionOptions::patients)
+	uint64_t disease_seed = 0;  // seed сценария или SessionOptions::disease_seed
 	// Журнал нулевого пациента идёт с начала; без with_disease он выглядит как у обычного выбранного:
 	// с границы его команды.
 	bool patient_in_scenario = false;  // он есть и в journal_ids
@@ -325,7 +328,7 @@ struct Session::State {
 																					: kRouteNone;
 	}
 	void build_grid();
-	Status choose_patient();
+	Status choose_patient(uint32_t patients);
 	Status start_disease();
 	Status start_medicine();
 	bool has_medicine() const { return scenario.has_disease && scenario.has_medicine; }
@@ -368,13 +371,17 @@ void Session::State::build_grid() {
 	fill(net.stop_pos, stop_xy, stop_tile);
 }
 
-// Нулевой пациент: ID сценария или один розыгрыш среди подходящих по возрасту и поездкам.
-Status Session::State::choose_patient() {
+// Нулевой пациент: ID сценария или один розыгрыш среди подходящих по возрасту и поездкам; остальные
+// пациенты серии — следующие розыгрыши без повторов.
+Status Session::State::choose_patient(uint32_t patients) {
 	const PatientZero &p = scenario.disease.patient;
 	const uint32_t n = uint32_t(population.persons());
 	if (p.by_id) {
 		if (p.id >= n) {
 			return scenario_error("disease.patient_zero.id: нет жителя " + std::to_string(p.id) + " (жителей " + std::to_string(n) + ")");
+		}
+		if (patients != 1) {
+			return scenario_error("disease.patient_zero.id: несколько пациентов возможны только при draw");
 		}
 		patient = p.id;
 		return Status::success();
@@ -390,13 +397,30 @@ Status Session::State::choose_patient() {
 	if (count == 0) {
 		return scenario_error("disease.patient_zero.draw: подходящих жителей нет");
 	}
-	RngDraws draws(rng_stream_key(scenario.seed, RngStream::patient_zero), 0, 0, 0);
-	uint32_t left = uint32_t(draws.below(count));
-	for (uint32_t id = 0; id < n; ++id) {
-		if (fits(id) && left-- == 0) {
-			patient = id;
-			break;
+	if (patients == 0 || (patients > 1 && patients > count / 2)) {
+		return scenario_error("нулевых пациентов: от 1 до половины подходящих жителей (" + std::to_string(count) + ")");
+	}
+	RngDraws draws(rng_stream_key(disease_seed, RngStream::patient_zero), 0, 0, 0);
+	const uint32_t first = uint32_t(draws.below(count));
+	std::set<uint32_t> chosen = { first };  // номера среди подходящих
+	while (chosen.size() < patients) {
+		chosen.insert(uint32_t(draws.below(count)));
+	}
+	uint32_t index = 0;
+	auto next = chosen.begin();
+	for (uint32_t id = 0; id < n && next != chosen.end(); ++id) {
+		if (!fits(id)) {
+			continue;
 		}
+		if (index == *next) {
+			if (index == first) {
+				patient = id;
+			} else {
+				more_patients.push_back(id);
+			}
+			++next;
+		}
+		++index;
 	}
 	return Status::success();
 }
@@ -411,7 +435,7 @@ void Session::State::fill_disease(uint32_t id, SelectedPerson &p) const {
 	if (p.infection.place.route < net.route_count()) {
 		p.infection_mode = net.route_mode[p.infection.place.route];
 	}
-	p.stages = disease.course(id, p.infection.time, id == patient && scenario.disease.patient.without_latent);
+	p.stages = disease.course(id, p.infection.time, p.infection.source == kNoSource && scenario.disease.patient.without_latent);
 	if (const CareRecord *care = medicine.record(id)) {
 		p.has_care = true;
 		p.care = *care;
@@ -450,16 +474,19 @@ Status Session::State::start_disease() {
 		DiseaseOptions options;
 		options.keep_changes = true;
 		options.pool = &sim.workers();
-		st = disease.init(params, scenario.seed, health.data(), n, options);
+		st = disease.init(params, disease_seed, health.data(), n, options);
 	}
 	if (st.ok()) {
-		st = illness.init(disease, d.stay_home, scenario.seed, population.profile.data(), n);
+		st = illness.init(disease, d.stay_home, disease_seed, population.profile.data(), n);
 	}
 	if (st.ok()) {
-		st = transmission.init(sim, disease, params, scenario.seed, sim.workers(), transmission_options);
+		st = transmission.init(sim, disease, params, disease_seed, sim.workers(), transmission_options);
 	}
 	if (st.ok()) {
 		st = transmission.infect(patient, d.patient.without_latent);
+	}
+	for (size_t i = 0; i < more_patients.size() && st.ok(); ++i) {
+		st = transmission.infect(more_patients[i], d.patient.without_latent);
 	}
 	if (st.ok()) {
 		sim.set_presence_observer(&transmission);
@@ -472,7 +499,7 @@ Status Session::State::start_medicine() {
 	MedicineOptions options;
 	options.start_weekday = scenario.clock.start_weekday;
 	options.watch = patient;
-	const Status st = medicine.init(sim, disease, illness, transmission, scenario.medicine, scenario.disease.stay_home, scenario.seed,
+	const Status st = medicine.init(sim, disease, illness, transmission, scenario.medicine, scenario.disease.stay_home, disease_seed,
 			population.profile.data(), population.home.data(), trips.car.data(), clinics, hospitals, options);
 	if (st.ok()) {
 		sim.set_presence_observer(&medicine);
@@ -501,6 +528,7 @@ Status Session::create(const std::string &package_dir, const ScenarioConfig &sce
 		return Status::error(StatusCode::limit_exceeded, "Сессия: не хватило памяти");
 	}
 	s->scenario = scenario;
+	s->disease_seed = options.own_disease_seed ? options.disease_seed : scenario.seed;
 	s->threads = worker_threads(options.threads);
 	SessionStage current = SessionStage::idle;
 	auto t0 = std::chrono::steady_clock::now();
@@ -753,7 +781,7 @@ Status Session::create(const std::string &package_dir, const ScenarioConfig &sce
 	mo.journal_ids = scenario.journal_ids;
 	mo.journal_limit = uint32_t(kMaxJournalIds);
 	if (scenario.has_disease) {
-		st = s->choose_patient();
+		st = s->choose_patient(options.patients);
 		if (!st.ok()) {
 			return fail(st);
 		}
@@ -872,6 +900,15 @@ const MobilitySim &Session::mobility() const {
 const DiseaseSim &Session::disease() const {
 	static const DiseaseSim empty;
 	return s_ ? s_->disease : empty;
+}
+
+const TransmissionSim &Session::transmission() const {
+	static const TransmissionSim empty;
+	return s_ ? s_->transmission : empty;
+}
+
+Role Session::person_role(uint32_t id) const {
+	return Role(s_->population.role[id]);
 }
 
 const MedicineSim &Session::medicine() const {

@@ -76,6 +76,13 @@ struct SessionOptions {
 	uint32_t reroute_window_s = 300;
 	const std::atomic<bool> *cancel = nullptr;  // поднятый флаг прерывает подготовку с кодом cancelled
 	std::atomic<uint8_t> *stage = nullptr;      // сюда пишется текущий SessionStage
+	// Серии вспышек (#120): болезнь, медицина и нулевой пациент — по своему seed, а жители, места и рейсы —
+	// по seed сценария, поэтому планы поездок берутся из хранилища.
+	bool own_disease_seed = false;
+	uint64_t disease_seed = 0;
+	// Нулевых пациентов по тому же правилу розыгрыша: в большом городе их вспышки почти не встречаются, и
+	// один прогон даёт столько независимых вспышек. patient_zero() — первый, тот же, что при одном.
+	uint32_t patients = 1;
 };
 
 struct SessionReport {
@@ -258,6 +265,8 @@ public:
 	const MobilitySim &mobility() const;
 	const DiseaseSim &disease() const;  // без болезни в сценарии — пустой
 	const MedicineSim &medicine() const;  // без медицины в сценарии — пустой
+	const TransmissionSim &transmission() const;  // без болезни в сценарии — пустой
+	Role person_role(uint32_t id) const;
 	uint32_t patient_zero() const;      // kNoSource — болезни нет
 	uint64_t memory_bytes() const;
 	SessionMemory memory_parts() const;

@@ -6,6 +6,7 @@
 // Аргументы: каталог tests/fixtures/sim_mini, временный каталог и game/scenarios.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -623,6 +624,71 @@ void test_disease(const std::string &fixture, const std::string &tmp, const std:
 	check_origins(a, zero);
 	std::printf("болезнь: нулевой пациент %u, заражений %llu, из них им %zu\n", zero, (unsigned long long)infections,
 			snap.patient_infected.size() - 1);
+
+	// Серия вспышек (#120): своя болезнь на том же городе. Тот же seed, что у сценария, ничего не меняет,
+	// другой меняет болезнь, а места и планы по-прежнему берутся из хранилища; первый пациент из
+	// нескольких — тот же, что единственный.
+	SessionOptions series = opt;
+	series.own_disease_seed = true;
+	series.disease_seed = sc.seed;
+	SessionReport stored;
+	Session e;
+	CHECK(e.create(fixture, sc, series, &stored).ok() && stored.places_from_store && stored.plans_from_store);
+	CHECK(e.patient_zero() == zero && e.advance_to(kDay).ok() && e.state_hash() == hashes[0]);
+	series.disease_seed = sc.seed + 1;
+	series.patients = 5;
+	CHECK(e.create(fixture, sc, series, &stored).ok() && stored.places_from_store && stored.plans_from_store);
+	CHECK(e.transmission().stats().seeds == 5 && e.disease().counts()[int(Stage::E)] == 5);
+	CHECK(e.advance_to(kDay).ok() && e.state_hash() != hashes[0] && e.conserved() && e.violation_count() == 0);
+	series.disease_seed = sc.seed;
+	CHECK(e.create(fixture, sc, series, &stored).ok() && e.patient_zero() == zero);
+	// Без латентного периода все пациенты начинают с Ip, и восстановленное течение это учитывает.
+	ScenarioConfig ready = sc;
+	ready.disease.patient.without_latent = true;
+	CHECK(e.create(fixture, ready, series).ok() && e.disease().counts()[int(Stage::Ip)] == 5);
+	SnapshotRequest patients;
+	patients.with_disease = true;
+	for (uint32_t id = 0; id < e.persons(); ++id) {
+		if (e.disease().stage(id) == Stage::Ip) {
+			patients.selected.push_back(id);
+		}
+	}
+	e.fill_snapshot(patients, snap);
+	CHECK(snap.selected.size() == 5);
+	for (const SelectedPerson &p : snap.selected) {
+		CHECK(!p.stages.empty() && p.stages.back().to == Stage::Ip);
+	}
+	series.patients = 0;
+	CHECK(!e.create(fixture, sc, series).ok());
+	// Единственный подходящий житель: один пациент возможен, двое — нет. Возраст, который встречается один
+	// раз, есть не в каждом мини-городе.
+	ScenarioConfig rare = sc;
+	rare.disease.patient.regular_trips = false;
+	int age = 256;
+	std::array<uint32_t, 256> ages{};
+	for (rare.seed = sc.seed; age == 256 && rare.seed < sc.seed + 20;) {
+		++rare.seed;
+		CHECK(e.create(fixture, rare, opt).ok());
+		SnapshotRequest ask;
+		for (uint32_t id = 0; id < e.persons(); ++id) {
+			ask.selected.push_back(id);
+			if (ask.selected.size() == kMaxJournalIds || id + 1 == e.persons()) {
+				e.fill_snapshot(ask, snap);
+				for (const SelectedPerson &p : snap.selected) {
+					++ages[p.age];
+				}
+				ask.selected.clear();
+			}
+		}
+		age = int(std::find(ages.begin(), ages.end(), 1u) - ages.begin());
+		ages.fill(0);
+	}
+	CHECK(age < 256);
+	rare.disease.patient.min_age = rare.disease.patient.max_age = uint8_t(age);
+	series.patients = 1;
+	CHECK(e.create(fixture, rare, series).ok() && e.patient_zero() < e.persons());
+	series.patients = 2;
+	CHECK(!e.create(fixture, rare, series).ok());
 
 	// Без показа болезни журнал нулевого пациента — как у обычного выбранного: с границы команды.
 	Session c;
