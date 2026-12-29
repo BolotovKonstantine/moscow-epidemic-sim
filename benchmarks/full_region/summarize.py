@@ -123,7 +123,7 @@ def mil(value: int) -> str:
 def markdown(s: dict) -> str:
     dev, pkg = s["device"], s["package"]
     lines = [
-        f"# Замер приёмки этапа 3 — {s['time']}",
+        f"# Замер всего региона — {s['time']}",
         "",
         f"- Устройство: {dev['model']}, {dev['cpu']} ({dev['cores']} ядер), {dev['memory_gb']:.0f} ГБ; {dev['os']}; "
         f"питание: {dev['power']}.",
@@ -178,7 +178,7 @@ def markdown(s: dict) -> str:
                  "places": "Места и коллективы", "visits": "Кандидаты посещений", "trips": "Регулярные поездки (планы)",
                  "residents": "Состояние движения жителей", "event_queue": "Очередь событий",
                  "runs_queues": "Рейсы, очереди, журналы", "path_cache": "Кеш путей",
-                 "snapshot_index": "Привязка для снимков", "total": "**Всего**"}
+                 "disease": "Болезнь и медицина", "snapshot_index": "Привязка для снимков", "total": "**Всего**"}
         for key, title in names.items():
             lines.append(f"| {title} | {m0[key]:.0f} | {m1[key]:.0f} |")
         snap = first["snapshot_aggregates_ms"]
