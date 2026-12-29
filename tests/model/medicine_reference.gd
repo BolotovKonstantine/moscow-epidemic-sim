@@ -47,6 +47,7 @@ func _test_scene(scene: String) -> void:
 		_test_visits(loaded, out)
 		if hospital:
 			_test_hospital(loaded, out, scene == "hospital_early")
+			_test_reports(loaded, out)
 		elif scene == "clinic_early":
 			_test_early(loaded, out)
 		else:
@@ -135,6 +136,21 @@ func _test_isolation(loaded: Dictionary, out: Dictionary) -> void:
 		held += out.skipped.filter(func(x): return x[1] == id and x[0] >= r.isolated[0] and x[0] < r.isolated[1]).size()
 	print("в изоляции: %d, поездок не состоялось: %d" % [isolated, held])
 	check(isolated >= 1 and held >= 1, "сцена: изоляция никого не удержала")
+
+
+# Мэр видит не больше, чем есть: случаев не больше результатов, смертей не больше настоящих и случаев.
+func _test_reports(loaded: Dictionary, out: Dictionary) -> void:
+	var cases := 0
+	var deaths := 0
+	for day in out.reports:
+		cases += day[0]
+		deaths += day[1]
+		check(deaths <= cases, "умерших в отчётах больше, чем выявленных")
+	var positive: int = (out.medicine + out.hospital).filter(func(x): return x[2] == "positive").size()
+	var infected: int = out.transitions.filter(func(x): return x[3] == "E").size()
+	var died: int = out.transitions.filter(func(x): return x[3] == "D").size()
+	print("в отчётах: случаев %d из %d результатов при %d заражениях, умерло %d из %d" % [cases, positive, infected, deaths, died])
+	check(cases >= 1 and cases <= positive and positive < infected and deaths <= died, "сцена: отчёты не меньше истины или пусты")
 
 
 # Пример «Одна койка, двое тяжёлых» из docs/medicine.md и делёж коек.
@@ -238,7 +254,7 @@ func _test_hospital(loaded: Dictionary, out: Dictionary, early: bool) -> void:
 
 func _test_expected(dir: String, out: Dictionary) -> void:
 	var parts := []
-	for key in ["checkpoints", "departures", "hospital", "infections", "medicine", "skipped", "transitions", "violations"]:
+	for key in ["checkpoints", "departures", "hospital", "infections", "medicine", "reports", "skipped", "transitions", "violations"]:
 		if not out.has(key):
 			continue
 		var lines: Array = out[key].map(func(item): return "    " + JSON.stringify(item, "", true))

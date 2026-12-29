@@ -2,7 +2,7 @@
 
 Как больной попадает к врачу и в больницу и что об этом узнаёт мэр. Общая модель — [model.md](model.md#медицина-и-наблюдение), течение болезни — [infection.md](infection.md).
 
-**Статус.** Правила предложены в [#110](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/110) и приняты автором слиянием PR с этим документом. Обращение, поликлиника, анализ и изоляция реализованы ([#116](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/116)): ядро — `native/include/mesim/medicine.h`, эталон — `game/sim/disease/medicine_reference.gd`. Больница и исходы реализованы ([#117](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/117)): ядро — `native/include/mesim/hospital.h`, эталон — там же. Ещё нет отчёта мэру — [#118](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/118). Числа не выбраны, их подберёт [#120](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/120).
+**Статус.** Правила предложены в [#110](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/110) и приняты автором слиянием PR с этим документом. Обращение, поликлиника, анализ и изоляция реализованы ([#116](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/116)): ядро — `native/include/mesim/medicine.h`, эталон — `game/sim/disease/medicine_reference.gd`. Больница и исходы реализованы ([#117](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/117)): ядро — `native/include/mesim/hospital.h`, эталон — там же. Отчёт мэру реализован ([#118](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/118)): ядро — `native/include/mesim/case_reports.h`, эталон — там же, панель — `game/scripts/ui/mayor_panel.gd`. Числа не выбраны, их подберёт [#120](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/120).
 
 ## Путь больного
 
@@ -67,6 +67,10 @@
 | Занятые койки и ожидающие | Мэру | Сразу |
 | Умершие среди выявленных | Мэру | С той же задержкой отчёта |
 
+Умерший попадает в отчёт, только если он выявлен. Если результат пришёл после смерти, смерть попадает в отчёт вместе со случаем.
+
+Истинные ряды — заражения и число жителей в каждой стадии по суткам — ядро кладёт в снимок только при отладочном показе болезни, поэтому без него интерфейс не может их раскрыть. Показ в итоге партии — позже. Чтение снимка расчёт не меняет.
+
 Случай относится к суткам отчёта, а не заражения. Чем доступнее приём, тем больше случаев видно, даже если настоящих заражений столько же.
 
 ## Порядок и случайность
@@ -78,7 +82,7 @@
 
 ## Параметры сценария
 
-Все — `game_setting`, в необязательном объекте `medicine` (схема сценария 3). Без него медицины нет, и болезнь идёт сама. Поля больницы — `beds_per_1000`, `transfer_h` и `hospital_death_factor` — с версии 4 и только все вместе; без них больниц нет. `report_delay_h` — будущая #118: пока сценарий с этим полем отклоняется.
+Все — `game_setting`, в необязательном объекте `medicine` (схема сценария 3). Без него медицины нет, и болезнь идёт сама. Поля больницы — `beds_per_1000`, `transfer_h` и `hospital_death_factor` — с версии 4 и только все вместе; без них больниц нет. `report_delay_h` (от 0 до 720) — с версии 5; без него отчётов нет.
 
 | Параметр | Смысл |
 | --- | --- |
@@ -91,7 +95,7 @@
 | `isolation_days`, `isolation` | Длительность и множители соблюдения |
 | `beds_per_1000`, `transfer_h` | Койки на 1000 жителей и время перевозки |
 | `hospital_death_factor` | `k` из формулы исхода |
-| `report_delay_h` | От результата до отчёта мэру |
+| `report_delay_h` | От результата (или смерти выявленного) до отчёта мэру |
 
 ## Проверка вручную
 

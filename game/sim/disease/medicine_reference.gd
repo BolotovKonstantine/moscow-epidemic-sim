@@ -38,7 +38,7 @@ static func parse(data: Variant, stay_home: Dictionary, buildings: int) -> Dicti
 		return {"error": "medicine: нужен объект"}
 	var known: Array = data.keys()
 	known.sort()
-	var wanted := KEYS + (HOSPITAL_KEYS if data.has("hospitals") else [])
+	var wanted := KEYS + (HOSPITAL_KEYS if data.has("hospitals") else []) + (["report_delay_h"] if data.has("report_delay_h") else [])
 	wanted.sort()
 	if known != wanted:
 		return {"error": "medicine: поля %s" % [wanted]}
@@ -76,6 +76,8 @@ static func parse(data: Variant, stay_home: Dictionary, buildings: int) -> Dicti
 		m.beds_per_1000 = float(data.beds_per_1000)
 		m.transfer_s = int(floorf(data.transfer_h * 3600.0 + 0.5))
 		m.factor = int(floorf(data.hospital_death_factor * 65536.0 + 0.5))
+	if data.has("report_delay_h"):
+		m.report_delay = int(floorf(data.report_delay_h * 3600.0 + 0.5))
 	return m
 
 
@@ -360,6 +362,27 @@ static func _hospital_step(m: Dictionary, scene: Dictionary, item: Array, heap, 
 			heap.push([t / 60 * 60 + 60, Kind.HOSPITAL_RESULT, t, id])
 		Kind.HOSPITAL_RESULT:
 			note.call(item[2], "positive" if out.beds[id].positive else "negative", out.beds[id].hospital)
+
+
+# Отчёт мэру (#118): выявленные и умершие среди них по суткам отчёта, [случаи, смерти] на сутки.
+# Смерть попадает в отчёт не раньше, чем житель выявлен; виден отчёт со временем не позже конца сцены.
+static func reports(m: Dictionary, care: Dictionary, transitions: Array, duration_s: int) -> Array:
+	var days := []
+	for d in duration_s / DAY + 1:
+		days.append([0, 0])
+	var found := {}
+	for x in care.log + care.hospital_log:
+		if x[2] == "positive":
+			found[x[1]] = x[0]
+	var add := func(t: int, column: int) -> void:
+		if t + m.report_delay <= duration_s:
+			days[(t + m.report_delay) / DAY][column] += 1
+	for id in found:
+		add.call(found[id], 0)
+	for x in transitions:
+		if x[3] == "D" and found.has(x[1]):
+			add.call(maxi(x[0], found[x[1]]), 1)
+	return days
 
 
 # Держит ли медицина дома: день приёма или изоляция. Запись действует с границы, на которой сделана.

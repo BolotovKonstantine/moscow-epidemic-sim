@@ -474,6 +474,10 @@ MedicineSettings scene_medicine(const json::Value &m) {
 	if (s.has_hospitals) {
 		s.hospital = { dnum(m.get("beds_per_1000")), dnum(m.get("transfer_h")), dnum(m.get("hospital_death_factor")) };
 	}
+	s.has_reports = m.get("report_delay_h") != nullptr;
+	if (s.has_reports) {
+		s.report_delay_h = dnum(m.get("report_delay_h"));
+	}
 	return s;
 }
 
@@ -635,6 +639,20 @@ void test_scene(const std::string &dir, const std::string &name, unsigned thread
 				CHECK(beds[i].time == uint32_t(inum(&w[0])) && beds[i].id == uint32_t(inum(&w[1])) &&
 						w[2].string == hospital_event_name(beds[i].kind) && int32_t(beds[i].hospital) == inum(&w[3]));
 			}
+		}
+		const json::Value *reports = expected.get("reports");
+		CHECK(medicine.reports().active() == (reports != nullptr));
+		if (reports != nullptr) {
+			const std::vector<ReportDay> days = medicine.reports().days(end);
+			uint64_t cases = 0, deaths = 0;
+			CHECK(days.size() == reports->items.size());
+			for (size_t d = 0; d < days.size() && d < reports->items.size(); ++d) {
+				const std::vector<json::Value> &w = reports->items[d].items;
+				CHECK(days[d].cases == uint64_t(inum(&w[0])) && days[d].deaths == uint64_t(inum(&w[1])));
+				cases += days[d].cases;
+				deaths += days[d].deaths;
+			}
+			CHECK(cases == medicine.reports().cases() && deaths == medicine.reports().deaths());
 		}
 	}
 

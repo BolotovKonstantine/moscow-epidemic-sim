@@ -275,6 +275,16 @@ void test_hospital() {
 			}
 			right = right && sim.conserved();
 		}
+		std::vector<DiseaseDay> days(end / kSecondsPerDay + 1);  // ряд по суткам — тот же журнал
+		for (const StageRecord &r : sim.log()) {
+			++days[r.time / kSecondsPerDay].entered[int(r.to)];
+			++days[r.time / kSecondsPerDay].left[int(r.from)];
+		}
+		const std::vector<DiseaseDay> got = sim.days();
+		right = right && got.size() == days.size();
+		for (size_t d = 0; right && d < days.size(); ++d) {
+			right = got[d].entered == days[d].entered && got[d].left == days[d].left;
+		}
 		CHECK(right && sim.pending_admissions() == 0 && (k == 0) == admitted.empty());
 		std::vector<std::vector<StageRecord>> logs(n);
 		for (const StageRecord &r : sim.log()) {

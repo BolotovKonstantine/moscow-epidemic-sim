@@ -281,6 +281,12 @@ void DiseaseSim::enter(Lane &lane, uint32_t id, Stage to, uint32_t t) {
 	--lane.delta[int(from)];
 	++lane.delta[int(to)];
 	++lane.transitions;
+	const size_t day = t / kSecondsPerDay;
+	if (day >= lane.days.size()) {
+		lane.days.resize(day + 1);
+	}
+	++lane.days[day].entered[int(to)];
+	++lane.days[day].left[int(from)];
 	if (options_.log_all) {
 		lane.log.push_back({ t, id, from, to });
 	}
@@ -406,6 +412,19 @@ std::vector<StageRecord> DiseaseSim::changes() const {
 	std::vector<StageRecord> out;
 	for (const Lane &lane : lanes_) {
 		out.insert(out.end(), lane.changes.begin(), lane.changes.end());
+	}
+	return out;
+}
+
+std::vector<DiseaseDay> DiseaseSim::days() const {
+	std::vector<DiseaseDay> out(now_ / kSecondsPerDay + 1);
+	for (const Lane &lane : lanes_) {
+		for (size_t d = 0; d < lane.days.size(); ++d) {
+			for (int s = 0; s < kStages; ++s) {
+				out[d].entered[s] += lane.days[d].entered[s];
+				out[d].left[s] += lane.days[d].left[s];
+			}
+		}
 	}
 	return out;
 }

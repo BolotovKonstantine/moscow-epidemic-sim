@@ -25,7 +25,7 @@ namespace mesim {
 
 // Сценарий — JSON с версией схемы (docs/sim-core.md#сценарий). Значения — game_setting.
 // Прежние версии читаются: 1 — без болезни, 2 — без медицины.
-constexpr uint32_t kScenarioSchemaVersion = 4;
+constexpr uint32_t kScenarioSchemaVersion = 5;
 constexpr size_t kMaxScenarioBytes = 1 << 20;
 constexpr size_t kMaxJournalIds = 64;
 
@@ -177,11 +177,18 @@ struct Snapshot {
 	std::vector<SelectedPerson> selected;  // в порядке запроса; ID вне населения пропускаются
 	uint32_t journals = 0;            // журналов ведётся
 	uint64_t journal_refused = 0;     // включений журнала сверх предела
+	// Что видит мэр (#118): выявленные по суткам отчёта, койки. Есть всегда, если отчёты есть в сценарии.
+	bool has_reports = false;
+	std::vector<ReportDay> report_days;  // сутки 0 … текущие
+	uint64_t report_cases = 0, report_deaths = 0;
+	bool has_hospitals = false;  // больницы есть в сценарии (#117); с отчётами или with_disease
+	uint64_t beds = 0, beds_busy = 0, beds_waiting = 0;  // коек, занято (вместе с теми, кого везут), ждут койку
 	// Болезнь — истинные числа, не наблюдения мэра (#118). has_disease — болезнь есть в сценарии;
 	// остальное заполнено только при with_disease (disease_shown).
 	bool has_disease = false;
 	bool disease_shown = false;
 	uint64_t stages[kStages] = {};             // сумма равна persons
+	std::vector<DiseaseDay> disease_days;      // истинный ряд: переходы по суткам, 0 … текущие
 	uint64_t infections[kPresenceKinds] = {};  // заражений с начала по виду группы, без нулевого пациента
 	uint32_t patient_zero = kNoSource;
 	float patient_x = 0.0f, patient_y = 0.0f;  // его положение
@@ -191,8 +198,6 @@ struct Snapshot {
 	std::vector<HospitalEvent> patient_beds;        // его путь через больницу
 	bool has_medicine = false;                 // медицина есть в сценарии
 	uint64_t care[kCareStates] = {};           // обратившихся по состоянию
-	bool has_hospitals = false;                // больницы есть в сценарии (#117)
-	uint64_t beds = 0, beds_busy = 0, beds_waiting = 0;  // коек, занято (вместе с теми, кого везут), ждут койку
 	uint64_t detected = 0;                     // положительных результатов
 	uint64_t missed_visits = 0;
 	bool has_hash = false;

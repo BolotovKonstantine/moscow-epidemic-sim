@@ -673,6 +673,53 @@ void SimSession::set_snapshot_period_ms(int period_ms) {
 
 namespace {
 
+template <typename T, typename Get>
+PackedInt64Array by_day(const std::vector<T> &days, Get get) {
+	PackedInt64Array out;
+	out.resize(int64_t(days.size()));
+	for (size_t d = 0; d < days.size(); ++d) {
+		out.set(int64_t(d), int64_t(get(days[d])));
+	}
+	return out;
+}
+
+Dictionary beds_dict(const mesim::Snapshot &s) {
+	Dictionary beds;
+	beds["total"] = int64_t(s.beds);
+	beds["busy"] = int64_t(s.beds_busy);
+	beds["waiting"] = int64_t(s.beds_waiting);
+	return beds;
+}
+
+// Что видит мэр (#118): есть в каждом снимке, истинных чисел не содержит.
+Dictionary mayor_dict(const mesim::Snapshot &s) {
+	Dictionary mayor;
+	mayor["cases"] = int64_t(s.report_cases);
+	mayor["deaths"] = int64_t(s.report_deaths);
+	mayor["cases_by_day"] = by_day(s.report_days, [](const mesim::ReportDay &d) { return d.cases; });
+	mayor["deaths_by_day"] = by_day(s.report_days, [](const mesim::ReportDay &d) { return d.deaths; });
+	if (s.has_hospitals) {
+		mayor["beds"] = beds_dict(s);
+	}
+	return mayor;
+}
+
+// Истинные ряды по суткам (#118): заражения и число жителей в каждой стадии к концу суток (последние — сейчас).
+Dictionary truth_dict(const mesim::Snapshot &s) {
+	Dictionary stages;
+	for (int k = 0; k < mesim::kStages; ++k) {
+		int64_t n = k == int(mesim::Stage::S) ? int64_t(s.persons) : 0;
+		stages[String(mesim::stage_name(mesim::Stage(k)))] = by_day(s.disease_days, [&n, k](const mesim::DiseaseDay &d) {
+			n += int64_t(d.entered[size_t(k)]) - int64_t(d.left[size_t(k)]);
+			return n;
+		});
+	}
+	Dictionary truth;
+	truth["infections"] = by_day(s.disease_days, [](const mesim::DiseaseDay &d) { return d.entered[size_t(mesim::Stage::E)]; });
+	truth["stages"] = stages;
+	return truth;
+}
+
 // Болезнь в снимке (#115): истинные числа и журнал нулевого пациента.
 void add_disease(const mesim::Snapshot &s, Dictionary &out) {
 	Dictionary stages, infections;
@@ -684,6 +731,7 @@ void add_disease(const mesim::Snapshot &s, Dictionary &out) {
 	}
 	out["stages"] = stages;
 	out["infections"] = infections;
+	out["truth"] = truth_dict(s);
 	out["patient_zero"] = int64_t(s.patient_zero);
 	out["patient_position"] = Vector2(s.patient_x, s.patient_y);
 	Array course, infected;
@@ -723,11 +771,7 @@ void add_disease(const mesim::Snapshot &s, Dictionary &out) {
 		}
 		out["patient_care"] = events;
 		if (s.has_hospitals) {  // больница (#117)
-			Dictionary beds;
-			beds["total"] = int64_t(s.beds);
-			beds["busy"] = int64_t(s.beds_busy);
-			beds["waiting"] = int64_t(s.beds_waiting);
-			out["beds"] = beds;
+			out["beds"] = beds_dict(s);
 			Array stays;
 			for (const mesim::HospitalEvent &e : s.patient_beds) {
 				Dictionary d;
@@ -807,6 +851,9 @@ Dictionary SimSession::get_snapshot(bool force) {
 	out["journal_limit"] = int64_t(mesim::kMaxJournalIds);
 	out["has_disease"] = s.has_disease;
 	out["disease_shown"] = s.disease_shown;
+	if (s.has_reports) {
+		out["mayor"] = mayor_dict(s);
+	}
 	if (s.disease_shown) {
 		add_disease(s, out);
 	}

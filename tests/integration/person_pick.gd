@@ -384,11 +384,23 @@ func _test_disease() -> void:
 	check(checked > 5 and linked and cared > 0 and bedded > 0, "проверено заражённых: %d, обратились: %d, тяжёлых: %d" % [checked, cared, bedded])
 	check(panel._care.visible and panel._care.text.begins_with("Врач: выявлено"), "итог по врачам в панели")
 	check(panel._care.text.contains("занято коек"), "итог по койкам в панели")
+	var mayor := MayorPanel.new()
+	root.add_child(mayor)
+	mayor.show_snapshot(snap)
+	check(mayor.visible and mayor._truth.visible and mayor._truth.text.contains("заразилось") and not mayor._chart.infections.is_empty(),
+			"отладка: настоящие заражения рядом с отчётом")
 
 	# Выключение снова скрывает всё.
 	panel._disease.button_pressed = false
 	snap = await fresh(client, time)
 	check(not snap.disease_shown and not patient_mark.visible and not card.text().contains("Болезнь"), "после выключения болезнь скрыта")
+	mayor.show_snapshot(snap)
+	check(mayor.visible and mayor._summary.text.begins_with("Отчёт мэру: выявлено") and not mayor._truth.visible and mayor._chart.infections.is_empty(),
+			"мэру — только отчёт: %s" % mayor._summary.text)
+	print("OK: ", mayor._summary.text)
+	mayor.show_snapshot({})
+	check(not mayor.visible, "без отчётов в сценарии раздел скрыт")
+	mayor.queue_free()
 	print("OK: болезнь: заражены %d, проверено карточек %d" % [infected, checked])
 	client.stop()
 	for node: Node in [panel, map, card, client]:

@@ -128,8 +128,9 @@ func _test_disease() -> void:
 	check(s.start(fixture, text, store).ok and wait_state(s, ["ready"]), "сценарий болезни: %s" % s.get_status())
 	var snap := reach(s, 0)
 	check(snap.has_disease and not snap.disease_shown, "без запроса снимок болезнь не показывает")
-	for key in ["stages", "infections", "patient_zero", "patient_position", "patient_stages", "patient_infected", "care", "detected", "patient_care", "beds", "patient_beds"]:
+	for key in ["stages", "infections", "patient_zero", "patient_position", "patient_stages", "patient_infected", "care", "detected", "patient_care", "beds", "patient_beds", "truth"]:
 		check(not snap.has(key), "без запроса в снимке нет %s" % key)
+	check(snap.mayor.cases == 0 and snap.mayor.cases_by_day.size() == 1 and snap.mayor.beds.total == snap.persons * 2 / 1000, "отчёт мэру в начале: %s" % snap.mayor)
 	s.request_snapshot(PackedInt32Array(), 0, PackedInt32Array(), false, true)
 	snap = reach(s, 0, true)
 	check(snap.disease_shown and snap.stages.E == 1 and snap.stages.S == snap.persons - 1, "один нулевой пациент: %s" % snap.stages)
@@ -146,10 +147,26 @@ func _test_disease() -> void:
 	check(snap.care.done + snap.stages.H + snap.stages.R + snap.stages.D >= snap.detected and snap.has("patient_care"), "обращения к врачу: %s" % snap.care)
 	check(snap.beds.total == snap.persons * 2 / 1000 and snap.beds.busy <= snap.beds.total and snap.has("patient_beds"), "койки: %s" % snap.beds)
 	check(snap.counts.hospital >= snap.stages.H and snap.beds.busy >= snap.stages.H, "в больнице: %s, койки %s" % [snap.counts, snap.beds])
+	_check_series(snap)
 	for x in snap.patient_infected:
 		check(x.id != zero and snap.infections[x.kind] > 0, "запись о заражении: %s" % x)
 	print("OK: болезнь: нулевой пациент %d, стадии %s, заразил %d" % [zero, snap.stages, snap.patient_infected.size()])
 	s.stop()
+
+
+## Ряды (#118): сумма отчётов — итог, случаев не больше выявленных, стадии последних суток — текущие.
+func _check_series(snap: Dictionary) -> void:
+	var cases := 0
+	for n in snap.mayor.cases_by_day:
+		cases += n
+	check(cases == snap.mayor.cases and cases <= snap.detected and snap.mayor.deaths <= snap.stages.D, "отчёт мэру: %s" % snap.mayor)
+	check(snap.mayor.cases_by_day.size() == snap.time / DAY + 1 and snap.truth.infections.size() == snap.time / DAY + 1, "сутки рядов")
+	for stage in snap.stages:
+		check(snap.truth.stages[stage][-1] == snap.stages[stage], "стадия %s: ряд %s" % [stage, snap.truth.stages[stage]])
+	var infected := 0
+	for n in snap.truth.infections:
+		infected += n
+	check(infected == snap.persons - snap.stages.S, "заразились %d, не восприимчивы %d" % [infected, snap.persons - snap.stages.S])
 
 
 func _test_lifecycle() -> void:

@@ -3,7 +3,7 @@ extends PanelContainer
 
 # Панель городской сессии (#45) внизу по центру: запуск и остановка, ход подготовки, ошибка пакета или
 # сценария, игровое время, ступени скорости и итоги по видам местонахождения из снимка (их сумма —
-# всё население: проверка сохранения на глазах). Сессия запускается по кнопке или флагу --session
+# всё население: проверка сохранения на глазах) и отчёт мэру (#118, MayorPanel), если он есть в сценарии. Сессия запускается по кнопке или флагу --session
 # (решение автора): без запуска приложение не тратит память на жителей.
 
 const WIDTH := 560.0
@@ -26,6 +26,7 @@ var store_dir := ""
 var _start := Button.new()
 var _info := Label.new()
 var _counts := Label.new()
+var _mayor := MayorPanel.new()
 var _speeds: Array[Button] = []
 var _prepare_started := 0
 
@@ -71,6 +72,7 @@ func _init() -> void:
 		label.custom_minimum_size.x = WIDTH - 16.0
 		column.add_child(label)
 	_counts.add_theme_color_override("font_color", MUTED)
+	column.add_child(_mayor)
 	add_child(column)
 
 
@@ -88,12 +90,14 @@ func bind(session_client: SimSessionClient, package: String, scenario := SimSess
 	store_dir = store
 	client.status_changed.connect(func(_s): sync())
 	client.snapshot_received.connect(_show_counts)
+	client.snapshot_received.connect(_mayor.show_snapshot)
 	sync()
 
 
 func start() -> void:
 	_prepare_started = Time.get_ticks_msec()
 	_counts.text = ""
+	_mayor.show_snapshot({})
 	client.start(package_dir, scenario_path, store_dir)
 	sync()
 
@@ -102,6 +106,7 @@ func _on_start_pressed() -> void:
 	if client.is_preparing() or client.is_ready():
 		client.stop()
 		_counts.text = ""
+		_mayor.show_snapshot({})
 	else:
 		start()
 
@@ -130,7 +135,7 @@ func sync() -> void:
 		"ready", "finished":
 			var time := int(status.get("time", 0))
 			var line := "%s · %s жителей · %s" % [SimSessionClient.format_time(time, int(status.get("weekday", 0))),
-				_number(int(status.get("persons", 0))), status.get("scenario", "")]
+				number(int(status.get("persons", 0))), status.get("scenario", "")]
 			if state == "finished":
 				line += " · сценарий закончился"
 			elif client.speed_index != 0:
@@ -155,13 +160,14 @@ func _show_counts(snapshot: Dictionary) -> void:
 		for key: String in group[1]:
 			n += int(counts.get(key, 0))
 		total += n
-		parts.append("%s %s" % [group[0], _number(n)])
+		parts.append("%s %s" % [group[0], number(n)])
 	var persons := int(snapshot.get("persons", 0))
-	parts.append(("всего %s" % _number(total)) + ("" if total == persons else " ≠ населению %d!" % persons))
+	parts.append(("всего %s" % number(total)) + ("" if total == persons else " ≠ населению %d!" % persons))
 	_counts.text = " · ".join(parts)
 
 
-static func _number(n: int) -> String:
+## Коротко для интерфейса: 9876, 12 тыс., 1,2 млн.
+static func number(n: int) -> String:
 	if n >= 1000000:
 		return ("%.1f млн" % (n / 1000000.0)).replace(".", ",")
 	if n >= 10000:

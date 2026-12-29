@@ -101,6 +101,9 @@ Status check_medicine_settings(const MedicineSettings &s, const StayHomeSettings
 	if (s.isolation_days > 366) {
 		return bad("изоляция — до 366 суток");
 	}
+	if (s.has_reports && !(s.report_delay_h >= 0.0 && s.report_delay_h <= 720.0)) {
+		return bad("задержка отчёта — от 0 до 720 ч");
+	}
 	return s.has_hospitals ? check_hospital_settings(s.hospital) : Status::success();
 }
 
@@ -223,6 +226,11 @@ Status MedicineSim::init(MobilitySim &mobility, DiseaseSim &disease, const Illne
 	log_.clear();
 	stats_ = MedicineStats();
 	hospital_.clear();
+	reports_ = CaseReports();
+	found_.clear();
+	if (settings.has_reports) {
+		reports_.init(uint32_t(std::floor(settings.report_delay_h * 3600.0 + 0.5)));
+	}
 	if (settings.has_hospitals) {
 		const Status ready = hospital_.init(mobility, disease, settings.hospital, hospitals, test_, home, options.log_all, options.watch);
 		if (!ready.ok()) {
@@ -442,6 +450,31 @@ Status MedicineSim::depart(const std::vector<Event> &batch) {
 	return st;
 }
 
+// Случаи раньше смертей: умерший в эту же минуту уже может быть выявлен.
+void MedicineSim::report(uint32_t now) {
+	if (reports_.active()) {
+		for (const DetectedCase &c : found_) {
+			reports_.add_case(c);
+		}
+		for (const StageRecord &s : changed_) {
+			if (s.to != Stage::D) {
+				continue;
+			}
+			uint32_t detected = kNoEvent;
+			const CareRecord *care = record(s.id);
+			const BedRecord *bed = hospital_.record(s.id);
+			if (care != nullptr && care->positive && care->state == CareState::done) {
+				detected = care->result;
+			} else if (bed != nullptr && bed->positive && bed->result < now) {
+				detected = bed->result;
+			}
+			reports_.add_death(s.id, s.time, detected);
+		}
+		reports_.advance_to(now);
+	}
+	found_.clear();
+}
+
 Status MedicineSim::step(uint32_t now) {
 	take_changes(now);
 	std::vector<Event> batch;
@@ -474,6 +507,9 @@ Status MedicineSim::step(uint32_t now) {
 				for (const Event &e : batch) {
 					CareRecord &r = records_[e.index];
 					note(e.time, r, r.positive ? CareEventKind::positive : CareEventKind::negative);
+					if (r.positive) {
+						found_.push_back({ r.id, r.result });
+					}
 					set_state(r, CareState::done);
 				}
 				break;
@@ -495,8 +531,9 @@ Status MedicineSim::step(uint32_t now) {
 		st = hospital_.step(now, changed_, [this](uint32_t id) {
 			const CareRecord *r = record(id);
 			return r != nullptr && r->positive;
-		});
+		}, found_);
 	}
+	report(now);
 	changed_.clear();
 	return st;
 }
@@ -511,7 +548,7 @@ Status MedicineSim::on_window(uint32_t begin, uint32_t end, const std::vector<co
 	}
 	const auto start = std::chrono::steady_clock::now();
 	for (const StageRecord &s : disease_->changes()) {
-		if (s.to == Stage::Is || s.from == Stage::Is || (hospital_.active() && (s.from == Stage::V || s.from == Stage::H))) {
+		if (s.to == Stage::Is || s.from == Stage::Is || s.to == Stage::D || (hospital_.active() && (s.from == Stage::V || s.from == Stage::H))) {
 			changed_.push_back(s);
 		}
 	}
@@ -573,7 +610,8 @@ std::vector<CareEvent> MedicineSim::log() const {
 uint64_t MedicineSim::memory_bytes() const {
 	return records_.capacity() * sizeof(CareRecord) + (index_.capacity() + clinic_of_.capacity()) * sizeof(uint32_t) +
 			clinic_.capacity() * sizeof(Clinic) + events_.capacity() * sizeof(Event) + log_.capacity() * sizeof(CareEvent) +
-			plans_.size() * (sizeof(TripPair) + 4 * sizeof(void *)) + plans_.bucket_count() * sizeof(void *) + hospital_.memory_bytes();
+			plans_.size() * (sizeof(TripPair) + 4 * sizeof(void *)) + plans_.bucket_count() * sizeof(void *) + hospital_.memory_bytes() +
+			reports_.memory_bytes();
 }
 
 uint64_t MedicineSim::state_hash() const {
