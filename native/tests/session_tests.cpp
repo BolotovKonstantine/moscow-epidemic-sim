@@ -624,6 +624,26 @@ void test_disease(const std::string &fixture, const std::string &tmp, const std:
 	std::printf("болезнь: нулевой пациент %u, заражений %llu, из них им %zu\n", zero, (unsigned long long)infections,
 			snap.patient_infected.size() - 1);
 
+	// Серия вспышек (#120): своя болезнь на том же городе. Тот же seed, что у сценария, ничего не меняет,
+	// другой меняет болезнь, а места и планы по-прежнему берутся из хранилища; первый пациент из
+	// нескольких — тот же, что единственный.
+	SessionOptions series = opt;
+	series.own_disease_seed = true;
+	series.disease_seed = sc.seed;
+	SessionReport stored;
+	Session e;
+	CHECK(e.create(fixture, sc, series, &stored).ok() && stored.places_from_store && stored.plans_from_store);
+	CHECK(e.patient_zero() == zero && e.advance_to(kDay).ok() && e.state_hash() == hashes[0]);
+	series.disease_seed = sc.seed + 1;
+	series.patients = 5;
+	CHECK(e.create(fixture, sc, series, &stored).ok() && stored.places_from_store && stored.plans_from_store);
+	CHECK(e.transmission().stats().seeds == 5 && e.disease().counts()[int(Stage::E)] == 5);
+	CHECK(e.advance_to(kDay).ok() && e.state_hash() != hashes[0] && e.conserved() && e.violation_count() == 0);
+	series.disease_seed = sc.seed;
+	CHECK(e.create(fixture, sc, series, &stored).ok() && e.patient_zero() == zero);
+	series.patients = 0;
+	CHECK(!e.create(fixture, sc, series).ok());
+
 	// Без показа болезни журнал нулевого пациента — как у обычного выбранного: с границы команды.
 	Session c;
 	CHECK(c.create(fixture, sc, opt).ok() && c.advance_to(kDay).ok());

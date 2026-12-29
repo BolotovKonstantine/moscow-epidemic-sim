@@ -110,6 +110,10 @@ add_executable(mesim_session_bench ../benchmarks/session/session_bench.cpp)
 target_compile_options(mesim_session_bench PRIVATE ${MESIM_FLAGS})
 target_link_libraries(mesim_session_bench PRIVATE mesim_core)
 
+add_executable(mesim_outbreak_bench ../benchmarks/outbreak_series/outbreak_bench.cpp)
+target_compile_options(mesim_outbreak_bench PRIVATE ${MESIM_FLAGS})
+target_link_libraries(mesim_outbreak_bench PRIVATE mesim_core)
+
 add_executable(mesim_full_bench ../benchmarks/full_region/full_bench.cpp)
 target_compile_options(mesim_full_bench PRIVATE ${MESIM_FLAGS})
 target_link_libraries(mesim_full_bench PRIVATE mesim_core)
