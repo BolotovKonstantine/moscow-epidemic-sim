@@ -397,7 +397,7 @@ Status Session::State::choose_patient(uint32_t patients) {
 	if (count == 0) {
 		return scenario_error("disease.patient_zero.draw: подходящих жителей нет");
 	}
-	if (patients == 0 || patients > count / 2) {
+	if (patients == 0 || (patients > 1 && patients > count / 2)) {
 		return scenario_error("нулевых пациентов: от 1 до половины подходящих жителей (" + std::to_string(count) + ")");
 	}
 	RngDraws draws(rng_stream_key(disease_seed, RngStream::patient_zero), 0, 0, 0);

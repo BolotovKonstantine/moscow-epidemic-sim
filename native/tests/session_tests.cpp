@@ -6,6 +6,7 @@
 // Аргументы: каталог tests/fixtures/sim_mini, временный каталог и game/scenarios.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -643,6 +644,35 @@ void test_disease(const std::string &fixture, const std::string &tmp, const std:
 	CHECK(e.create(fixture, sc, series, &stored).ok() && e.patient_zero() == zero);
 	series.patients = 0;
 	CHECK(!e.create(fixture, sc, series).ok());
+	// Единственный подходящий житель: один пациент возможен, двое — нет. Возраст, который встречается один
+	// раз, есть не в каждом мини-городе.
+	ScenarioConfig rare = sc;
+	rare.disease.patient.regular_trips = false;
+	int age = 256;
+	std::array<uint32_t, 256> ages{};
+	for (rare.seed = sc.seed; age == 256 && rare.seed < sc.seed + 20;) {
+		++rare.seed;
+		CHECK(e.create(fixture, rare, opt).ok());
+		SnapshotRequest ask;
+		for (uint32_t id = 0; id < e.persons(); ++id) {
+			ask.selected.push_back(id);
+			if (ask.selected.size() == kMaxJournalIds || id + 1 == e.persons()) {
+				e.fill_snapshot(ask, snap);
+				for (const SelectedPerson &p : snap.selected) {
+					++ages[p.age];
+				}
+				ask.selected.clear();
+			}
+		}
+		age = int(std::find(ages.begin(), ages.end(), 1u) - ages.begin());
+		ages.fill(0);
+	}
+	CHECK(age < 256);
+	rare.disease.patient.min_age = rare.disease.patient.max_age = uint8_t(age);
+	series.patients = 1;
+	CHECK(e.create(fixture, rare, series).ok() && e.patient_zero() < e.persons());
+	series.patients = 2;
+	CHECK(!e.create(fixture, rare, series).ok());
 
 	// Без показа болезни журнал нулевого пациента — как у обычного выбранного: с границы команды.
 	Session c;

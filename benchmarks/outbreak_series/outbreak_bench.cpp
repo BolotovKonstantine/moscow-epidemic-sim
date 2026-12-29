@@ -138,7 +138,7 @@ int main(int argc, char **argv) {
 	std::array<uint64_t, kContexts> by_context{};
 	std::vector<double> generation_days;
 	std::vector<uint32_t> infected_at(n, 0);
-	uint64_t unknown_source = 0;
+	uint64_t unknown_source = 0, detected = 0;
 	for (const InfectionRecord &r : records) {
 		infected_at[r.id] = r.time;
 		if (r.source == kNoSource) {
@@ -168,9 +168,18 @@ int main(int argc, char **argv) {
 		Outbreak &o = outbreaks[outbreak[r.id]];
 		const Stage s = disease.stage(r.id);
 		o.active += s != Stage::R && s != Stage::D;
-		const CareRecord *care = scenario.has_medicine ? session.medicine().record(r.id) : nullptr;
-		if (care != nullptr && care->positive) {
+		if (!scenario.has_medicine) {
+			continue;
+		}
+		// Только пришедшие результаты: исход анализа записан заранее. Анализ делают и в поликлинике, и в больнице.
+		const CareRecord *care = session.medicine().record(r.id);
+		const BedRecord *bed = session.medicine().hospital().record(r.id);
+		if (care != nullptr && care->positive && care->state == CareState::done) {
 			o.detected = std::min(o.detected, care->result);
+			++detected;
+		} else if (bed != nullptr && bed->positive && bed->result <= uint32_t(session.now())) {
+			o.detected = std::min(o.detected, bed->result);
+			++detected;
 		}
 	}
 
@@ -238,7 +247,9 @@ int main(int argc, char **argv) {
 	const auto &stages = disease.counts();
 	std::printf("  \"severe_now\": %llu, \"in_hospital_now\": %llu, \"dead\": %llu,\n", (unsigned long long)stages[int(Stage::V)],
 			(unsigned long long)stages[int(Stage::H)], (unsigned long long)stages[int(Stage::D)]);
-	const bool ok = session.conserved() && session.violation_count() == 0 && unknown_source == 0;
+	const bool detected_match = !scenario.has_medicine || detected == session.medicine().detected();
+	std::printf("  \"detected\": %llu, \"detected_match\": %s,\n", (unsigned long long)detected, detected_match ? "true" : "false");
+	const bool ok = session.conserved() && session.violation_count() == 0 && unknown_source == 0 && detected_match;
 	std::printf("  \"run_s\": %.1f, \"day_s\": %.2f, \"conserved\": %s, \"violations\": %llu, \"unknown_source\": %llu, \"state_hash\": \"%016llx\"\n}\n",
 			run_s, run_s / days, session.conserved() ? "true" : "false", (unsigned long long)session.violation_count(),
 			(unsigned long long)unknown_source, (unsigned long long)session.state_hash());
