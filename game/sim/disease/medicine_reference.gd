@@ -159,7 +159,8 @@ static func _where(places: Array, t: int) -> String:
 	return at
 
 
-static func run(m: Dictionary, planner, scene: Dictionary, seed: int, profiles: Array, transitions: Array, moves: Array) -> Dictionary:
+static func run(m: Dictionary, mover, scene: Dictionary, seed: int, profiles: Array, transitions: Array, moves: Array) -> Dictionary:
+	var planner = mover.planner
 	var key := Philox.stream_key(seed, STREAM_MEDICINE)
 	var key_behavior := Philox.stream_key(seed, STREAM_BEHAVIOR)
 	var n: int = scene.residents.size()
@@ -250,8 +251,11 @@ static func run(m: Dictionary, planner, scene: Dictionary, seed: int, profiles: 
 				var home: Dictionary = planner.endpoint_building(scene.residents[id].home)
 				var place: Dictionary = planner.endpoint_building(m.clinics[clinic])
 				var profile: String = scene.residents[id].profile
-				r.there = planner.choose(profile, home, place, planner.period_at(maxi(0, r.slot - m.early)))
-				r.back = planner.choose(profile, place, home, planner.period_at(r.slot + m.visit))
+				r.periods = [planner.period_at(maxi(0, r.slot - m.early)), planner.period_at(r.slot + m.visit)]
+				r.there = mover.route(now, profile, home, place, r.periods[0])
+				r.back = mover.route(now, profile, place, home, r.periods[1])
+				if r.back.mode == "none":  # кордон не пускает назад: домой вернётся обычным путём без контроля
+					r.back = planner.choose(profile, place, home, r.periods[1])
 				if r.there.mode == "none" or r.back.mode == "none":
 					log.append([item[2], id, "no_path", clinic])
 					r.state = State.CLOSED
@@ -266,7 +270,7 @@ static func run(m: Dictionary, planner, scene: Dictionary, seed: int, profiles: 
 				if r.state == State.BOOKED and r.depart == item[2] and _where(places[id], now) == Mobility.HOME:
 					r.state = State.TRAVELLING
 					errands.append({"id": id, "begin_s": now, "depart_s": r.depart, "by_s": r.slot,
-							"until_s": r.slot + m.visit, "building": m.clinics[clinic], "there": r.there, "back": r.back})
+							"until_s": r.slot + m.visit, "building": m.clinics[clinic], "there": r.there, "back": r.back, "periods": r.periods})
 			Kind.CHECK:
 				if (r.state != State.BOOKED and r.state != State.TRAVELLING) or r.slot != now:
 					continue

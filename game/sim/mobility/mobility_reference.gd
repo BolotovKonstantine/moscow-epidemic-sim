@@ -9,10 +9,12 @@ extends RefCounted
 const Philox := preload("res://sim/core/philox.gd")
 const MinHeap := preload("res://sim/core/min_heap.gd")
 const Planner := preload("res://sim/mobility/mobility_planner.gd")
+const Cordon := preload("res://sim/measures/cordon_reference.gd")
 
 const NONE := -1
 const DAY := 86400
 const RUN_BASE := 0x80000000  # ID события рейса — 2³¹ + номер рейса в суточном расписании
+const POST_BASE := 0xC0000000  # ID события поста кордона (#140) — 2³¹ + 2³⁰ + номер поста
 
 # Где житель: ровно одно из значений в каждый момент.
 const HOME := "home"
@@ -28,6 +30,8 @@ const KINDS := [HOME, PLACE, OUTSIDE, WALK, CAR, WAIT, RIDE, RETURN]
 const VISIT := "visit"  # на приёме у врача (#116); в сценах без медицины не бывает, поэтому не в KINDS
 
 const HOSPITAL := "hospital"  # в больнице (#117): не ездит, пока не выпишут; тоже не в KINDS
+
+const POST := "post"  # в очереди или на проверке у поста кордона (#140); тоже не в KINDS
 
 const OUTBOUND := 0
 const BACK := 1
@@ -73,6 +77,15 @@ var errands: Array = []
 var errand: Array = []        # на жителя: текущая поездка к врачу или {}
 # Начинать ли поездку (#114): (житель, OUTBOUND|BACK|TO_CLINIC|FROM_CLINIC, время) → GO, SKIP или NEVER; пустой — ездят все.
 var gate := Callable()
+# Кордон (#140, docs/cordon.md): правила и пути — cordon_reference.gd, null — кордонов в сцене нет.
+var cordon = null
+var base_trips: Array = []    # расписание по прежним путям
+var base_plans: Array = []
+var trip_plan: Array = []     # на жителя: план начатой поездки; у пути через посты — участки legs
+var trip_planner: Array = []  # планировщик, по которому поездка началась
+var stage: PackedInt32Array   # номер участка legs
+var rerouted_once: PackedByteArray
+var posts: Array = []         # на пост: {queue: [[врач раньше, время прихода, ID]], serving, wake}
 var initializing := true      # при регистрации поездки в момент 0 идут через очередь, а не сразу
 
 
@@ -89,6 +102,8 @@ func _init(scene_value: Dictionary, reverse_init := false) -> void:
 	ride_ix.resize(n)
 	leg.resize(n)
 	riding.resize(n)
+	stage.resize(n)
+	rerouted_once.resize(n)
 	next_event.resize(n)
 	trip_start.resize(n)
 	waited.resize(n)
@@ -104,6 +119,8 @@ func _init(scene_value: Dictionary, reverse_init := false) -> void:
 		loc.append(HOME)
 		rerouted.append({})
 		errand.append({})
+		trip_plan.append({})
+		trip_planner.append(planner)
 	# Интервал по спросу (#44): по загрузке первого прохода, затем все поездки планируются заново.
 	if scene.params.demand_load_bp > 0:
 		var first := []
@@ -117,6 +134,14 @@ func _init(scene_value: Dictionary, reverse_init := false) -> void:
 			_choose_plans(id)
 	for id in n:
 		_make_trips(id)
+	base_trips = trips.duplicate()
+	base_plans = plans.duplicate()
+	if scene.has("cordon"):
+		cordon = Cordon.new(planner, scene.cordon)
+		for g in cordon.posts.size():
+			posts.append({"queue": [], "serving": NONE, "wake": NONE})
+		for t in cordon.changes:
+			heap.push([t, NONE, 3, NONE])
 	_make_runs()
 	var order := range(n)
 	var run_order := range(runs.size())
@@ -166,22 +191,29 @@ func _make_trips(id: int) -> void:
 	if out.mode == "none" or back.mode == "none":
 		no_path[id] = 1  # житель остаётся дома и не удаляется
 		return
+	trips[id] = _trip_times(id, out.time_s)
+
+
+func _trip_times(id: int, out_time: int) -> Array:
+	var r: Dictionary = scene.residents[id]
+	var times := []
 	# Расписание: выезд к arrive_by_s по ожидаемому времени пути, обратно в leave_at_s
 	# (на следующие сутки, если leave_at_s раньше arrive_by_s). Выезд до начала сценария пропускается.
 	# Дни перебираются, пока выезд или возвращение суток прибытия раньше конца сценария: выезд к
 	# прибытию после полуночи бывает в предыдущих сутках, в том числе в последних сутках сценария.
-	var out_offset: int = r.arrive_by_s - out.time_s
+	var out_offset: int = r.arrive_by_s - out_time
 	var back_offset: int = r.leave_at_s + (DAY if r.leave_at_s < r.arrive_by_s else 0)
 	var day := 0
 	while day * DAY + mini(out_offset, back_offset) < scene.duration_s:
 		var t_out: int = day * DAY + out_offset
 		var t_back: int = day * DAY + back_offset
 		if t_out >= 0 and t_out < scene.duration_s:
-			trips[id].append([t_out, OUTBOUND])
+			times.append([t_out, OUTBOUND])
 		if t_back < scene.duration_s:
-			trips[id].append([t_back, BACK])
+			times.append([t_back, BACK])
 		day += 1
-	trips[id].sort()
+	times.sort()
+	return times
 
 
 # Рейсы маршрута от первой остановки: интервал по периоду суток; фаза — розыгрыш в первом периоде
@@ -251,7 +283,10 @@ func advance_to(t: int) -> void:
 	while not heap.is_empty() and heap.top()[0] < t:
 		var item: Array = heap.pop()
 		now = item[0]
-		if item[1] >= RUN_BASE:
+		if item[1] >= POST_BASE:
+			if posts[item[3]].wake == now:
+				_post_event(item[3])
+		elif item[1] >= RUN_BASE:
 			_run_event(item[3])
 		elif item[1] == NONE:
 			match item[2]:
@@ -261,6 +296,8 @@ func advance_to(t: int) -> void:
 					_discharge(item[3])
 				2:
 					_hospitalize(item[3])
+				3:
+					_cordon_change()
 		elif next_event[item[1]] == now:  # иначе устаревший ключ
 			next_event[item[1]] = NONE
 			_resident_event(item[1])
@@ -354,6 +391,12 @@ func _settle(id: int, t: int) -> void:
 func _plan(id: int) -> Dictionary:
 	if not rerouted[id].is_empty():
 		return rerouted[id]
+	if trip_plan[id].is_empty():
+		return _planned(id)
+	return trip_plan[id].legs[stage[id]] if trip_plan[id].has("legs") else trip_plan[id]
+
+
+func _planned(id: int) -> Dictionary:
 	match trip_which[id]:
 		TO_CLINIC:
 			return errand[id].there
@@ -369,11 +412,24 @@ func _begin_trip(id: int, which: int) -> void:
 	if decision != GO:
 		return
 	trip_which[id] = which
+	trip_plan[id] = _planned(id)
+	trip_planner[id] = planner
+	if cordon != null and which >= TO_CLINIC:  # после записи зоны могли измениться или исчезнуть
+		trip_plan[id] = _clinic_plan(id, which, false)
+	if cordon != null and cordon.active(now) and not _cordon_trip(id, which):
+		_settle(id, now + 1)
+		return
 	trip_start[id] = now
 	waited[id] = 0
+	rerouted_once[id] = 0
+	stage[id] = 0
+	_log(id, "depart", [trip_plan[id].mode, which] + ([errand[id].building] if which == TO_CLINIC else []))
+	_begin_leg(id)
+
+
+func _begin_leg(id: int) -> void:
 	rerouted[id] = {}
 	var p := _plan(id)
-	_log(id, "depart", [p.mode, which] + ([errand[id].building] if which == TO_CLINIC else []))
 	if p.mode == "transit":
 		ride_ix[id] = 0
 		_walk(id, p.access_s, TO_STOP)
@@ -404,6 +460,8 @@ func _leg_done(id: int) -> void:
 		_settle(id, now)
 	elif leg[id] == TO_STOP:
 		_queue(id)
+	elif trip_plan[id].has("legs") and stage[id] + 1 < trip_plan[id].legs.size():
+		_reach_post(id, trip_plan[id].posts[stage[id]])
 	else:
 		_arrive(id)
 
@@ -456,6 +514,8 @@ func _resident_event(id: int) -> void:
 			_leg_done(id)
 		WAIT:
 			_wait_limit(id)
+		POST:
+			_post_limit(id)
 		_:
 			violations.append("житель %d: событие в состоянии %s" % [id, loc[id]])
 
@@ -469,7 +529,7 @@ func _wait_limit(id: int) -> void:
 	queues[k].erase(id)
 	waited[id] += now - wait_since[id]
 	wait_pos[id] = NONE
-	if rerouted[id].is_empty():
+	if not rerouted_once[id]:
 		var to: Dictionary
 		match trip_which[id]:
 			TO_CLINIC:
@@ -478,9 +538,12 @@ func _wait_limit(id: int) -> void:
 				to = planner.endpoint_building(scene.residents[id].home)
 			_:
 				to = ends[id][BACK if trip_which[id] == OUTBOUND else OUTBOUND]
-		var p: Dictionary = planner.reroute(planner.pos_stop[k], planner.pos_route[k], to, planner.period_at(now))
+		if trip_plan[id].has("legs"):
+			to = _plan(id).to
+		var p: Dictionary = trip_planner[id].reroute(planner.pos_stop[k], planner.pos_route[k], to, planner.period_at(now))
 		if p.mode != "none":
 			rerouted[id] = p
+			rerouted_once[id] = 1
 			if p.mode == "transit":
 				_log(id, "reroute", [p.mode, p.start_stop, p.end_stop])
 				ride_ix[id] = 0
@@ -536,6 +599,133 @@ func _run_event(r: int) -> void:
 		violations.append("рейс %d/%d: пассажиры на конечной" % [run.day, run.number])
 
 
+# ---------- Кордон (#140) ----------
+
+# Путь разовой поездки по правилам, действующим в секунду t.
+func route(t: int, profile: String, from: Dictionary, to: Dictionary, q: int) -> Dictionary:
+	if cordon != null and cordon.active(t):
+		return cordon.regime(t).plan(profile, from, to, q)
+	return planner.choose(profile, from, to, q)
+
+
+# Меняются зоны или посты: стоящие получают новые пути и расписание, начатые поездки идут по прежним.
+# Очередь снятой зоны проходит сразу.
+func _cordon_change() -> void:
+	for g in posts.size():
+		if cordon.zones[cordon.posts[g].zone].to != now:
+			continue
+		var post: Dictionary = posts[g]
+		var waiting: Array = ([post.serving] if post.serving != NONE else []) + post.queue.map(func(x): return x[2])
+		post.serving = NONE
+		post.queue = []
+		post.wake = NONE
+		for id in waiting:
+			_pass_post(id, g)
+	var regime = cordon.regime(now)
+	for id in plans.size():
+		if base_plans[id].is_empty() or no_path[id]:
+			continue
+		plans[id] = base_plans[id]
+		trips[id] = base_trips[id]
+		if regime != null:
+			var r: Dictionary = scene.residents[id]
+			var out: Dictionary = regime.plan(r.profile, ends[id][0], ends[id][1], planner.period_at(r.arrive_by_s))
+			var back: Dictionary = regime.plan(r.profile, ends[id][1], ends[id][0], planner.period_at(r.leave_at_s))
+			plans[id] = [out, back]
+			if out.mode != "none" and cordon.may_work(regime, id, ends[id]):
+				trips[id] = _trip_times(id, out.time_s)
+		trip_cursor[id] = 0
+		if [HOME, PLACE, OUTSIDE].has(loc[id]) and errand[id].is_empty():
+			next_event[id] = NONE
+			initializing = true  # поездки этой секунды — событиями, в порядке ID
+			_settle(id, now)
+			initializing = false
+
+
+# Путь начинающейся поездки по действующим правилам. false — поездки нет: нет пропуска или пути.
+func _cordon_trip(id: int, which: int) -> bool:
+	var regime = cordon.regime(now)
+	if which == OUTBOUND and not cordon.may_work(regime, id, ends[id]):
+		_log(id, "denied", ["pass"])
+		return false
+	trip_planner[id] = regime
+	if trip_plan[id].mode != "none":
+		return true
+	if which == OUTBOUND or which == TO_CLINIC:
+		_log(id, "denied", ["path"])
+		return false
+	# Домой иначе не попасть: обычный путь без контроля.
+	trip_plan[id] = base_plans[id][BACK] if which == BACK else _clinic_plan(id, which, true)
+	trip_planner[id] = planner
+	_log(id, "free")
+	return true
+
+
+# Путь к врачу или от него на эту секунду; free — без кордонов.
+func _clinic_plan(id: int, which: int, free: bool) -> Dictionary:
+	var home: Dictionary = planner.endpoint_building(scene.residents[id].home)
+	var clinic: Dictionary = planner.endpoint_building(errand[id].building)
+	var there := which == TO_CLINIC
+	var ends_of := [home if there else clinic, clinic if there else home]
+	var period: int = errand[id].periods[0 if there else 1]
+	var profile: String = scene.residents[id].profile
+	return planner.choose(profile, ends_of[0], ends_of[1], period) if free else route(now, profile, ends_of[0], ends_of[1], period)
+
+
+func _reach_post(id: int, g: int) -> void:
+	if cordon.zones[cordon.posts[g].zone].to <= now:  # зону сняли, пока житель ехал
+		_pass_post(id, g)
+		return
+	var post: Dictionary = posts[g]
+	post.queue.append([0 if trip_which[id] >= TO_CLINIC else 1, now, id])
+	post.queue.sort()
+	wait_since[id] = now
+	_set_loc(id, POST)
+	_log(id, "post_queue", [g])
+	if trip_which[id] == OUTBOUND or trip_which[id] == TO_CLINIC:
+		_schedule(id, now + cordon.rules.patience_s)
+	if post.wake == NONE:
+		_wake_post(g, now)
+
+
+func _wake_post(g: int, t: int) -> void:
+	posts[g].wake = t
+	heap.push([t, POST_BASE + g, 0, g])
+
+
+# Проверенный проходит, затем пост берёт первого из очереди.
+func _post_event(g: int) -> void:
+	var post: Dictionary = posts[g]
+	post.wake = NONE
+	if post.serving != NONE:
+		var id: int = post.serving
+		post.serving = NONE
+		_pass_post(id, g)
+	if not post.queue.is_empty():
+		post.serving = post.queue.pop_front()[2]
+		next_event[post.serving] = NONE
+		_wake_post(g, now + cordon.rules.service_s)
+
+
+func _pass_post(id: int, g: int) -> void:
+	if loc[id] == POST:
+		waited[id] += now - wait_since[id]
+		next_event[id] = NONE
+	_log(id, "post_pass", [g])
+	stage[id] += 1
+	_begin_leg(id)
+
+
+# Терпение кончилось: домой тем же путём.
+func _post_limit(id: int) -> void:
+	var g: int = trip_plan[id].posts[stage[id]]
+	posts[g].queue = posts[g].queue.filter(func(x): return x[2] != id)
+	waited[id] += now - wait_since[id]
+	_log(id, "post_cancel", [g])
+	_set_loc(id, RETURN)
+	_after(id, now - trip_start[id] - waited[id])
+
+
 # ---------- Выход ----------
 
 func location(id: int) -> Array:
@@ -569,10 +759,12 @@ func snapshot() -> Dictionary:
 		counts[kind] = 0
 	var residents := []
 	for id in loc.size():
+		if loc[id] in [VISIT, HOSPITAL, POST] and not counts.has(loc[id]):  # только в сценах, где бывают
+			counts[loc[id]] = 0
 		counts[loc[id]] += 1
 		residents.append(location(id))
 	var total := 0
-	for kind in KINDS:
+	for kind in counts:
 		total += counts[kind]
 	if total != loc.size():
 		violations.append("t=%d: итоги %d при %d жителях" % [now, total, loc.size()])

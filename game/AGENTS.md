@@ -42,6 +42,7 @@ godot --headless --path game --script ../tests/model/disease_reference.gd -- --u
 godot --headless --path game --script ../tests/model/epidemic_reference.gd    # эталон заражения в поездках (#113), --update — как выше
 godot --headless --path game --script ../tests/model/medicine_reference.gd    # эталон обращения к врачу (#116) и больниц (#117), --update — как выше
 godot --headless --path game --script ../tests/model/measures_reference.gd    # эталон указов, масок, удалённой работы и бюджета (#140), --update — как выше
+godot --headless --path game --script ../tests/model/cordon_reference.gd      # эталон кордона и постов (#140), --update — как выше
 godot --path game                                                           # запустить приложение (карта)
 godot --path game -- --map-dir=/путь/к/участкам                             # другой каталог участков
 godot --path game -- --map-cache-mb=64                                      # другой лимит кеша участков

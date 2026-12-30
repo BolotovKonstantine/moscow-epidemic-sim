@@ -19,6 +19,7 @@ const HOUR := 3600
 const KEYS := ["budget", "checkpoints", "compliance", "decrees", "departures", "estimates", "hospital", "infections",
 		"medicine", "remote", "reports", "skipped", "transitions", "violations"]
 
+var SCENE := {"residents": range(400)}
 var failures := 0
 
 
@@ -73,7 +74,7 @@ func _repeal(t: int, measure: String) -> Dictionary:
 
 # 400 жителей среднего поведения и средних ресурсов, первые 200 — работники.
 func _course(data: Dictionary, days: int) -> Dictionary:
-	var m := Measures.parse(data, 400)
+	var m := Measures.parse(data, SCENE)
 	check(not m.has("error"), "меры: %s" % m.get("error", ""))
 	var profiles := []
 	profiles.resize(400)
@@ -94,7 +95,7 @@ func _test_rejects() -> void:
 	for name in cases:
 		var data := _data([])
 		cases[name].call(data)
-		check(Measures.parse(data, 400).has("error"), "меры приняты: %s" % name)
+		check(Measures.parse(data, SCENE).has("error"), "меры приняты: %s" % name)
 
 
 # Сроки и журнал: [время, событие, номер, мера, остаток].
@@ -155,7 +156,7 @@ func _test_money() -> void:
 # Среднее поведение, средние ресурсы: порог 0,54; житель с u перестаёт в первые сутки, когда
 # 0,54 × усталость ≤ u. После отмены усталость спадает с той же скоростью.
 func _test_fatigue() -> void:
-	var m := Measures.parse(_data([]), 400)
+	var m := Measures.parse(_data([]), SCENE)
 	same([0, 14, 15, 22, 64, 90].map(func(d): return Measures.fatigue(m, d)), [10000, 10000, 9900, 9200, 5000, 5000], "усталость")
 	var data := _data([_issue(0, "masks", ["ride"]), _repeal(80 * DAY, "masks"), _issue(89 * DAY, "masks", ["ride"])])
 	var out := _course(data, 92)

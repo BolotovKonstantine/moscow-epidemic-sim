@@ -96,18 +96,20 @@ static func load_data(data: Dictionary, dir: String) -> Dictionary:
 		Medicine.attach(medicine, moving.scene)
 	var course := {}
 	if data.has("measures"):
-		var measures := Measures.parse(data.measures, n)
+		var measures := Measures.parse(data.measures, moving.scene)
 		if measures.has("error"):
 			return measures
 		course = Measures.run(measures, scene.seed, profiles, scene.duration_s)
 		scene.masks = {"source": measures.source, "receiver": measures.receiver,
 				"changes": course.changes.filter(func(x): return x[1] == "masks").map(func(x): return [x[0], x[2], x[3]])}
+		if course.has("cordon"):
+			moving.scene.cordon = course.cordon
 	moving.scene.duration_s = scene.duration_s
 	moving.scene.checkpoints_s = []
 	var standing: int = places.size()
 	var transitions := []
 	var care := Medicine.nothing()
-	var planner = Mobility.new(moving.scene).planner
+	var mover = Mobility.new(moving.scene)
 	for round in MAX_ROUNDS:
 		var history := []
 		for id in n:
@@ -138,7 +140,7 @@ static func load_data(data: Dictionary, dir: String) -> Dictionary:
 		var next: Array = Disease.run_scene(scene).transitions
 		var next_care := care
 		if not medicine.is_empty():
-			next_care = Medicine.run(medicine, planner, moving.scene, scene.seed, profiles, next, out.log)
+			next_care = Medicine.run(medicine, mover, moving.scene, scene.seed, profiles, next, out.log)
 		if round > 0 and next == transitions and next_care == care:
 			var taken: int = out.log.filter(func(x): return x[2] == "hospital" or x[2] == "discharged").size()
 			if taken != care.stays.reduce(func(sum, x): return sum + 1 + int(x.to_s >= 0), 0):
@@ -261,6 +263,8 @@ static func run_scene(loaded: Dictionary) -> Dictionary:
 		out.estimates = loaded.measures.estimates
 		loaded.remote.sort()
 		out.remote = loaded.remote
+		if loaded.measures.has("cordon"):
+			out.cordon = loaded.moves.filter(func(x): return x[2] in ["denied", "free", "post_queue", "post_pass", "post_cancel"])
 	if not loaded.medicine.is_empty():
 		out.medicine = loaded.care.log
 		if loaded.medicine.has("hospitals"):

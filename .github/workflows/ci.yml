@@ -69,6 +69,7 @@ jobs:
       - run: godot --headless --path game --script ../tests/model/epidemic_reference.gd
       - run: godot --headless --path game --script ../tests/model/medicine_reference.gd
       - run: godot --headless --path game --script ../tests/model/measures_reference.gd
+      - run: godot --headless --path game --script ../tests/model/cordon_reference.gd
       - run: godot --headless --path game --script ../tests/integration/map_tile_loader.gd
       - run: godot --headless --path game --script ../tests/integration/map_streaming.gd
       - run: godot --headless --path game --script ../tests/integration/map_layers.gd
@@ -114,3 +115,4 @@ jobs:
       - run: Godot --headless --path game --script ../tests/model/epidemic_reference.gd
       - run: Godot --headless --path game --script ../tests/model/medicine_reference.gd
       - run: Godot --headless --path game --script ../tests/model/measures_reference.gd
+      - run: Godot --headless --path game --script ../tests/model/cordon_reference.gd
