@@ -31,6 +31,7 @@ func _initialize() -> void:
 	_test_paths()
 	_test_queue()
 	_test_priority_and_lift()
+	_test_clinic_after_lift()
 	_test_far_zone()
 	_test_decrees()
 	_test_scene()
@@ -172,10 +173,28 @@ func _test_priority_and_lift() -> void:
 	sim.advance_to(sim.now + 5)
 	for id in [3, 2, 0]:
 		sim._reach_post(id, 0)
+	var counts: Dictionary = sim.snapshot().counts
+	same([counts.post, counts.values().reduce(func(a, b): return a + b)], [4, 5], "снимок с очередью у поста")
 	sim.advance_to(9 * HOUR + 50)
 	var passed: Array = sim.log.filter(func(x): return x[2] == "post_pass")
 	same(passed.map(func(x): return [x[0] - 9 * HOUR, x[1]]), [[-21, 4], [-12, 2], [-3, 0], [0, 3]], "врач первым, снятие зоны")
 	check(sim.posts[0].queue.is_empty() and sim.posts[0].serving == -1, "после снятия у поста никого")
+
+
+# К врачу записались при кордоне, поехали после снятия: путь обычный, без объезда и поста.
+func _test_clinic_after_lift() -> void:
+	var scene := _scene([_resident(0, 1)])  # без пропуска, поэтому утром дома
+	scene.cordon = _cordon({}, [0], 0, 9 * HOUR)
+	var sim = Mobility.new(scene)
+	var ends := [sim.planner.endpoint_building(0), sim.planner.endpoint_building(1)]
+	var there: Dictionary = sim.route(0, "other", ends[0], ends[1], 0)
+	var back: Dictionary = sim.route(0, "other", ends[1], ends[0], 0)
+	check(there.has("legs") and back.has("legs"), "запись при кордоне — через пост")
+	sim.set_errands([{"id": 0, "begin_s": 10 * HOUR, "depart_s": 10 * HOUR, "by_s": 11 * HOUR, "until_s": 11 * HOUR + 1800,
+			"building": 1, "there": there, "back": back, "periods": [0, 0]}])
+	sim.advance_to(DAY)
+	var trips: Array = sim.log.filter(func(x): return x[0] >= 10 * HOUR and x[0] < 13 * HOUR)
+	same(trips.map(func(x): return [x[0] - 10 * HOUR, x[2]]), [[0, "depart"], [1000, "arrive"], [HOUR + 1800, "depart"], [HOUR + 2800, "arrive"]], "к врачу после снятия")
 
 
 # Зона, которую не задевает ни один путь, ничего не меняет.

@@ -414,6 +414,8 @@ func _begin_trip(id: int, which: int) -> void:
 	trip_which[id] = which
 	trip_plan[id] = _planned(id)
 	trip_planner[id] = planner
+	if cordon != null and which >= TO_CLINIC:  # после записи зоны могли измениться или исчезнуть
+		trip_plan[id] = _clinic_plan(id, which, false)
 	if cordon != null and cordon.active(now) and not _cordon_trip(id, which):
 		_settle(id, now + 1)
 		return
@@ -646,22 +648,28 @@ func _cordon_trip(id: int, which: int) -> bool:
 	if which == OUTBOUND and not cordon.may_work(regime, id, ends[id]):
 		_log(id, "denied", ["pass"])
 		return false
-	if which == TO_CLINIC or which == FROM_CLINIC:
-		var home: Dictionary = planner.endpoint_building(scene.residents[id].home)
-		var clinic: Dictionary = planner.endpoint_building(errand[id].building)
-		trip_plan[id] = regime.plan(scene.residents[id].profile, home if which == TO_CLINIC else clinic,
-				clinic if which == TO_CLINIC else home, errand[id].periods[0 if which == TO_CLINIC else 1])
 	trip_planner[id] = regime
 	if trip_plan[id].mode != "none":
 		return true
 	if which == OUTBOUND or which == TO_CLINIC:
 		_log(id, "denied", ["path"])
 		return false
-	# Домой иначе не попасть: прежний путь без контроля.
-	trip_plan[id] = base_plans[id][BACK] if which == BACK else errand[id].back
+	# Домой иначе не попасть: обычный путь без контроля.
+	trip_plan[id] = base_plans[id][BACK] if which == BACK else _clinic_plan(id, which, true)
 	trip_planner[id] = planner
 	_log(id, "free")
 	return true
+
+
+# Путь к врачу или от него на эту секунду; free — без кордонов.
+func _clinic_plan(id: int, which: int, free: bool) -> Dictionary:
+	var home: Dictionary = planner.endpoint_building(scene.residents[id].home)
+	var clinic: Dictionary = planner.endpoint_building(errand[id].building)
+	var there := which == TO_CLINIC
+	var ends_of := [home if there else clinic, clinic if there else home]
+	var period: int = errand[id].periods[0 if there else 1]
+	var profile: String = scene.residents[id].profile
+	return planner.choose(profile, ends_of[0], ends_of[1], period) if free else route(now, profile, ends_of[0], ends_of[1], period)
 
 
 func _reach_post(id: int, g: int) -> void:
@@ -751,10 +759,12 @@ func snapshot() -> Dictionary:
 		counts[kind] = 0
 	var residents := []
 	for id in loc.size():
+		if loc[id] in [VISIT, HOSPITAL, POST] and not counts.has(loc[id]):  # только в сценах, где бывают
+			counts[loc[id]] = 0
 		counts[loc[id]] += 1
 		residents.append(location(id))
 	var total := 0
-	for kind in KINDS:
+	for kind in counts:
 		total += counts[kind]
 	if total != loc.size():
 		violations.append("t=%d: итоги %d при %d жителях" % [now, total, loc.size()])
