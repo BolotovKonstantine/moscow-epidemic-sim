@@ -168,6 +168,37 @@ struct Town {
 	}
 };
 
+// Отмена по номеру: отозванная замена не трогает действующий указ, а отменённый указ — замену.
+void test_repeal_by_index() {
+	const Town town(1000);
+	WorkerPool pool(1);
+	MeasuresSim sim;
+	MeasureSettings s = settings();
+	s.budget_start = 100.0;
+	CHECK(sim.init(s, 1, town.profile.data(), town.worker.data(), 1000, 300, pool).ok());
+	const auto repeal = [&](uint32_t t, int64_t index) {
+		Command c = decree(t, kCommandRepeal, Measure::masks);
+		c.value = index + 1;
+		sim.apply_command(c);
+	};
+	for (uint32_t t = 0; t <= 4 * kDay; t += 300) {
+		if (t == 0) {
+			sim.apply_command(decree(t, kCommandDecree, Measure::masks, kMaskRide));
+		} else if (t == kDay + kHour || t == 2 * kDay + kHour) {
+			sim.apply_command(decree(t, kCommandDecree, Measure::masks, kMaskVisit));
+		} else if (t == kDay + 2 * kHour) {
+			repeal(t, 1);
+			CHECK(sim.preparing(Measure::masks) == nullptr);
+		} else if (t == 2 * kDay + 2 * kHour) {
+			repeal(t, 0);
+			CHECK(sim.preparing(Measure::masks) != nullptr);
+		}
+		sim.begin(t);
+		const Decree *now = sim.in_force(Measure::masks);
+		CHECK((now == nullptr ? -1 : int(now->index)) == (t < kDay ? -1 : t < 3 * kDay ? 0 : t < 3 * kDay + kHour ? -1 : 2));
+	}
+}
+
 // Доли соблюдающих по профилям, секунда вступления и усталость на 200 000 жителей.
 void test_shares() {
 	const uint32_t n = 200000;
@@ -247,6 +278,11 @@ void test_rejects() {
 	CHECK(sim.check_command(decree(0, kCommandDecree, Measure::masks, kMaskRide)).ok());
 	CHECK(sim.check_command(decree(0, kCommandDecree, Measure::remote)).ok());
 	CHECK(sim.check_command(decree(0, kCommandRepeal, Measure::masks)).ok());
+	Command third = decree(0, kCommandRepeal, Measure::masks);
+	third.value = 3;
+	CHECK(sim.check_command(third).ok());
+	third.value = -1;
+	CHECK(!sim.check_command(third).ok());
 	CHECK(!sim.check_command(decree(0, kCommandDecree, Measure::masks)).ok());
 	CHECK(!sim.check_command(decree(0, kCommandDecree, Measure::masks, kMaskRide | 16)).ok());
 	CHECK(!sim.check_command(decree(0, kCommandDecree, Measure::masks, 1)).ok());
@@ -270,6 +306,7 @@ int main(int argc, char **argv) {
 	}
 	test_rejects();
 	test_shares();
+	test_repeal_by_index();
 	for (const char *name : { "measures_mini", "measures_clinic", "cordon_mini" }) {
 		test_scene(argv[1], name, 1, 24 * kDay);
 		test_scene(argv[1], name, 4, 300);

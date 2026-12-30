@@ -233,6 +233,11 @@ Status MeasuresSim::check_command(const Command &c) const {
 		}
 		return Status::success();
 	}
+	if (c.kind == kCommandRepeal) {
+		return c.target < uint32_t(kMeasures) && c.value >= 0 && c.value <= int64_t(UINT32_MAX)
+				? Status::success()
+				: Status::error(StatusCode::invalid_argument, "Указ: неизвестная мера или номер указа");
+	}
 	const bool places = c.kind == kCommandDecree && c.target == uint32_t(Measure::masks);
 	if (!is_command(c.kind) || c.target >= uint32_t(kMeasures) || (places ? c.value < 1 || (c.value & ~int64_t(kMaskPlaces)) != 0 : c.value != 0)) {
 		return Status::error(StatusCode::invalid_argument, "Указ: неизвестная мера или места");
@@ -493,11 +498,12 @@ void MeasuresSim::apply_command(const Command &c) {
 	const int m = int(c.target);
 	State &s = state_[m];
 	if (c.kind == kCommandRepeal) {
-		if (s.pending) {
+		const auto named = [&](const Decree &decree) { return c.value == 0 || c.value == int64_t(decree.index) + 1; };
+		if (s.pending && named(s.next)) {
 			note(t, DecreeEvent::withdrawn, s.next.index, m);
 			s.pending = false;
 		}
-		s.ending = s.ending || s.active;
+		s.ending = s.ending || (s.active && named(s.now));
 		return;
 	}
 	Decree decree;

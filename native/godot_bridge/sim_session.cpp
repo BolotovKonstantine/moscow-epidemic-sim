@@ -714,7 +714,7 @@ void SimSession::repeal_decree(const String &measure, int64_t index) {
 	}
 	for (int m = 0; m < mesim::kMeasures; ++m) {
 		if (measure == String(mesim::measure_name(mesim::Measure(m)))) {
-			push_command(mesim::kCommandRepeal, uint32_t(m), 0);
+			push_command(mesim::kCommandRepeal, uint32_t(m), index + 1);
 		}
 	}
 }

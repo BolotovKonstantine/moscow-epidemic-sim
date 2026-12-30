@@ -770,13 +770,32 @@ void test_scene(const std::string &dir, const std::string &name, unsigned thread
 	for (const json::Value &p : data.get("initial")->items) {
 		CHECK(sim.infect(uint32_t(inum(p.get("person"))), p.get("stage")->string == "Ip").ok());
 	}
+	// Смены, пропавшие из-за болезни к секунде t, по эталону: и посреди приёма, и в больнице.
+	std::vector<std::pair<uint32_t, uint32_t>> missed;
+	if (decrees != nullptr) {
+		for (const json::Value &x : expected.get("absent")->items) {
+			const uint32_t id = uint32_t(inum(&x.items[1]));
+			Shift shift;
+			if (x.items[2].string == "illness" && schedule.last_shift(id, uint32_t(inum(&x.items[0])) * kDay + arrive_by[id], shift)) {
+				missed.emplace_back(shift.out, shift.length_s);
+			}
+		}
+	}
+	auto illness_by = [&](uint32_t t) {
+		uint64_t sum = 0;
+		for (const auto &[out, length] : missed) {
+			sum += out < t ? length : 0;
+		}
+		return sum;
+	};
 	auto advance = [&](uint32_t t) {
 		while (mobility.now() < t) {
 			uint32_t to = std::min(t, mobility.now() + step);
 			if (decrees != nullptr) {  // границы интервалов — как у сессии
 				const uint32_t now = mobility.now();
-				if (now % kDay == 0) {
+				if (now % kDefaultIntervalS == 0) {
 					lost.add(mobility.take_lost_work());
+					CHECK(cordon != nullptr || lost.illness_s == illness_by(now));  // с кордоном выезды сдвигает объезд
 				}
 				to = std::min(to, (now / kDefaultIntervalS + 1) * kDefaultIntervalS);
 				if (now % kDefaultIntervalS == 0) {

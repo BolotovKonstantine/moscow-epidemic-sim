@@ -1314,6 +1314,12 @@ LostWork MobilitySim::take_lost_work() {
 		out.illness_s += shifts_between(id, since, now_);
 		since = now_;
 	}
+	for (ActiveErrand &e : errands_) {  // приём, который ещё не закончился
+		if (!e.done) {
+			out.illness_s += shifts_between(e.errand.id, e.since, now_);
+			e.since = now_;
+		}
+	}
 	return out;
 }
 

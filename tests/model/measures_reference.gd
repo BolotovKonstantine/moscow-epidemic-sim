@@ -127,6 +127,16 @@ func _test_decrees() -> void:
 			[DAY + 10 * HOUR, "masks", ["ride"]], [3 * DAY + 5 * HOUR, "masks", ["ride", "visit"]], [4 * DAY, "remote", []],
 			[5 * DAY, "remote", []], [6 * DAY, "masks", []]], "смены мер")
 	check(out.changes[0][3] == out.changes[1][3], "замена указа меняет соблюдающих")
+	# Отмена по номеру: замену отозвали, маски остались; потом прежний указ отменён, а замена вступает.
+	var one := func(t: int, decree: int) -> Dictionary:
+		var c := _repeal(t, "masks")
+		c["decree"] = decree
+		return c
+	out = _course(_data([_issue(0, "masks", ["ride"]), _issue(DAY + HOUR, "masks", ["visit"]), one.call(DAY + 2 * HOUR, 1),
+			_issue(2 * DAY + HOUR, "masks", ["visit"]), one.call(2 * DAY + 2 * HOUR, 0)]), 5)
+	same(out.log.map(func(x): return x.slice(0, 3)), [[0, "issued", 0], [DAY, "in_force", 0], [DAY + HOUR, "issued", 1],
+			[DAY + 2 * HOUR, "withdrawn", 1], [2 * DAY + HOUR, "issued", 2], [3 * DAY, "repealed", 0],
+			[3 * DAY + HOUR, "in_force", 2]], "отмена по номеру")
 	same(_course(_data([]), 3).changes, [], "без указов меры не действуют")
 
 
