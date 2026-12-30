@@ -43,6 +43,16 @@ static func distance(a: Array, b: Array) -> float:
 	return sqrt(dx * dx + dy * dy)
 
 
+# Длина пешего участка: по прямой. Кордон (#140) считает её в обход зоны.
+func walk_m(a: Array, b: Array) -> float:
+	return distance(a, b)
+
+
+# Подходит ли дереву центр ячейки начала пути; кордон запрещает центр по другую сторону границы.
+func cell_usable(_center: Array, _origin: Array) -> bool:
+	return true
+
+
 static func round_s(x: float) -> int:
 	return int(floor(x + 0.5))
 
@@ -366,7 +376,7 @@ func _seeds(center: Array, radius: float) -> Array:
 	for s in scene.stops.size():
 		if not stop_board[s]:  # остальные остановки ни к чему не ведут: с A(s) только посадка
 			continue
-		var d := distance(center, scene.stops[s].pos)
+		var d := walk_m(center, scene.stops[s].pos)
 		if d <= radius:
 			seeds.append([s, walk_s(d)])
 	return seeds
@@ -379,7 +389,7 @@ func _end_stops(dest: Array) -> Array:
 	for s in scene.stops.size():
 		if not stop_alight[s]:
 			continue
-		var d := distance(dest, scene.stops[s].pos)
+		var d := walk_m(dest, scene.stops[s].pos)
 		if d <= params.access_radius_m:
 			near.append([d, s])
 	near.sort()
@@ -428,7 +438,7 @@ func _path_from_tree(tree: Dictionary, origin: Array, dest: Array) -> Dictionary
 			i = j + 2
 		rides.append({"route": pos_route[board_k], "board": pos_index[board_k],
 				"alight": pos_index[alight_k], "walk_after_s": walk_after})
-	var access := walk_s(distance(origin, scene.stops[start_stop].pos))
+	var access := walk_s(walk_m(origin, scene.stops[start_stop].pos))
 	return {"mode": "transit", "start_stop": start_stop, "end_stop": best_stop, "access_s": access,
 			"egress_s": best_egress, "rides": rides, "time_s": access + core_s + best_egress}
 
@@ -439,12 +449,14 @@ func transit_path(origin: Array, dest: Array, q: int) -> Dictionary:
 	var cell: float = params.cell_size_m
 	var center := [(floor(origin[0] / cell) + 0.5) * cell, (floor(origin[1] / cell) + 0.5) * cell]
 	var radius: float = params.access_radius_m + cell * sqrt(2.0) / 2.0
-	var path := _path_from_tree(_tree(_seeds(center, radius), q), origin, dest)
-	if path.is_empty():
-		return path
-	if distance(origin, scene.stops[path.start_stop].pos) <= params.access_radius_m:
-		path.tree = "cell"
-		return path
+	var path := {}
+	if cell_usable(center, origin):
+		path = _path_from_tree(_tree(_seeds(center, radius), q), origin, dest)
+		if path.is_empty():
+			return path
+		if walk_m(origin, scene.stops[path.start_stop].pos) <= params.access_radius_m:
+			path.tree = "cell"
+			return path
 	path = _path_from_tree(_tree(_seeds(origin, params.access_radius_m), q), origin, dest)
 	if not path.is_empty():
 		path.tree = "origin"
@@ -473,7 +485,7 @@ func choose(profile: String, from: Dictionary, to: Dictionary, q: int) -> Dictio
 		if drive != NONE:
 			var parking: int = (params.parking_s if from.parking else 0) + (params.parking_s if to.parking else 0)
 			return {"mode": "car", "time_s": drive + parking}
-	var walk := walk_s(distance(from.pos, to.pos))
+	var walk := walk_s(walk_m(from.pos, to.pos))
 	var transit := transit_path(from.pos, to.pos, q)
 	if walk <= params.walk_only_max_s and (transit.is_empty() or walk <= transit.time_s):
 		return {"mode": "walk", "time_s": walk}
@@ -489,7 +501,7 @@ func choose(profile: String, from: Dictionary, to: Dictionary, q: int) -> Dictio
 # по правилу choose без машины: пешком от остановки, транспорт, пешком до walk_fallback_max_s.
 func reroute(stop: int, skip_route: int, to: Dictionary, q: int) -> Dictionary:
 	var from: Array = scene.stops[stop].pos
-	var walk := walk_s(distance(from, to.pos))
+	var walk := walk_s(walk_m(from, to.pos))
 	var transit := _path_from_tree(_tree(_seeds(from, params.access_radius_m), q, skip_route), from, to.pos)
 	if walk <= params.walk_only_max_s and (transit.is_empty() or walk <= transit.time_s):
 		return {"mode": "walk", "time_s": walk}
