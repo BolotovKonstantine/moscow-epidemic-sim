@@ -228,6 +228,7 @@ void HospitalSim::take_changes(const std::vector<StageRecord> &changes, std::vec
 				note(s.time, r, HospitalEventKind::release);
 			} else if (s.to == Stage::D) {
 				note(s.time, r, HospitalEventKind::death);
+				mobility_->hospital_death(s.id, s.time);
 			} else {
 				note(s.time, r, HospitalEventKind::discharge);
 				moves.push_back({ r.id, 0, false });

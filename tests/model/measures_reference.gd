@@ -31,8 +31,8 @@ func _initialize() -> void:
 	_test_pair_masks()
 	_test_wagon()
 	_test_mask_frequency()
-	_test_scene("measures_mini", "epidemic_mini")
-	_test_scene("measures_clinic", "clinic_mini")
+	_test_scene("measures_mini")
+	_test_scene("measures_clinic")
 	print("FAIL: %d" % failures if failures else "OK: все проверки эталона мер пройдены")
 	quit(1 if failures else 0)
 
@@ -284,7 +284,7 @@ func _load(path: String) -> Dictionary:
 	return loaded
 
 
-func _test_scene(name: String, plain_name: String) -> void:
+func _test_scene(name: String) -> void:
 	print(name)
 	var root := ProjectSettings.globalize_path("res://").path_join(SCENES).simplify_path()
 	var dir := root.path_join(name)
@@ -294,7 +294,7 @@ func _test_scene(name: String, plain_name: String) -> void:
 	var out := Reference.run_scene(loaded)
 	same(out.violations, [], "нарушения")
 	_test_remote(loaded, out)
-	_test_strength_zero(dir, root.path_join(plain_name))
+	_test_strength_zero(dir)
 	var base := JSON.stringify(Disease.run_scene(loaded.scene), "", true)
 	same(JSON.stringify(Disease.run_scene(loaded.scene, [7001, 1, 90000], true), "", true) == base, true, "порции не меняют результат")
 	var other: Dictionary = loaded.scene.duplicate()
@@ -323,17 +323,19 @@ func _test_remote(loaded: Dictionary, out: Dictionary) -> void:
 
 
 # Маски без эффекта и удалённая работа, которая никому не подходит, не меняют болезнь и поездки.
-func _test_strength_zero(dir: String, plain_dir: String) -> void:
+func _test_strength_zero(dir: String) -> void:
 	var data: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(dir.path_join("scene.json")))
 	data.measures.masks.source_factor = 1.0
 	data.measures.masks.receiver_factor = 1.0
 	data.measures.remote.eligible = [0, 0, 0, 0]
-	var expected: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(plain_dir.path_join("expected.json")))
+	var plain: Dictionary = data.duplicate()
+	plain.erase("measures")
+	var expected := Reference.run_scene(Reference.load_data(plain, dir))
 	var loaded := Reference.load_data(data, dir)
 	check(not loaded.has("error"), "мера нулевой силы: %s" % loaded.get("error", ""))
 	var out := Reference.run_scene(loaded)
 	for key in expected:
-		same(JSON.parse_string(JSON.stringify(out[key])) == expected[key], true, "мера нулевой силы меняет %s" % key)
+		same(out[key] == expected[key], true, "мера нулевой силы меняет %s" % key)
 
 
 func _test_expected(dir: String, out: Dictionary) -> void:

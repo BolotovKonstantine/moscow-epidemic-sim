@@ -14,6 +14,7 @@ var polygon := PackedVector2Array()  # граница: из ответа ядр�
 var streets: Array = []              # {inner, outer, position, edge_s} из ответа ядра
 var posts: Array[int] = []           # номера выбранных улиц
 var standing := {}                   # улица Vector2i(inner, outer) → номер поста действующего кордона
+var working := {}                    # номера постов, которые уже пропускают
 var preview := {}                    # последний ответ ядра; {} — ещё не пришёл
 
 
@@ -107,6 +108,28 @@ func removed() -> Array[int]:
 	for key: Vector2i in standing:
 		if not kept.has(key):
 			out.append(standing[key])
+	return out
+
+
+## Последний пропускающий пост снять нельзя: новые ещё готовятся.
+func keeps_working() -> bool:
+	var gone := removed()
+	return gone.is_empty() or working.keys().any(func(number): return not gone.has(number))
+
+
+## Команды по порядку: улица Vector2i — добавить пост, номер int — снять. Постов никогда не больше max_posts.
+func changes(max_posts: int) -> Array:
+	var out := []
+	var add := added()
+	var remove := removed()
+	var count := standing.size()
+	while not add.is_empty() or not remove.is_empty():
+		if not add.is_empty() and (count < max_posts or remove.is_empty()):
+			out.append(add.pop_front())
+			count += 1
+		else:
+			out.append(remove.pop_front())
+			count -= 1
 	return out
 
 

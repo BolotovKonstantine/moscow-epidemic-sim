@@ -30,7 +30,13 @@
     "booking_lead_h": 2,
     "test_sensitivity": 0.7,
     "isolation_days": 7,
-    "isolation": {"behavior": [0.5, 0.8, 0.95, 1.0], "resources": [0.8, 0.95, 1.0, 1.0]}
+    "isolation": {"behavior": [0.5, 0.8, 0.95, 1.0], "resources": [0.8, 0.95, 1.0, 1.0]},
+    "hospitals": [7, 8],
+    "hospital_areas": [5000, 11000],
+    "beds_per_1000": 90,
+    "transfer_h": 1.5,
+    "report_delay_h": 12,
+    "hospital_death_factor": 0.9
   },
   "measures": {
     "compliance": [0.3, 0.6, 0.85, 0.95],

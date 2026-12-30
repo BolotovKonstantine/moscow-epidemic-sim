@@ -330,9 +330,11 @@ func _sync_posts(measures: Dictionary, prices: Dictionary) -> void:
 		lines.append("Новых %d, работают с суток %d, %02d:%02d" % [added, from / 86400 + 1, from % 86400 / 3600, from % 3600 / 60])
 	if removed > 0:
 		lines.append("Снять %d" % removed)
+	if not draft.keeps_working():
+		lines.append("Оставьте хотя бы один работающий пост, пока новые готовятся")
 	_editor_text.text = "\n".join(lines)
 	_apply.text = "Применить" if added == 0 else "Применить за %s" % SessionPanel.number(price)
-	_apply.disabled = _client.waiting or added + removed == 0 or draft.posts.is_empty() or price > int(measures.money)
+	_apply.disabled = _client.waiting or added + removed == 0 or not draft.keeps_working() or price > int(measures.money)
 	_apply.tooltip_text = "Не хватает денег" if price > int(measures.money) else ""
 
 
@@ -351,6 +353,8 @@ func edit_posts(index: int) -> void:
 			for p: Dictionary in d.posts:
 				if not p.removed:
 					value.standing[Vector2i(p.inner, p.outer)] = int(p.number)
+					if p.working or not d.active:
+						value.working[int(p.number)] = true
 			_open_draft(value)
 			_client.preview_cordon(d.polygon, index)
 
@@ -406,11 +410,11 @@ func apply_draft() -> void:
 	if draft.decree < 0:
 		_client.issue_cordon(draft.points, draft.post_streets())
 	else:
-		# Сначала новые посты: последний работающий снять нельзя.
-		for street in draft.added():
-			_client.add_cordon_post(draft.decree, street.x, street.y)
-		for number in draft.removed():
-			_client.remove_cordon_post(draft.decree, number)
+		for change in draft.changes(int(_measures().prices.cordon.max_posts)):
+			if change is Vector2i:
+				_client.add_cordon_post(draft.decree, change.x, change.y)
+			else:
+				_client.remove_cordon_post(draft.decree, change)
 	cancel_draft()
 
 

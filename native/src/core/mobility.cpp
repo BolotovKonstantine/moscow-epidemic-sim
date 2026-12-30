@@ -1319,6 +1319,14 @@ LostWork MobilitySim::take_lost_work() {
 
 // ---------- Больница (#117) ----------
 
+void MobilitySim::hospital_death(uint32_t id, uint32_t t) {
+	const auto stay = in_hospital_.find(id);
+	if (stay != in_hospital_.end()) {
+		lanes_[0]->lost.illness_s += shifts_between(id, stay->second, t);
+		in_hospital_.erase(stay);
+	}
+}
+
 Status MobilitySim::move_hospital(const std::vector<HospitalMove> &moves) {
 	for (const HospitalMove &m : moves) {
 		if (m.id >= pop_.persons || (m.admitted && (m.building >= net_->buildings || !can_admit(m.id))) ||

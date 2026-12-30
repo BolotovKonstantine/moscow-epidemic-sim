@@ -68,6 +68,12 @@ func _test_draft() -> void:
 	draft.toggle_post(1, 8)
 	draft.toggle_post(3, 8)
 	check(draft.added() == [Vector2i(100, 1100)] and draft.removed() == [0], "разница постов: +%s −%s" % [draft.added(), draft.removed()])
+	# Замена при полном числе постов: сначала снять, иначе новый не поместится; последний работающий остаётся.
+	check(draft.changes(2) == [0, Vector2i(100, 1100)] and draft.changes(8) == [Vector2i(100, 1100), 0], "порядок замены: %s" % [draft.changes(2)])
+	draft.working = {0: true, 1: true}
+	check(draft.keeps_working(), "второй пост работает")
+	draft.working = {0: true}
+	check(not draft.keeps_working(), "снят последний работающий пост")
 
 
 ## Снимок на time; при равном времени — новее прежнего.

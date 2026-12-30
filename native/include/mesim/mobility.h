@@ -444,6 +444,8 @@ public:
 	PostStatus post_status(uint32_t post) const;
 	// Между окнами движения: пропавшее с прошлого вызова.
 	LostWork take_lost_work();
+	// Пациент умер в больнице в секунду t: дальше его смены не считаются. Между окнами движения.
+	void hospital_death(uint32_t id, uint32_t t);
 	const RoutePoint &point(uint32_t code) const;  // точка конца поездки или поста
 	// Спланировать разовые поездки между окнами потоками и буферами движения; пути — в общий кеш.
 	Status plan_trips(const std::vector<TripRequest> &requests, TripPlan *out);
