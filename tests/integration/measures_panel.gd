@@ -35,6 +35,7 @@ func _initialize() -> void:
 	var seen := await _play(true)
 	var plain := await _play(false)
 	check(not seen.is_empty() and seen == plain, "панель и камера меняют расчёт: %s и %s" % [seen, plain])
+	await _test_confirm()
 	DirAccess.remove_absolute(scenario)
 	print("FAIL: %d" % failures if failures else "OK: все проверки панели мер пройдены")
 	quit(1 if failures else 0)
@@ -212,6 +213,8 @@ func _play(with_panel: bool) -> String:
 	check(of(snap, "cordon")[0].active and of(snap, "cordon")[0].posts[0].working, "кордон действует: %s" % [of(snap, "cordon")])
 	if with_panel:
 		check(map.cordons.decrees.size() == 1, "зона на карте")
+		check(MapCordonLayer.post_text({"waiting": 1200, "max_wait_s": 61, "passed": 7}) == "Ждут %s, до 2 мин\nПрошли 7" % SessionPanel.number(1200),
+				"загрузка поста")
 		map.meters_per_pixel = 1.0
 		map.people.update_view(Rect2(35000, 36000, 2000, 2000), 1.0)
 		await click(panel._rows[int(zone.index)].posts)
@@ -255,3 +258,27 @@ func _play(with_panel: bool) -> String:
 			node.queue_free()
 	await process_frame
 	return hash
+
+
+# Указ на ходу: ожидание кончается не раньше снимка, в котором он уже исполнен.
+func _test_confirm() -> void:
+	var client := SimSessionClient.new()
+	root.add_child(client)
+	client.start(ProjectSettings.globalize_path("res://").path_join(FIXTURE).simplify_path(), scenario, ProjectSettings.globalize_path("user://test-person-store"))
+	while not client.is_ready() and client.status.get("state") != "failed":
+		await process_frame
+	client.set_speed_index(SimSessionClient.SPEEDS.size() - 1)
+	for i in 8:
+		var issue := i % 2 == 0
+		if issue:
+			client.issue_decree("remote")
+		else:
+			client.repeal_decree("remote", int(of(client.snapshot, "remote")[0].index))
+		var started := Time.get_ticks_msec()
+		while client.waiting and Time.get_ticks_msec() - started < WAIT_MSEC:
+			await process_frame
+		check(not client.waiting and of(client.snapshot, "remote").size() == int(issue), "указ %d подтверждён раньше, чем исполнен: %s" % [i, client.snapshot.measures.log])
+		if failures > 0:
+			break
+	client.stop()
+	client.queue_free()

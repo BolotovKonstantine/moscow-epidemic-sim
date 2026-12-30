@@ -444,8 +444,8 @@ public:
 	PostStatus post_status(uint32_t post) const;
 	// Между окнами движения: пропавшее с прошлого вызова.
 	LostWork take_lost_work();
-	// Пациент умер в больнице в секунду t: дальше его смены не считаются. Между окнами движения.
-	void hospital_death(uint32_t id, uint32_t t);
+	// Житель умер в секунду t: дальше его смены не считаются, ни в больнице, ни на приёме. Между окнами движения.
+	void death(uint32_t id, uint32_t t);
 	const RoutePoint &point(uint32_t code) const;  // точка конца поездки или поста
 	// Спланировать разовые поездки между окнами потоками и буферами движения; пути — в общий кеш.
 	Status plan_trips(const std::vector<TripRequest> &requests, TripPlan *out);
@@ -579,7 +579,7 @@ private:
 	// Разовые поездки по возрастанию ID; законченные помечает поток жителя, убирает start_errands.
 	struct ActiveErrand {
 		Errand errand;
-		uint32_t since = 0;  // с этой секунды смены, пропущенные из-за поездки, ещё не сосчитаны
+		uint32_t since = 0;  // с этой секунды смены, пропущенные из-за поездки, ещё не сосчитаны; UINT32_MAX — умер
 		bool done = false;
 		bool free = false;  // обратно — прежним путём без контроля
 	};

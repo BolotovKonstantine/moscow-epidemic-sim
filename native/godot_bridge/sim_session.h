@@ -58,6 +58,7 @@ public:
 	// Меры мэра (#147). Указ вступает в очередь команд на ближайшей границе интервала; на паузе — при
 	// продолжении. measure — masks, remote; places — виды мест масок. Отмена кордона — по номеру указа.
 	void issue_decree(const String &measure, const PackedStringArray &places);
+	int64_t get_decrees_sent() const;
 	void repeal_decree(const String &measure, int64_t index);
 	// Зона: предварительный расчёт в потоке ядра, ответ — get_cordon_preview() ({request, ok, message, polygon,
 	// area_km2, persons, stops, streets}); пусто, пока ответа на последний запрос нет.
@@ -100,6 +101,8 @@ private:
 	mesim::SnapshotRequest request_;
 	std::vector<mesim::Command> commands_;  // ждут границы интервала (время ставит поток расчёта)
 	uint64_t request_version_ = 0;
+	// Указы по порядку отправки: отданы интерфейсом; приняты потоком расчёта; исполнены границей интервала.
+	int64_t decrees_sent_ = 0, decrees_taken_ = 0, decrees_done_ = 0;
 	struct CordonDraft {
 		mesim::Polygon points;
 		std::vector<std::pair<uint32_t, uint32_t>> streets;
@@ -128,6 +131,7 @@ private:
 	static constexpr int kBuffers = 3;
 	mutable std::mutex snapshot_mutex_;
 	mesim::Snapshot buffers_[kBuffers];
+	int64_t buffer_decrees_[kBuffers] = {};  // сколько указов уже исполнено к снимку
 	uint64_t buffer_version_[kBuffers] = {};
 	int readers_[kBuffers] = {};
 	int published_ = -1;

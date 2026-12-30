@@ -41,6 +41,8 @@ func _draw() -> void:
 		for p: Dictionary in d.posts:
 			if not p.removed or p.waiting > 0:
 				_mark(p.position, MapTheme.CORDON_POST_PX, MapTheme.CORDON if p.working else MapTheme.POINT_OUTLINE, MapTheme.CORDON)
+				if d.active and _mpp <= MapTheme.CORDON_TEXT_MPP:
+					_post_label(p)
 	if draft == null:
 		return
 	_zone(draft.polygon, MapTheme.CORDON_DRAFT, true)
@@ -53,6 +55,21 @@ func _draw() -> void:
 		for p in draft.points:
 			var half := MapTheme.CORDON_POINT_PX * _mpp
 			draw_rect(Rect2(p - Vector2(half, half), Vector2(half, half) * 2.0), MapTheme.CORDON_DRAFT)
+
+
+## Загрузка одного поста: по ней видно, какой перегружен.
+static func post_text(p: Dictionary) -> String:
+	return "Ждут %s, до %d мин\nПрошли %s" % [SessionPanel.number(p.waiting), ceili(p.max_wait_s / 60.0), SessionPanel.number(p.passed)]
+
+
+func _post_label(p: Dictionary) -> void:
+	var font := ThemeDB.fallback_font
+	draw_set_transform(p.position, 0.0, Vector2(_mpp, _mpp))
+	var at := Vector2(MapTheme.CORDON_POST_PX + 5.0, 16.0)   # ниже линии границы
+	draw_multiline_string_outline(font, at, post_text(p), HORIZONTAL_ALIGNMENT_LEFT, -1, MapTheme.CORDON_TEXT_PX, -1,
+			MapTheme.LABEL_HALO_PX, MapTheme.LABEL_HALO)
+	draw_multiline_string(font, at, post_text(p), HORIZONTAL_ALIGNMENT_LEFT, -1, MapTheme.CORDON_TEXT_PX, -1, MapTheme.CORDON)
+	draw_set_transform(Vector2.ZERO)
 
 
 func _zone(polygon: PackedVector2Array, color: Color, solid: bool) -> void:

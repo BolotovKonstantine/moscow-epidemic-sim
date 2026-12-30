@@ -1315,7 +1315,7 @@ LostWork MobilitySim::take_lost_work() {
 		since = now_;
 	}
 	for (ActiveErrand &e : errands_) {  // приём, который ещё не закончился
-		if (!e.done) {
+		if (!e.done && e.since != UINT32_MAX) {
 			out.illness_s += shifts_between(e.errand.id, e.since, now_);
 			e.since = now_;
 		}
@@ -1325,11 +1325,16 @@ LostWork MobilitySim::take_lost_work() {
 
 // ---------- Больница (#117) ----------
 
-void MobilitySim::hospital_death(uint32_t id, uint32_t t) {
+void MobilitySim::death(uint32_t id, uint32_t t) {
 	const auto stay = in_hospital_.find(id);
 	if (stay != in_hospital_.end()) {
 		lanes_[0]->lost.illness_s += shifts_between(id, stay->second, t);
 		in_hospital_.erase(stay);
+	}
+	const size_t i = errand_index(id);
+	if (i < errands_.size() && errands_[i].errand.id == id && !errands_[i].done) {
+		lanes_[0]->lost.illness_s += shifts_between(id, errands_[i].since, t);
+		errands_[i].since = UINT32_MAX;
 	}
 }
 

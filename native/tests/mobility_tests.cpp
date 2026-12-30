@@ -485,8 +485,8 @@ void test_rejects(const std::string &dir) {
 	CHECK(!sim.advance_to(0).ok() || sim.now() == 0);
 }
 
-// Приём, который тянется через полночь: смены каждых суток попадают в счёт этих суток, а не дня возвращения.
-void test_long_errand(const std::string &dir) {
+// Приём, который тянется через полночь: смены каждых суток попадают в счёт этих суток, а не дня возвращения. У умершего (dies) больше ничего не пропадает.
+void test_long_errand(const std::string &dir, bool dies) {
 	Prepared p;
 	CHECK(prepare(dir + "/mobility_mini/scene.json", p));
 	if (g_failures > 0) {
@@ -519,10 +519,13 @@ void test_long_errand(const std::string &dir) {
 	std::vector<uint8_t> started;
 	CHECK(sim.start_errands({ e }, started).ok() && started[0] == 1);
 	for (uint32_t day = 1; day <= 3; ++day) {
+		if (day == 3 && dies) {
+			sim.death(e.id, sim.now());
+		}
 		CHECK(sim.advance_to(day * 86400).ok());
 		Shift shift;
 		CHECK(schedule.last_shift(e.id, day * 86400 - 1, shift));
-		CHECK(shift.length_s > 0 && sim.take_lost_work().illness_s == shift.length_s);
+		CHECK(shift.length_s > 0 && sim.take_lost_work().illness_s == (day == 3 && dies ? 0 : shift.length_s));
 	}
 	CHECK(sim.advance_to(4 * 86400).ok());
 	CHECK(sim.take_lost_work().illness_s == 0);
@@ -1141,7 +1144,8 @@ int main(int argc, char **argv) {
 	test_scene(dir, "mobility_reroute");
 	test_rejects(dir);
 	test_release_pins(dir);
-	test_long_errand(dir);
+	test_long_errand(dir, false);
+	test_long_errand(dir, true);
 	test_placement(dir, "mobility_edge");
 	test_placement(dir, "mobility_mini");
 	test_placement(dir, "mobility_reroute");

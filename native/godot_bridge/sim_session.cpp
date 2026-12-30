@@ -333,6 +333,7 @@ void SimSession::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("repeal_decree", "measure", "index"), &SimSession::repeal_decree, DEFVAL(0));
 	ClassDB::bind_method(D_METHOD("request_cordon_preview", "points", "decree"), &SimSession::request_cordon_preview, DEFVAL(-1));
 	ClassDB::bind_method(D_METHOD("get_cordon_preview"), &SimSession::get_cordon_preview);
+	ClassDB::bind_method(D_METHOD("get_decrees_sent"), &SimSession::get_decrees_sent);
 	ClassDB::bind_method(D_METHOD("issue_cordon", "points", "streets"), &SimSession::issue_cordon);
 	ClassDB::bind_method(D_METHOD("add_cordon_post", "index", "inner", "outer"), &SimSession::add_cordon_post);
 	ClassDB::bind_method(D_METHOD("remove_cordon_post", "index", "number"), &SimSession::remove_cordon_post);
@@ -372,6 +373,7 @@ Dictionary SimSession::start(const String &package_dir, const String &scenario_j
 		run_until_ = -1;
 		commands_.clear();
 		cordon_drafts_.clear();
+		decrees_sent_ = decrees_taken_ = decrees_done_ = 0;
 		decree_error_.clear();
 		preview_ = mesim::CordonPreview();
 		preview_request_ = preview_done_ = 0;
@@ -412,6 +414,7 @@ void SimSession::stop() {
 		run_until_ = -1;
 		commands_.clear();
 		cordon_drafts_.clear();
+		decrees_sent_ = decrees_taken_ = decrees_done_ = 0;
 		decree_error_.clear();
 		preview_ = mesim::CordonPreview();
 		preview_request_ = preview_done_ = 0;
@@ -491,6 +494,7 @@ void SimSession::loop() {
 			decree_error_ = st.message;
 		}
 		cordon_drafts_.clear();
+		decrees_taken_ = decrees_sent_;
 		if (preview_done_ != preview_request_) {
 			const int64_t wanted = preview_request_;
 			const mesim::Polygon points = preview_points_;
@@ -557,6 +561,7 @@ void SimSession::loop() {
 			const double rate_s = std::chrono::duration<double>(Clock::now() - rate_start).count();
 			std::lock_guard<std::mutex> guard(control_mutex_);
 			last_advance_ms_ = ms_since(a0);
+			decrees_done_ = decrees_taken_;
 			if (rate_s >= 1.0) {
 				intervals_per_s_ = double(rate_count) / rate_s;
 				rate_count = 0;
@@ -599,6 +604,10 @@ bool SimSession::publish(const mesim::SnapshotRequest &request) {
 		return false;
 	}
 	session_.fill_snapshot(request, buffers_[target]);
+	{
+		std::lock_guard<std::mutex> lock(control_mutex_);
+		buffer_decrees_[target] = decrees_done_;
+	}
 	std::lock_guard<std::mutex> lock(snapshot_mutex_);
 	buffer_version_[target] = ++published_version_;
 	published_ = target;
@@ -687,8 +696,14 @@ void SimSession::push_command(uint32_t kind, uint32_t target, int64_t value) {
 	{
 		std::lock_guard<std::mutex> lock(control_mutex_);
 		commands_.push_back(mesim::Command{ 0, kind, target, value });
+		++decrees_sent_;
 	}
 	wake_.notify_all();
+}
+
+int64_t SimSession::get_decrees_sent() const {
+	std::lock_guard<std::mutex> lock(control_mutex_);
+	return decrees_sent_;
 }
 
 void SimSession::issue_decree(const String &measure, const PackedStringArray &places) {
@@ -788,6 +803,7 @@ void SimSession::issue_cordon(const PackedVector2Array &points, const PackedInt3
 	{
 		std::lock_guard<std::mutex> lock(control_mutex_);
 		cordon_drafts_.push_back(std::move(draft));
+		++decrees_sent_;
 	}
 	wake_.notify_all();
 }
@@ -1058,6 +1074,7 @@ Dictionary SimSession::get_snapshot(bool force) {
 	const mesim::Snapshot &s = buffers_[index];
 	out["version"] = int64_t(version);
 	out["time"] = s.time;
+	out["decrees_done"] = buffer_decrees_[index];
 	out["weekday"] = int64_t(s.weekday);
 	out["persons"] = int64_t(s.persons);
 	Dictionary counts;

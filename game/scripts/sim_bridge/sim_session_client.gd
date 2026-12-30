@@ -37,7 +37,7 @@ var selected_id := -1            # выбранный житель (#47): его
 ## не кладёт их в снимок, поэтому интерфейс не может их раскрыть.
 var show_disease := false
 var waiting := false             # указ отдан, но ядро ещё не дошло до границы интервала
-var _waiting_since := 0
+var _wait_for := 0               # номер последнего отданного указа
 var _preview_request := 0        # 0 — ответа не ждём
 var _status_key := ""
 var _failure := {}               # ошибка до ядра (сценарий не прочитан): держится до start или stop
@@ -151,8 +151,8 @@ func selected_person() -> Dictionary:
 	return {}
 
 
-## Меры мэра (#147): указ вступает в очередь команд на границе интервала. До снимка с большим временем он в
-## waiting: на паузе ядро его ещё не приняло.
+## Меры мэра (#147): указ вступает в очередь команд на границе интервала. До снимка, где
+## он исполнен (decrees_done), waiting: на паузе ядро его ещё не приняло.
 func issue_decree(measure: String, places := PackedStringArray()) -> void:
 	if session != null:
 		session.issue_decree(measure, places)
@@ -192,7 +192,7 @@ func preview_cordon(points: PackedVector2Array, decree := -1) -> void:
 
 func _wait_command() -> void:
 	waiting = true
-	_waiting_since = int(snapshot.get("time", 0))
+	_wait_for = session.get_decrees_sent()
 	commands_changed.emit()
 
 
@@ -223,7 +223,7 @@ func _process(_delta: float) -> void:
 	var fresh: Dictionary = session.get_snapshot()
 	if not fresh.is_empty():
 		snapshot = fresh
-		if waiting and int(fresh.time) > _waiting_since:
+		if waiting and int(fresh.decrees_done) >= _wait_for:
 			waiting = false
 			commands_changed.emit()
 		snapshot_received.emit(fresh)
