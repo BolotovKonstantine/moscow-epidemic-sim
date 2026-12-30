@@ -20,7 +20,7 @@ const DAY := 86400
 const HOUR := 3600
 const NEVER := 1 << 60
 const KEYS := ["absent", "budget", "checkpoints", "compliance", "cordon", "decrees", "departures", "estimates", "infections", "medicine",
-		"remote", "skipped", "transitions", "violations"]
+		"remote", "skipped", "transitions", "violations", "work"]
 
 var failures := 0
 var scenes_dir: String

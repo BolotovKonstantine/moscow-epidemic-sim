@@ -41,10 +41,16 @@ constexpr uint32_t kHour = 3600;
 // Часы вызывают меры так же, как сессия: команды границы, затем begin.
 struct Model {
 	MeasuresSim &sim;
+	const std::vector<json::Value> &work;    // [полночь, потеряно, запланировано]: вместо движения
 	std::vector<std::vector<uint32_t>> who;  // состав при каждом изменении
 
 	void apply_command(const Command &c) { sim.apply_command(c); }
 	Status run_interval(int64_t begin, int64_t) {
+		for (const json::Value &w : work) {
+			if (inum(&w.items[0]) == begin) {
+				sim.set_work(uint64_t(inum(&w.items[1])), uint64_t(inum(&w.items[2])));
+			}
+		}
 		sim.begin(uint32_t(begin));
 		while (who.size() < sim.changes().size()) {
 			std::vector<uint32_t> ids;
@@ -92,7 +98,7 @@ void test_scene(const std::string &root, const std::string &name, unsigned threa
 		int64_t applied = 0;
 		CHECK(sim.check_command(c).ok() && clock.submit(c, applied).ok() && applied == c.time);
 	}
-	Model model{ sim, {} };
+	Model model{ sim, expected.get("work")->items, {} };
 	const int64_t end = inum(scene.get("days")) * kDay;
 	while (clock.now() < end) {
 		CHECK(clock.advance_to(std::min(end, clock.now() + portion), model).ok());
@@ -213,6 +219,7 @@ void test_shares() {
 		CHECK(sim.state_hash() == 0 && sim.complying(Measure::masks) == 0);
 		uint32_t before = 0;
 		bool only_leave = true;
+		uint32_t forecast = kNeverBroke;
 		std::vector<uint64_t> last;
 		for (uint32_t t = 300; t <= 90 * kDay; t += 300) {
 			if (t == 9 * kHour) {
@@ -244,14 +251,18 @@ void test_shares() {
 				}
 				last.swap(now);
 			}
+			if (t == 10 * kHour) {
+				forecast = sim.broke_at();
+			}
 			if (t == 15 * kDay) {
 				CHECK(sim.complying(Measure::masks) == before && sim.fatigue(Measure::masks) == kFatigueFull);
 			}
 		}
 		CHECK(only_leave);
-		// Деньги кончаются раньше 90 суток: удалённая работа издана последней и снимается первой.
-		CHECK(sim.log().back().event == DecreeEvent::no_money && sim.money() >= 0);
-		CHECK(std::none_of(sim.budget().begin(), sim.budget().end(), [](const BudgetDay &b) { return b.left < 0; }));
+		// Деньги кончаются раньше 90 суток. Меры остаются, а первая полночь с минусом — та, что обещал прогноз.
+		CHECK(sim.log().back().event == DecreeEvent::in_force && sim.money() < 0);
+		const auto broke = std::find_if(sim.budget().begin(), sim.budget().end(), [](const BudgetDay &b) { return b.left < 0; });
+		CHECK(broke != sim.budget().end() && sim.bankrupt() && broke->time == sim.bankrupt_at() && forecast == sim.bankrupt_at());
 		const ComplianceEstimate &e = sim.estimates().front();
 		CHECK(e.measure == Measure::masks && e.asked == 1000 && e.yes > 560 && e.yes < 690);
 		hashes.push_back(sim.state_hash());
@@ -272,6 +283,7 @@ void test_rejects() {
 	CHECK(code([](MeasureSettings &s) { s.compliance[1] = 1.1; }) == StatusCode::invalid_argument && !sim.active());
 	CHECK(code([](MeasureSettings &s) { s.mask_source = -0.1; }) == StatusCode::invalid_argument);
 	CHECK(code([](MeasureSettings &s) { s.budget_income = -1.0; }) == StatusCode::invalid_argument);
+	CHECK(code([](MeasureSettings &s) { s.loss_factor = -1.0; }) == StatusCode::invalid_argument);
 	CHECK(code([](MeasureSettings &s) { s.price[1].daily = 1.0e9; }) == StatusCode::invalid_argument);
 	CHECK(code([](MeasureSettings &s) { s.prepare_h[0] = 721; }) == StatusCode::invalid_argument);
 	CHECK(sim.init(settings(), 1, town.profile.data(), town.worker.data(), 100, 7000, pool).code == StatusCode::invalid_argument);

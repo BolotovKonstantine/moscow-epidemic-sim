@@ -19,7 +19,7 @@ const BAR_MAX := 14.0
 const DAY := 86400
 const MEASURES := {"masks": "Маски", "remote": "Удалённая работа", "cordon": "Кордон"}
 const PLACES := {"collective": "работа и учёба", "visit": "посещения", "ride": "транспорт"}
-const FAILURES := {"rejected": "не хватает денег", "no_money": "отменён, кончились деньги", "refused": "нельзя выполнить"}
+const FAILURES := {"rejected": "не хватает денег", "refused": "нельзя выполнить"}
 const FAILURE_SHOWN := DAY  # сколько секунд игры видна причина отказа
 
 var _summary := Label.new()
@@ -153,6 +153,10 @@ func show_snapshot(snapshot: Dictionary) -> void:
 static func measures_text(measures: Dictionary, now: int) -> String:
 	var lines := PackedStringArray(["Деньги: %s, доход %s, расход %s в сутки" % [SessionPanel.number(measures.money),
 		SessionPanel.number(measures.income), SessionPanel.number(measures.daily_cost)]])
+	if measures.bankrupt:
+		lines.append("Деньги кончились")
+	elif measures.broke_at >= 0:
+		lines.append("Денег хватит до суток %d" % (measures.broke_at / DAY + 1))
 	var lost: Dictionary = measures.lost_h_by_day
 	if not lost.illness.is_empty():
 		lines.append("Потеряно рабочих часов за сутки: %s (болезнь %s, удалённая работа %s, кордон %s)" % [
@@ -163,7 +167,6 @@ static func measures_text(measures: Dictionary, now: int) -> String:
 		if now - x.time > FAILURE_SHOWN:
 			break
 		if FAILURES.has(x.event):
-			lines.append("%s: указ %s" % [MEASURES[x.measure], FAILURES[x.event]] if x.event == "no_money"
-					else "%s: %s" % [MEASURES[x.measure], FAILURES[x.event]])
+			lines.append("%s: %s" % [MEASURES[x.measure], FAILURES[x.event]])
 			break
 	return "\n".join(lines)

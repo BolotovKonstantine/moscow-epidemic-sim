@@ -1,6 +1,6 @@
 {
   "format": "mesim-scenario",
-  "schema_version": 7,
+  "schema_version": 8,
   "name": "Тестовая вспышка",
   "package": {"id": "moscow-2021"},
   "seed": 20261013,
@@ -69,6 +69,7 @@
     "budget": {
       "start": 60,
       "income": 0.2,
+      "loss_factor": 3,
       "masks": {"intro": 2, "daily": 0.3},
       "remote": {"intro": 5, "daily": 0.5}
     },

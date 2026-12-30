@@ -69,7 +69,7 @@ void test_parse() {
 	CHECK(code(scenario_text("", "\"id\": \"x\", \"hash\": \"y\"")) == StatusCode::format_error);
 	CHECK(code(scenario_text("", "\"id\": \"\"")) == StatusCode::format_error);
 	CHECK(code("{\"format\": \"other\", \"schema_version\": 1}") == StatusCode::format_error);
-	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 8}") == StatusCode::version_mismatch);
+	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 9}") == StatusCode::version_mismatch);
 	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 1, \"package\": {\"id\": \"x\"}, \"seed\": -1, \"days\": 1}") ==
 			StatusCode::format_error);
 	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 1, \"package\": {\"id\": \"x\"}, \"seed\": 1, \"days\": 0}") ==
@@ -408,7 +408,7 @@ std::string measures_text(const std::string &scenarios, const std::string &from 
 
 // Он же без мер — сценарий версии 5.
 std::string epidemic_text(const std::string &scenarios, const std::string &from = "", const std::string &to = "") {
-	std::string text = measures_text(scenarios, "\"schema_version\": 7", "\"schema_version\": 5");
+	std::string text = measures_text(scenarios, "\"schema_version\": 8", "\"schema_version\": 5");
 	const size_t cut = text.find(",\n  \"measures\"");
 	CHECK(cut != std::string::npos);
 	text = text.substr(0, cut) + "\n}\n";
@@ -1041,8 +1041,8 @@ void test_parse_measures(const std::string &scenarios) {
 		const char *from, *to, *field;
 	};
 	const Case cases[] = {
-		{ "\"schema_version\": 7", "\"schema_version\": 5", "measures" },
-		{ "\"schema_version\": 7", "\"schema_version\": 6", "measures.cordon" },
+		{ "\"schema_version\": 8", "\"schema_version\": 5", "measures" },
+		{ "\"schema_version\": 8", "\"schema_version\": 6", "measures.cordon" },
 		{ "\"max\": 25", "\"max\": 0.1", "Кордон" },
 		{ "\"service_s\": 9", "\"service_s\": 0", "measures.cordon.service_s" },
 		{ "\"new_post\": 0.5", "\"new_posts\": 0.5", "new_posts" },

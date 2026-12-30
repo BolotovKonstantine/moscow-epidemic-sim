@@ -60,7 +60,6 @@ const char *decree_event_name(DecreeEvent event) {
 		case DecreeEvent::withdrawn: return "withdrawn";
 		case DecreeEvent::in_force: return "in_force";
 		case DecreeEvent::repealed: return "repealed";
-		case DecreeEvent::no_money: return "no_money";
 		case DecreeEvent::refused: return "refused";
 		case DecreeEvent::post_added: return "post_added";
 		case DecreeEvent::post_removed: return "post_removed";
@@ -80,7 +79,7 @@ Status check_measure_settings(const MeasureSettings &s) {
 		return Status::error(StatusCode::invalid_argument, "Меры: доля вне [0, 1]");
 	}
 	auto sum = [](double x) { return x >= 0.0 && x <= kMaxMoneyDays; };
-	bool money = sum(s.budget_start) && sum(s.budget_income);
+	bool money = sum(s.budget_start) && sum(s.budget_income) && s.loss_factor >= 0.0 && s.loss_factor <= kMaxLossFactor;
 	for (const MeasureSettings::Price &p : s.price) {
 		money = money && sum(p.intro) && sum(p.daily);
 	}
@@ -125,7 +124,8 @@ Status MeasuresSim::init(const MeasureSettings &s, uint64_t seed, const uint16_t
 		daily_[m] = milli(s.price[size_t(m)].daily);
 	}
 	money_ = milli(s.budget_start);
-	income_ = milli(s.budget_income);
+	full_income_ = income_ = milli(s.budget_income);
+	loss_milli_ = uint64_t(milli(s.loss_factor));
 	uint64_t eligible[kSocioLevels];
 	for (int r = 0; r < kSocioLevels; ++r) {
 		eligible[r] = probability_threshold(s.remote_eligible[size_t(r)]);
@@ -524,6 +524,39 @@ void MeasuresSim::apply_command(const Command &c) {
 	note(t, DecreeEvent::issued, decree.index, m);
 }
 
+// Доход × (1 − коэффициент × доля потерянных часов), не меньше нуля; доля — в миллионных.
+void MeasuresSim::set_work(uint64_t lost_s, uint64_t planned_s) {
+	const uint64_t share = planned_s > 0 ? std::min(lost_s, planned_s) * 1000000u / planned_s : 0;
+	const uint64_t cut = uint64_t(full_income_) * share / 1000000u * loss_milli_ / 1000u;
+	income_ = full_income_ - int64_t(std::min(cut, uint64_t(full_income_)));
+}
+
+uint32_t MeasuresSim::broke_at() const {
+	int64_t left = money_;
+	const uint32_t next = budget_.empty() ? 1 : budget_.back().time / kSecondsPerDay + 1;
+	for (uint32_t day = next; day < next + kForecastDays; ++day) {
+		const uint32_t at = day * kSecondsPerDay;
+		left += income_;
+		for (int m = 0; m < kMeasures; ++m) {
+			const State &s = state_[m];
+			if (s.pending && s.next.from <= at) {
+				left -= cost(m, s.next);
+			} else if (s.active && !s.ending) {
+				left -= cost(m, s.now);
+			}
+		}
+		for (const CordonDecree &c : cordons_) {
+			if (c.state != CordonDecree::State::over && !c.ending && c.from <= at) {
+				left -= cost(c, at);
+			}
+		}
+		if (left < 0) {
+			return at;
+		}
+	}
+	return kNeverBroke;
+}
+
 // Отмены, доход, списание за действующие и вступающие указы, усталость.
 void MeasuresSim::midnight(uint32_t t) {
 	bool was_active[kMeasures];
@@ -545,49 +578,7 @@ void MeasuresSim::midnight(uint32_t t) {
 		}
 	}
 	money_ += income_;
-	int64_t spent = 0;
-	for (;;) {
-		spent = 0;
-		int newest = -1;  // изданный последним среди действующих и вступающих
-		uint32_t index = 0;
-		for (int m = 0; m < kMeasures; ++m) {
-			const State &s = state_[m];
-			const bool entering = s.pending && s.next.from == t;
-			if (!entering && !s.active) {
-				continue;
-			}
-			const Decree &decree = entering ? s.next : s.now;
-			spent += cost(m, decree);
-			if (newest < 0 || decree.index > index) {
-				newest = m;
-				index = decree.index;
-			}
-		}
-		CordonDecree *zone = nullptr;
-		for (CordonDecree &c : cordons_) {
-			if (c.state != Phase::active && !(c.state == Phase::preparing && c.from == t)) {
-				continue;
-			}
-			spent += cost(c, t);
-			if ((newest < 0 && zone == nullptr) || c.index > index) {
-				zone = &c;
-				index = c.index;
-			}
-		}
-		if (spent <= money_) {
-			break;
-		}
-		if (zone != nullptr) {
-			note(t, DecreeEvent::no_money, index, int(Measure::cordon));
-			cordons_changed_ = cordons_changed_ || zone->state == Phase::active;
-			zone->state = Phase::over;
-			continue;
-		}
-		note(t, DecreeEvent::no_money, index, newest);
-		State &s = state_[newest];
-		// Не вступивший на смену указ пропадает, прежний остаётся.
-		(s.pending && s.next.from == t ? s.pending : s.active) = false;
-	}
+	const int64_t before = money_;
 	for (int m = 0; m < kMeasures; ++m) {
 		const State &s = state_[m];
 		if (s.active || (s.pending && s.next.from == t)) {
@@ -600,7 +591,10 @@ void MeasuresSim::midnight(uint32_t t) {
 			pay(c.index, cost(c, t));
 		}
 	}
-	budget_.push_back({ t, income_, spent, money_ });
+	budget_.push_back({ t, income_, before - money_, money_ });
+	if (money_ < 0 && !bankrupt()) {
+		bankrupt_at_ = t;
+	}
 	for (int m = 0; m < kMeasures; ++m) {
 		uint32_t &days = state_[m].days;
 		days = was_active[m] ? std::min(days + 1, tired_cap_) : days - (days > 0 ? 1 : 0);

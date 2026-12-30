@@ -132,7 +132,7 @@ func sync() -> void:
 			var time := int(status.get("time", 0))
 			var line := SimSessionClient.format_time(time, int(status.get("weekday", 0)))
 			if state == "finished":
-				line += " · сценарий закончился"
+				line += " · партия проиграна: деньги кончились" if client.snapshot.get("measures", {}).get("bankrupt", false) else " · сценарий закончился"
 			_info.text = line
 		"failed", "cancelled":
 			_info.text = ("Подготовка прервана" if state == "cancelled" else "Ошибка") + ": " + String(status.get("message", ""))

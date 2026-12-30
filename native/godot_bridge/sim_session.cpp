@@ -510,7 +510,7 @@ void SimSession::loop() {
 		const double dt = std::chrono::duration<double>(now - last).count();
 		last = now;
 		const int64_t t = session_.now();
-		const bool at_end = t >= session_.end_time();
+		const bool at_end = t >= session_.end_time() || session_.measures().bankrupt();
 		if (run_until_ >= 0 && run_until_ <= t) {
 			run_until_ = -1;
 		}
@@ -887,6 +887,8 @@ Dictionary measures_dict(const mesim::Snapshot &s) {
 	out["money"] = int64_t(std::llround(double(s.money) * unit));
 	out["income"] = int64_t(std::llround(double(s.income) * unit));
 	out["daily_cost"] = int64_t(std::llround(double(s.daily_cost) * unit));
+	out["broke_at"] = s.broke_at == mesim::kNeverBroke ? int64_t(-1) : int64_t(s.broke_at);
+	out["bankrupt"] = s.bankrupt;
 	Array decrees;
 	for (const mesim::MayorDecree &d : s.decrees) {
 		Dictionary x;

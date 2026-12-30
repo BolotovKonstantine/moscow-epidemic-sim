@@ -347,6 +347,7 @@ struct LostWork {
 	uint64_t illness_s = 0;  // болезнь, приём, изоляция, больница
 	uint64_t remote_s = 0;   // смены из дома, целиком: какая их часть потеряна, решает отчёт
 	uint64_t cordon_s = 0;   // не пропустил кордон или не дождался у поста
+	uint64_t planned_s = 0;  // все смены: и начатые, и пропавшие
 	std::vector<Zone> zones;  // по возрастанию номера указа
 
 	Zone &zone(uint32_t decree);
@@ -658,7 +659,7 @@ private:
 	const Errand &errand(uint32_t id) const;
 	void finish_errand(Lane &lane, uint32_t id, uint32_t t);
 	uint64_t shifts_between(uint32_t id, uint32_t from, uint32_t to) const;  // длина смен с выездом в [from, to)
-	void lose_to_cordon(Lane &lane, uint32_t id, uint32_t decree);
+	void lose_to_cordon(Lane &lane, uint32_t id, uint32_t decree, bool queued);
 	void run_hospital_moves();
 	void drop_replaced(uint32_t minute, std::vector<uint32_t> &due);
 	void after(Lane &lane, uint32_t id, uint32_t secs);

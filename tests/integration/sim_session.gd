@@ -153,7 +153,25 @@ func _test_disease() -> void:
 	_check_measures(snap)
 	for x in snap.patient_infected:
 		check(x.id != zero and snap.infections[x.kind] > 0, "запись о заражении: %s" % x)
+	_test_bankrupt(text)
 	print("OK: болезнь: нулевой пациент %d, стадии %s, заразил %d" % [zero, snap.stages, snap.patient_infected.size()])
+	s.stop()
+
+
+## Бюджет ушёл в минус: партия закончилась в эти сутки, дальше время не идёт.
+func _test_bankrupt(text: String) -> void:
+	for change in [["\"start\": 60", "\"start\": 2.5"], ["\"income\": 0.2", "\"income\": 0"]]:
+		check(text.contains(change[0]), "в сценарии нет %s" % change[0])
+		text = text.replace(change[0], change[1])
+	var s := new_session()
+	check(s.start(fixture, text, store).ok and wait_state(s, ["ready"]), "сценарий без денег: %s" % s.get_status())
+	s.issue_decree("masks", PackedStringArray(["ride"]))
+	var snap := reach(s, DAY)
+	check(not snap.measures.bankrupt and snap.measures.broke_at == 2 * DAY, "прогноз: %s" % snap.measures)
+	s.run_until(5 * DAY)
+	check(wait_state(s, ["finished"]), "поражение: %s" % s.get_status())
+	snap = reach(s, 2 * DAY + 300)  # минус 0,1 единицы на 1678 жителей округляется до нуля
+	check(snap.measures.bankrupt and snap.measures.money <= 0 and s.get_status().time == 2 * DAY + 300, "партия закончилась: %s" % s.get_status())
 	s.stop()
 
 
@@ -173,7 +191,12 @@ func _check_measures(snap: Dictionary) -> void:
 			"posts": [{"waiting": 2, "passed": 40, "max_wait_s": 660}, {"waiting": 1, "passed": 2, "max_wait_s": 60}]}]
 	m.log = [{"time": snap.time, "event": "rejected", "index": 2, "measure": "remote", "money": 0}]
 	text = "\n".join([MayorPanel.measures_text(m, snap.time), MeasuresPanel.decree_text(m.decrees[0]), MeasuresPanel.decree_text(m.decrees[1])])
-	for part in ["транспорт · с суток 2, 09:00 · 5 в сутки, всего 34", "на постах ждут 3, прошли сегодня 42, дольше всего 11 мин",
+	check(not m.bankrupt and m.broke_at == -1 and not text.contains("Денег хватит"), "без указов деньги не кончаются: %s" % text)
+	m.broke_at = 40 * DAY
+	text += "\n" + MayorPanel.measures_text(m, snap.time)
+	m.bankrupt = true
+	text += "\n" + MayorPanel.measures_text(m, snap.time)
+	for part in ["Денег хватит до суток 41", "Деньги кончились", "транспорт · с суток 2, 09:00 · 5 в сутки, всего 34", "на постах ждут 3, прошли сегодня 42, дольше всего 11 мин",
 			"отменено поездок 7, потеряно часов 41", "Удалённая работа: не хватает денег"]:
 		check(text.contains(part), "панель мер: нет «%s» в\n%s" % [part, text])
 

@@ -44,6 +44,7 @@ inline MeasureSettings scene_measures(const json::Value &v) {
 	s.mask_receiver = dnum(v.get("masks")->get("receiver_factor"));
 	s.budget_start = dnum(v.get("budget")->get("start"));
 	s.budget_income = dnum(v.get("budget")->get("income"));
+	s.loss_factor = v.get("budget")->get("loss_factor") != nullptr ? dnum(v.get("budget")->get("loss_factor")) : 0.0;
 	for (const char *name : { "masks", "remote" }) {
 		const size_t m = size_t(measure_of(name));
 		s.prepare_h[m] = uint32_t(inum(v.get(name)->get("prepare_h")));

@@ -26,7 +26,7 @@ namespace mesim {
 
 // Сценарий — JSON с версией схемы (docs/sim-core.md#сценарий). Значения — game_setting.
 // Прежние версии читаются: 1 — без болезни, 2 — без медицины, 5 — без мер.
-constexpr uint32_t kScenarioSchemaVersion = 7;
+constexpr uint32_t kScenarioSchemaVersion = 8;
 constexpr size_t kMaxScenarioBytes = 1 << 20;
 constexpr size_t kMaxJournalIds = 64;
 
@@ -249,7 +249,9 @@ struct Snapshot {
 	uint64_t beds = 0, beds_busy = 0, beds_waiting = 0;  // коек, занято (вместе с теми, кого везут), ждут койку
 	// Меры мэра (#146): есть всегда, если меры есть в сценарии. Истинного соблюдения здесь нет.
 	bool has_measures = false;
-	int64_t money = 0, income = 0, daily_cost = 0;  // 1/1000 суточной единицы
+	int64_t money = 0, income = 0, daily_cost = 0;  // 1/1000 суточной единицы; income — за последние сутки
+	uint32_t broke_at = kNeverBroke;                // когда кончатся деньги при нынешних указах
+	bool bankrupt = false;                          // бюджет ушёл в минус: партия проиграна
 	MayorPrices prices;
 	std::vector<MayorDecree> decrees;               // действующие и готовящиеся по номеру
 	std::vector<DecreeRecord> decree_log;           // весь журнал указов

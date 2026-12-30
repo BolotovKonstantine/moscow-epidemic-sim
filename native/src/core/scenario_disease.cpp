@@ -302,9 +302,12 @@ Status parse_measures(const json::Value &v, MeasureSettings &out, bool &has_cord
 		m.prepare_h[size_t(Measure::remote)] = r.whole(*remote.get("prepare_h"), "measures.remote.prepare_h", 0, 720);
 	}
 	const json::Value &budget = *v.get("budget");
-	if (r.object(budget, "measures.budget", { "start", "income", "masks", "remote" })) {
+	if (r.object(budget, "measures.budget", { "start", "income", "masks", "remote" }, {}, "loss_factor")) {
 		m.budget_start = r.number(*budget.get("start"), "measures.budget.start", 0.0, kMaxMoneyDays);
 		m.budget_income = r.number(*budget.get("income"), "measures.budget.income", 0.0, kMaxMoneyDays);
+		if (const json::Value *factor = budget.get("loss_factor")) {
+			m.loss_factor = r.number(*factor, "measures.budget.loss_factor", 0.0, kMaxLossFactor);
+		}
 		for (const Measure measure : { Measure::masks, Measure::remote }) {
 			const char *const name = measure == Measure::masks ? "masks" : "remote";
 			const std::string where = std::string("measures.budget.") + name;
