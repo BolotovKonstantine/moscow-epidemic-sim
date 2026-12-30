@@ -254,7 +254,35 @@ int64_t MeasuresSim::cost(const CordonDecree &decree, uint32_t t) const {
 	for (size_t p = 0; p < decree.posts.size(); ++p) {
 		posts += decree.working(p, t);
 	}
-	return milli(cordon_.zone.daily) + milli(cordon_.post.daily) * posts;
+	return cordon_daily(uint32_t(posts));
+}
+
+// Маски вступают на границе интервала, удалённая работа и кордон — в полночь.
+uint32_t MeasuresSim::starts(Measure m, uint32_t t) const {
+	const uint64_t step = m == Measure::masks ? interval_s_ : kSecondsPerDay;
+	const uint64_t prepare = m == Measure::cordon ? cordon_.prepare_h * 3600u : prepare_s_[int(m)];
+	return uint32_t(std::min<uint64_t>((uint64_t(t) + prepare + step - 1) / step * step, UINT32_MAX));
+}
+
+uint32_t MeasuresSim::post_starts(uint32_t t) const {
+	const uint64_t ready = uint64_t(t) + uint64_t(std::ceil(cordon_.post_prepare_h * 3600.0));
+	return uint32_t(std::min<uint64_t>((ready + interval_s_ - 1) / interval_s_ * interval_s_, UINT32_MAX - 1));
+}
+
+int64_t MeasuresSim::intro_cost(Measure m, const Decree &decree) const {
+	return intro_[int(m)] * parts(decree);
+}
+
+int64_t MeasuresSim::cordon_intro(uint32_t posts) const {
+	return milli(cordon_.zone.intro) + milli(cordon_.post.intro) * int64_t(posts);
+}
+
+int64_t MeasuresSim::cordon_daily(uint32_t posts) const {
+	return milli(cordon_.zone.daily) + milli(cordon_.post.daily) * int64_t(posts);
+}
+
+int64_t MeasuresSim::new_post_cost() const {
+	return milli(cordon_.new_post);
 }
 
 int64_t MeasuresSim::daily_cost(uint32_t t) const {
@@ -308,12 +336,12 @@ void MeasuresSim::apply_cordon(const Command &c) {
 			note(t, DecreeEvent::refused, made.index, m);
 			return;
 		}
-		const int64_t price = milli(cordon_.zone.intro) + milli(cordon_.post.intro) * int64_t(made.posts.size());
+		const int64_t price = cordon_intro(uint32_t(made.posts.size()));
 		if (price > money_) {
 			note(t, DecreeEvent::rejected, made.index, m);
 			return;
 		}
-		made.from = uint32_t(std::min<uint64_t>((uint64_t(t) + cordon_.prepare_h * 3600u + kSecondsPerDay - 1) / kSecondsPerDay * kSecondsPerDay, UINT32_MAX));
+		made.from = starts(Measure::cordon, t);
 		for (CordonPostDecree &p : made.posts) {
 			p.from = made.from;
 		}
@@ -350,13 +378,12 @@ void MeasuresSim::apply_cordon(const Command &c) {
 			note(t, DecreeEvent::refused, c.target, m);
 			return;
 		}
-		const int64_t price = milli(cordon_.new_post);
+		const int64_t price = new_post_cost();
 		if (price > money_) {
 			note(t, DecreeEvent::rejected, c.target, m);
 			return;
 		}
-		const uint64_t ready = uint64_t(t) + uint64_t(std::ceil(cordon_.post_prepare_h * 3600.0));
-		post.from = std::max(decree->from, uint32_t(std::min<uint64_t>((ready + interval_s_ - 1) / interval_s_ * interval_s_, UINT32_MAX - 1)));
+		post.from = std::max(decree->from, post_starts(t));
 		decree->posts.push_back(post);
 		pay(decree->index, price);
 		note(t, DecreeEvent::post_added, c.target, m);
@@ -476,10 +503,8 @@ void MeasuresSim::apply_command(const Command &c) {
 	Decree decree;
 	decree.index = issued_++;
 	decree.places = uint8_t(c.value);
-	// Вступает на границе интервала, удалённая работа — в полночь.
-	const uint64_t step = Measure(m) == Measure::remote ? kSecondsPerDay : interval_s_;
-	decree.from = uint32_t(std::min<uint64_t>((uint64_t(t) + prepare_s_[m] + step - 1) / step * step, UINT32_MAX));
-	const int64_t price = intro_[m] * parts(decree);
+	decree.from = starts(Measure(m), t);
+	const int64_t price = intro_cost(Measure(m), decree);
 	if (price > money_) {
 		note(t, DecreeEvent::rejected, decree.index, m);
 		return;

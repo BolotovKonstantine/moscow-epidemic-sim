@@ -172,8 +172,8 @@ func _check_measures(snap: Dictionary) -> void:
 		{"index": 1, "measure": "cordon", "from": 0, "active": true, "ending": false, "daily_cost": 5, "spent": 9, "cancelled_day": 7, "lost_h_day": 41,
 			"posts": [{"waiting": 2, "passed": 40, "max_wait_s": 660}, {"waiting": 1, "passed": 2, "max_wait_s": 60}]}]
 	m.log = [{"time": snap.time, "event": "rejected", "index": 2, "measure": "remote", "money": 0}]
-	text = MayorPanel.measures_text(m, snap.time)
-	for part in ["Маски: транспорт · с суток 2, 09:00 · 5 в сутки, всего 34", "на постах ждут 3, прошли сегодня 42, дольше всего 11 мин",
+	text = "\n".join([MayorPanel.measures_text(m, snap.time), MeasuresPanel.decree_text(m.decrees[0]), MeasuresPanel.decree_text(m.decrees[1])])
+	for part in ["транспорт · с суток 2, 09:00 · 5 в сутки, всего 34", "на постах ждут 3, прошли сегодня 42, дольше всего 11 мин",
 			"отменено поездок 7, потеряно часов 41", "Удалённая работа: не хватает денег"]:
 		check(text.contains(part), "панель мер: нет «%s» в\n%s" % [part, text])
 

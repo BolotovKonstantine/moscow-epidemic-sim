@@ -4,8 +4,7 @@ extends VBoxContainer
 # Отчёт мэру (#118): выявленные случаи и умершие среди них по суткам отчёта, койки. Это наблюдение, а не
 # истина: числа приходят с задержкой и только о тех, кого нашли анализом. Настоящие заражения и больные
 # видны лишь при отладочном показе болезни (SimSessionClient.show_disease) — без него их нет и в снимке.
-# Меры (#146): деньги, действующие и готовящиеся указы с расходом, потерянные за сутки рабочие часы, причина
-# отказа. Нет ни отчётов, ни мер в сценарии — раздел скрыт.
+# Меры (#146): деньги, потерянные за сутки рабочие часы, причина отказа; сами указы — в MeasuresPanel. Нет ни отчётов, ни мер в сценарии — раздел скрыт.
 
 const DAYS := 28            # столбцов на графике: последние сутки
 const CHART_HEIGHT := 72.0
@@ -150,12 +149,10 @@ func show_snapshot(snapshot: Dictionary) -> void:
 	_chart.queue_redraw()
 
 
-## Деньги, указы и потерянные часы строками. now — секунда снимка.
+## Деньги и потерянные часы строками. now — секунда снимка.
 static func measures_text(measures: Dictionary, now: int) -> String:
 	var lines := PackedStringArray(["Деньги: %s, доход %s, расход %s в сутки" % [SessionPanel.number(measures.money),
 		SessionPanel.number(measures.income), SessionPanel.number(measures.daily_cost)]])
-	for d: Dictionary in measures.decrees:
-		lines.append(decree_text(d))
 	var lost: Dictionary = measures.lost_h_by_day
 	if not lost.illness.is_empty():
 		lines.append("Потеряно рабочих часов за сутки: %s (болезнь %s, удалённая работа %s, кордон %s)" % [
@@ -170,29 +167,3 @@ static func measures_text(measures: Dictionary, now: int) -> String:
 					else "%s: %s" % [MEASURES[x.measure], FAILURES[x.event]])
 			break
 	return "\n".join(lines)
-
-
-static func decree_text(d: Dictionary) -> String:
-	var parts := PackedStringArray()
-	if d.has("places"):
-		parts.append(", ".join(PackedStringArray(d.places.map(func(p): return PLACES[p]))))
-	if not d.active:
-		parts.append("с суток %d, %02d:%02d" % [d.from / DAY + 1, d.from % DAY / 3600, d.from % 3600 / 60])
-	elif d.ending:
-		parts.append("до полуночи")
-	if d.has("compliance"):
-		parts.append("соблюдают около %d%%" % roundi(d.compliance * 100.0))
-	if d.has("posts"):
-		var waiting := 0
-		var passed := 0
-		var longest := 0
-		for p: Dictionary in d.posts:
-			waiting += p.waiting
-			passed += p.passed
-			longest = maxi(longest, p.max_wait_s)
-		if d.active:
-			parts.append("на постах ждут %s, прошли сегодня %s, дольше всего %d мин" % [SessionPanel.number(waiting),
-				SessionPanel.number(passed), longest / 60])
-			parts.append("за сутки отменено поездок %s, потеряно часов %s" % [SessionPanel.number(d.cancelled_day), SessionPanel.number(d.lost_h_day)])
-	parts.append("%s в сутки, всего %s" % [SessionPanel.number(d.daily_cost), SessionPanel.number(d.spent)])
-	return "%s: %s" % [MEASURES[d.measure], " · ".join(parts)]

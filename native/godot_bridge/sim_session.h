@@ -55,6 +55,18 @@ public:
 	// Журнал жителя (#47): включить или выключить на ближайшей границе интервала (команда ядра
 	// kCommandJournalOn/Off). На паузе команда ждёт продвижения; запись идёт с её границы.
 	void set_journal(int64_t id, bool on);
+	// Меры мэра (#147). Указ вступает в очередь команд на ближайшей границе интервала; на паузе — при
+	// продолжении. measure — masks, remote; places — виды мест масок. Отмена кордона — по номеру указа.
+	void issue_decree(const String &measure, const PackedStringArray &places);
+	void repeal_decree(const String &measure, int64_t index);
+	// Зона: предварительный расчёт в потоке ядра, ответ — get_cordon_preview() ({request, ok, message, polygon,
+	// area_km2, persons, stops, streets}); пусто, пока ответа на последний запрос нет.
+	int64_t request_cordon_preview(const PackedVector2Array &points, int64_t decree = -1);
+	Dictionary get_cordon_preview() const;
+	// Ввести зону с постами на улицах (пары узлов); отказ до журнала указов — decree_error статуса.
+	void issue_cordon(const PackedVector2Array &points, const PackedInt32Array &streets);
+	void add_cordon_post(int64_t index, int inner, int outer);
+	void remove_cordon_post(int64_t index, int number);
 	// Точки меша участка (point_tiles: четыре вершины на точку) не дальше radius от center: номера точек
 	// по возрастанию расстояния, при равном — по номеру (перекрывающиеся точки — по ID).
 	static PackedInt32Array points_near(const PackedVector2Array &vertices, const Vector2 &center, double radius);
@@ -88,6 +100,17 @@ private:
 	mesim::SnapshotRequest request_;
 	std::vector<mesim::Command> commands_;  // ждут границы интервала (время ставит поток расчёта)
 	uint64_t request_version_ = 0;
+	struct CordonDraft {
+		mesim::Polygon points;
+		std::vector<std::pair<uint32_t, uint32_t>> streets;
+	};
+	std::vector<CordonDraft> cordon_drafts_;  // ждут границы интервала вместе с commands_
+	std::string decree_error_;                // последний отказ до журнала указов
+	mesim::Polygon preview_points_;
+	int64_t preview_request_ = 0, preview_done_ = 0;
+	uint32_t preview_decree_ = mesim::kRouteNone;
+	mesim::CordonPreview preview_;
+	void push_command(uint32_t kind, uint32_t target, int64_t value);
 	uint32_t snapshot_period_ms_ = 100;
 	mesim::ScenarioConfig scenario_;
 	mesim::SessionReport report_;

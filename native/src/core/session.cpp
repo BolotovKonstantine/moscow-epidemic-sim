@@ -425,6 +425,21 @@ void Session::State::fill_measures(Snapshot &out) const {
 	out.income = measures.income();
 	out.daily_cost = measures.daily_cost(t);
 	out.decree_log = measures.log();
+	Decree one;
+	one.places = kMaskRide;
+	out.prices.masks = { measures.starts(Measure::masks, t), measures.intro_cost(Measure::masks, one), measures.cost(Measure::masks, one) };
+	out.prices.remote = { measures.starts(Measure::remote, t), measures.intro_cost(Measure::remote, one), measures.cost(Measure::remote, one) };
+	out.prices.has_cordon = measures.has_cordons();
+	if (out.prices.has_cordon) {
+		const CordonSettings &rules = measures.cordon_rules();
+		out.prices.cordon = { measures.starts(Measure::cordon, t), measures.cordon_intro(0), measures.cordon_daily(0) };
+		out.prices.post_intro = measures.cordon_intro(1) - measures.cordon_intro(0);
+		out.prices.post_daily = measures.cordon_daily(1) - measures.cordon_daily(0);
+		out.prices.new_post = measures.new_post_cost();
+		out.prices.new_post_from = measures.post_starts(t);
+		out.prices.max_posts = rules.max_posts;
+		out.prices.max_zones = rules.max_zones;
+	}
 	out.activity = activity;
 	for (int k = 0; k < kMeasures; ++k) {
 		const Measure m = Measure(k);
@@ -470,7 +485,8 @@ void Session::State::fill_measures(Snapshot &out) const {
 		d.from = c.from;
 		d.active = c.state == CordonDecree::State::active;
 		d.ending = c.ending;
-		d.daily = measures.cost(c, t);
+		d.polygon = c.polygon;
+		d.daily = measures.cost(c, std::max(t, c.from));
 		d.spent = measures.spent(c.index);
 		d.day = find(zone_day, c.index);
 		d.total = find(zone_total.zones, c.index);
@@ -482,6 +498,8 @@ void Session::State::fill_measures(Snapshot &out) const {
 			post.y = float(p.site.pos.y);
 			post.working = d.active && c.working(i, t);
 			post.removed = p.to != UINT32_MAX;
+			post.inner = p.site.inner;
+			post.outer = p.site.outer;
 			post.status = p.number != kRouteNone ? sim.post_status(p.number) : PostStatus();
 			d.posts.push_back(post);
 		}
@@ -1133,6 +1151,74 @@ std::vector<PostSite> Session::cordon_streets(const Polygon &points) const {
 	return s_ && zone.size() > 2 ? cordon_sites(s_->net, zone) : std::vector<PostSite>();
 }
 
+CordonPreview Session::preview_cordon(const Polygon &points, uint32_t decree) const {
+	CordonPreview out;
+	if (!s_ || !s_->measures.has_cordons()) {
+		out.status = Status::error(StatusCode::invalid_state, "Кордонов в сценарии нет");
+		return out;
+	}
+	const State &s = *s_;
+	out.polygon = convex_hull(points);
+	const auto refuse = [&](const char *why) {
+		if (out.status.ok()) {
+			out.status = Status::error(StatusCode::invalid_argument, why);
+		}
+	};
+	if (out.polygon.size() < 3) {
+		refuse("Нужны хотя бы три точки");
+		return out;
+	}
+	const CordonSettings &rules = s.measures.cordon_rules();
+	out.area_km2 = polygon_area(out.polygon) / 1.0e6;
+	if (out.polygon.size() > kMaxCordonVertices) {
+		refuse("Слишком много углов");
+	}
+	if (out.area_km2 > rules.area_max_km2) {
+		refuse("Зона слишком большая");
+		return out;
+	}
+	if (out.area_km2 < rules.area_min_km2) {
+		refuse("Зона слишком маленькая");
+	}
+	uint32_t zones = 0;
+	for (const CordonDecree &c : s.measures.cordons()) {
+		if (c.state == CordonDecree::State::over || c.ending || c.index == decree) {
+			continue;
+		}
+		++zones;
+		if (polygons_overlap(c.polygon, out.polygon)) {
+			refuse("Зона пересекает другую");
+		}
+	}
+	if (zones >= rules.max_zones) {
+		refuse("Больше зон ввести нельзя");
+	}
+	const WalkZone zone(out.polygon);
+	std::vector<uint8_t> inside(s.net.buildings, 0);
+	std::vector<uint8_t> near(out.polygon.size(), 0);  // у угла есть здание региона
+	for (uint32_t b = 0; b < s.net.buildings; ++b) {
+		const RoutePoint &p = s.net.endpoint_pos[b];
+		inside[b] = zone.contains(p);
+		for (size_t k = 0; k < near.size(); ++k) {
+			near[k] = near[k] || route_distance(p, out.polygon[k]) <= kCordonReachM;
+		}
+	}
+	if (std::find(near.begin(), near.end(), 0) != near.end()) {
+		refuse("Угол зоны вне города");
+	}
+	for (size_t id = 0; id < s.population.persons(); ++id) {
+		out.persons += inside[s.population.home[id]];
+	}
+	for (const RoutePoint &p : s.net.stop_pos) {
+		out.stops += zone.contains(p);
+	}
+	out.streets = cordon_sites(s.net, out.polygon);
+	if (out.streets.empty()) {
+		refuse("На границе нет улиц для поста");
+	}
+	return out;
+}
+
 uint32_t Session::patient_zero() const {
 	return s_ ? s_->patient : kNoSource;
 }
@@ -1217,6 +1303,7 @@ void Session::fill_snapshot(const SnapshotRequest &request, Snapshot &out) const
 	out.has_medicine = false;
 	out.has_measures = false;
 	out.money = out.income = out.daily_cost = 0;
+	out.prices = MayorPrices();
 	out.decrees.clear();
 	out.decree_log.clear();
 	out.activity.clear();

@@ -174,6 +174,7 @@ struct MayorPost {
 	uint32_t number = 0;  // в указе: им снимают пост (kCommandCordonPostOff)
 	float x = 0.0f, y = 0.0f;
 	bool working = false, removed = false;
+	uint32_t inner = kRouteNone, outer = kRouteNone;  // улица
 	PostStatus status;
 };
 struct MayorDecree {
@@ -186,8 +187,33 @@ struct MayorDecree {
 	int64_t daily = 0, spent = 0;
 	uint32_t yes = 0, asked = 0;  // последняя оценка соблюдения; asked = 0 — её ещё нет
 	// Кордон: отменённые поездки и пропавшие часы — за последние закончившиеся сутки и всего.
+	Polygon polygon;
 	std::vector<MayorPost> posts;
 	LostWork::Zone day, total;
+};
+
+// Во что обойдётся и когда вступит указ, изданный сейчас. Деньги — 1/1000 суточной единицы.
+struct DecreePrice {
+	uint32_t from = 0;
+	int64_t intro = 0, daily = 0;  // у масок — за каждый вид мест, у кордона — за зону без постов
+};
+struct MayorPrices {
+	DecreePrice masks, remote, cordon;
+	bool has_cordon = false;
+	int64_t post_intro = 0, post_daily = 0, new_post = 0;
+	uint32_t new_post_from = 0, max_posts = 0, max_zones = 0;
+};
+
+constexpr double kCordonReachM = 1000.0;  // угол зоны не дальше от зданий региона
+
+// Зона до издания указа: что мэр видит, пока рисует её.
+struct CordonPreview {
+	Status status;             // можно ли её ввести сейчас, не считая денег и постов
+	Polygon polygon;
+	double area_km2 = 0.0;
+	uint32_t persons = 0;      // живут внутри
+	uint32_t stops = 0;        // остановок и станций закроется
+	std::vector<PostSite> streets;
 };
 
 struct Snapshot {
@@ -224,6 +250,7 @@ struct Snapshot {
 	// Меры мэра (#146): есть всегда, если меры есть в сценарии. Истинного соблюдения здесь нет.
 	bool has_measures = false;
 	int64_t money = 0, income = 0, daily_cost = 0;  // 1/1000 суточной единицы
+	MayorPrices prices;
 	std::vector<MayorDecree> decrees;               // действующие и готовящиеся по номеру
 	std::vector<DecreeRecord> decree_log;           // весь журнал указов
 	std::vector<ActivityDay> activity;              // закончившиеся сутки
@@ -310,6 +337,8 @@ public:
 	// cordon_streets). Вызывается, как submit, из потока расчёта.
 	Status propose_cordon(const Polygon &points, const std::vector<std::pair<uint32_t, uint32_t>> &streets, uint32_t &index);
 	std::vector<PostSite> cordon_streets(const Polygon &points) const;  // где можно поставить пост
+	// Зона для показа до указа; decree — номер кордона, который меняют (его зона не мешает сама себе).
+	CordonPreview preview_cordon(const Polygon &points, uint32_t decree = kRouteNone) const;
 	const TransmissionSim &transmission() const;  // без болезни в сценарии — пустой
 	Role person_role(uint32_t id) const;
 	uint32_t patient_zero() const;      // kNoSource — болезни нет

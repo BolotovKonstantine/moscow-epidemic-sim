@@ -192,6 +192,14 @@ public:
 	int32_t fatigue(Measure m) const;  // множитель соблюдения, 1/10 000
 	int64_t money() const { return money_; }
 	int64_t income() const { return income_; }
+	// Когда вступит указ (новый пост), изданный в секунду t, и цена введения.
+	uint32_t starts(Measure m, uint32_t t) const;
+	uint32_t post_starts(uint32_t t) const;
+	int64_t intro_cost(Measure m, const Decree &decree) const;
+	int64_t cordon_intro(uint32_t posts) const;
+	int64_t cordon_daily(uint32_t posts) const;
+	int64_t new_post_cost() const;
+	const CordonSettings &cordon_rules() const { return cordon_; }
 	int64_t daily_cost(uint32_t t) const;  // указов и постов, действующих в секунду t
 	int64_t cost(Measure m, const Decree &decree) const { return cost(int(m), decree); }  // в сутки
 	int64_t cost(const CordonDecree &decree, uint32_t t) const;
