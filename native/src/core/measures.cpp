@@ -44,6 +44,15 @@ int parts(const Decree &decree) {
 
 } // namespace
 
+const char *measure_name(Measure measure) {
+	switch (measure) {
+		case Measure::masks: return "masks";
+		case Measure::remote: return "remote";
+		case Measure::cordon: return "cordon";
+	}
+	return "unknown";
+}
+
 const char *decree_event_name(DecreeEvent event) {
 	switch (event) {
 		case DecreeEvent::issued: return "issued";
@@ -259,6 +268,14 @@ int64_t MeasuresSim::daily_cost(uint32_t t) const {
 	return sum;
 }
 
+void MeasuresSim::pay(uint32_t index, int64_t price) {
+	if (index >= spent_.size()) {
+		spent_.resize(size_t(index) + 1, 0);
+	}
+	spent_[index] += price;
+	money_ -= price;
+}
+
 void MeasuresSim::note(uint32_t t, DecreeEvent event, uint32_t index, int m) {
 	log_.push_back({ t, event, index, Measure(m), money_ });
 }
@@ -300,7 +317,7 @@ void MeasuresSim::apply_cordon(const Command &c) {
 		for (CordonPostDecree &p : made.posts) {
 			p.from = made.from;
 		}
-		money_ -= price;
+		pay(made.index, price);
 		cordons_.push_back(std::move(made));
 		note(t, DecreeEvent::issued, cordons_.back().index, m);
 		return;
@@ -341,7 +358,7 @@ void MeasuresSim::apply_cordon(const Command &c) {
 		const uint64_t ready = uint64_t(t) + uint64_t(std::ceil(cordon_.post_prepare_h * 3600.0));
 		post.from = std::max(decree->from, uint32_t(std::min<uint64_t>((ready + interval_s_ - 1) / interval_s_ * interval_s_, UINT32_MAX - 1)));
 		decree->posts.push_back(post);
-		money_ -= price;
+		pay(decree->index, price);
 		note(t, DecreeEvent::post_added, c.target, m);
 		return;
 	}
@@ -470,7 +487,7 @@ void MeasuresSim::apply_command(const Command &c) {
 	if (s.pending) {
 		note(t, DecreeEvent::withdrawn, s.next.index, m);
 	}
-	money_ -= price;
+	pay(decree.index, price);
 	s.next = decree;
 	s.pending = true;
 	note(t, DecreeEvent::issued, decree.index, m);
@@ -540,7 +557,18 @@ void MeasuresSim::midnight(uint32_t t) {
 		// Не вступивший на смену указ пропадает, прежний остаётся.
 		(s.pending && s.next.from == t ? s.pending : s.active) = false;
 	}
-	money_ -= spent;
+	for (int m = 0; m < kMeasures; ++m) {
+		const State &s = state_[m];
+		if (s.active || (s.pending && s.next.from == t)) {
+			const Decree &decree = s.pending && s.next.from == t ? s.next : s.now;
+			pay(decree.index, cost(m, decree));
+		}
+	}
+	for (const CordonDecree &c : cordons_) {
+		if (c.state == Phase::active || (c.state == Phase::preparing && c.from == t)) {
+			pay(c.index, cost(c, t));
+		}
+	}
 	budget_.push_back({ t, income_, spent, money_ });
 	for (int m = 0; m < kMeasures; ++m) {
 		uint32_t &days = state_[m].days;
@@ -684,7 +712,7 @@ uint64_t MeasuresSim::state_hash() const {
 
 uint64_t MeasuresSim::memory_bytes() const {
 	uint64_t b = (eligible_.capacity() + pass_.capacity()) * sizeof(uint64_t) + log_.capacity() * sizeof(DecreeRecord) +
-			budget_.capacity() * sizeof(BudgetDay) + estimates_.capacity() * sizeof(ComplianceEstimate) +
+			budget_.capacity() * sizeof(BudgetDay) + spent_.capacity() * sizeof(int64_t) + estimates_.capacity() * sizeof(ComplianceEstimate) +
 			changes_.capacity() * sizeof(ComplianceChange);
 	for (const State &s : state_) {
 		b += s.who.capacity() * sizeof(uint64_t);

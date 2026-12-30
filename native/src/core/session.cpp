@@ -234,6 +234,7 @@ uint64_t Snapshot::memory_bytes() const {
 			point_stage.capacity();
 	b += patient_care.capacity() * sizeof(CareEvent) + patient_beds.capacity() * sizeof(HospitalEvent) + patient_stages.capacity() * sizeof(StageRecord) +
 			patient_infected.capacity() * sizeof(InfectionRecord) + report_days.capacity() * sizeof(ReportDay) +
+			decrees.capacity() * sizeof(MayorDecree) + decree_log.capacity() * sizeof(DecreeRecord) + activity.capacity() * sizeof(ActivityDay) +
 			disease_days.capacity() * sizeof(DiseaseDay);
 	for (const SelectedPerson &p : selected) {
 		b += sizeof(SelectedPerson) + p.infection_chain.capacity() * sizeof(uint32_t) + p.stages.capacity() * sizeof(StageRecord) +
@@ -270,6 +271,9 @@ struct Session::State {
 	MedicineSim medicine;
 	MeasuresSim measures;
 	RemoteWork remote;
+	std::vector<ActivityDay> activity;       // закончившиеся сутки (#146)
+	std::vector<LostWork::Zone> zone_day;    // последние из них
+	LostWork zone_total;
 	std::vector<uint32_t> clinics;  // здания поликлиник пакета, если медицина есть в сценарии
 	std::vector<HospitalSite> hospitals;
 	uint32_t patient = kNoSource;
@@ -357,6 +361,8 @@ struct Session::State {
 	Status start_disease();
 	Status start_medicine();
 	Status start_measures();
+	void close_activity_day();
+	void fill_measures(Snapshot &out) const;
 	// Модель для часов: решения мэра вступают на границе интервала раньше его поездок.
 	void apply_command(const Command &command) {
 		if (MeasuresSim::is_command(command.kind)) {
@@ -396,10 +402,93 @@ struct Session::State {
 			// Ошибка здесь не теряется: change посчитает всё заново и вернёт её.
 			sim.prepare_cordons(zones, open, at == UINT32_MAX ? 1 : (at - uint32_t(begin) + step - 1) / step);
 		}
-		return sim.run_interval(begin, end);
+		const Status st = sim.run_interval(begin, end);
+		if (st.ok() && measures.active() && end % int64_t(kSecondsPerDay) == 0) {
+			close_activity_day();
+		}
+		return st;
 	}
 	bool has_medicine() const { return scenario.has_disease && scenario.has_medicine; }
 };
+
+void Session::State::close_activity_day() {
+	const LostWork lost = sim.take_lost_work();
+	activity.push_back({ lost.illness_s, lost.remote_s * kRemoteLossPercent / 100, lost.cordon_s });
+	zone_day = lost.zones;
+	zone_total.add(lost);
+}
+
+void Session::State::fill_measures(Snapshot &out) const {
+	const uint32_t t = uint32_t(clock.now());
+	out.has_measures = true;
+	out.money = measures.money();
+	out.income = measures.income();
+	out.daily_cost = measures.daily_cost(t);
+	out.decree_log = measures.log();
+	out.activity = activity;
+	for (int k = 0; k < kMeasures; ++k) {
+		const Measure m = Measure(k);
+		for (const Decree *decree : { measures.in_force(m), measures.preparing(m) }) {
+			if (decree == nullptr) {
+				continue;
+			}
+			MayorDecree d;
+			d.index = decree->index;
+			d.measure = m;
+			d.from = decree->from;
+			d.active = decree == measures.in_force(m);
+			d.ending = d.active && measures.ending(m);
+			d.places = decree->places;
+			d.daily = measures.cost(m, *decree);
+			d.spent = measures.spent(d.index);
+			const std::vector<ComplianceEstimate> &all = measures.estimates();
+			for (auto e = all.rbegin(); d.active && e != all.rend() && e->time >= d.from; ++e) {
+				if (e->measure == m) {
+					d.yes = e->yes;
+					d.asked = e->asked;
+					break;
+				}
+			}
+			out.decrees.push_back(std::move(d));
+		}
+	}
+	const auto find = [](const std::vector<LostWork::Zone> &zones, uint32_t decree) {
+		for (const LostWork::Zone &z : zones) {
+			if (z.decree == decree) {
+				return z;
+			}
+		}
+		return LostWork::Zone{ decree, 0, 0 };
+	};
+	for (const CordonDecree &c : measures.cordons()) {
+		if (c.state == CordonDecree::State::over) {
+			continue;
+		}
+		MayorDecree d;
+		d.index = c.index;
+		d.measure = Measure::cordon;
+		d.from = c.from;
+		d.active = c.state == CordonDecree::State::active;
+		d.ending = c.ending;
+		d.daily = measures.cost(c, t);
+		d.spent = measures.spent(c.index);
+		d.day = find(zone_day, c.index);
+		d.total = find(zone_total.zones, c.index);
+		for (size_t i = 0; i < c.posts.size(); ++i) {
+			const CordonPostDecree &p = c.posts[i];
+			MayorPost post;
+			post.number = uint32_t(i);
+			post.x = float(p.site.pos.x);
+			post.y = float(p.site.pos.y);
+			post.working = d.active && c.working(i, t);
+			post.removed = p.to != UINT32_MAX;
+			post.status = p.number != kRouteNone ? sim.post_status(p.number) : PostStatus();
+			d.posts.push_back(post);
+		}
+		out.decrees.push_back(std::move(d));
+	}
+	std::sort(out.decrees.begin(), out.decrees.end(), [](const MayorDecree &a, const MayorDecree &b) { return a.index < b.index; });
+}
 
 void Session::State::build_grid() {
 	int64_t x0 = std::numeric_limits<int64_t>::max(), y0 = x0, x1 = std::numeric_limits<int64_t>::min(), y1 = x1;
@@ -1126,6 +1215,11 @@ void Session::fill_snapshot(const SnapshotRequest &request, Snapshot &out) const
 	out.patient_infected.clear();
 	out.patient_care.clear();
 	out.has_medicine = false;
+	out.has_measures = false;
+	out.money = out.income = out.daily_cost = 0;
+	out.decrees.clear();
+	out.decree_log.clear();
+	out.activity.clear();
 	out.has_reports = false;
 	out.report_days.clear();
 	out.report_cases = out.report_deaths = 0;
@@ -1157,6 +1251,9 @@ void Session::fill_snapshot(const SnapshotRequest &request, Snapshot &out) const
 		out.report_days = reports.days(uint32_t(out.time));
 		out.report_cases = reports.cases();
 		out.report_deaths = reports.deaths();
+	}
+	if (s.measures.active()) {
+		s.fill_measures(out);
 	}
 	const HospitalSim &hospital = s.medicine.hospital();
 	if (s.has_medicine() && hospital.active() && (out.has_reports || out.disease_shown)) {

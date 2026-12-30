@@ -16,7 +16,7 @@ const DiseaseScene := preload("res://sim/disease/disease_scene.gd")
 const SCENES := "../tests/scenarios"
 const DAY := 86400
 const HOUR := 3600
-const KEYS := ["budget", "checkpoints", "compliance", "decrees", "departures", "estimates", "hospital", "infections",
+const KEYS := ["absent", "budget", "checkpoints", "compliance", "decrees", "departures", "estimates", "hospital", "infections",
 		"medicine", "remote", "reports", "skipped", "transitions", "violations"]
 
 var SCENE := {"residents": range(400)}

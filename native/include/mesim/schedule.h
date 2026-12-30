@@ -98,9 +98,11 @@ public:
 	bool next_trip(uint32_t id, bool at_home, uint32_t t, ScheduledTrip &out) const override;
 	bool after_arrival(uint32_t id, TripKind arrived, uint32_t now, uint32_t target, ScheduledTrip &out) const override;
 	bool after_remote(uint32_t id, uint32_t t, ScheduledTrip &out) const override;
+	bool last_shift(uint32_t id, uint32_t t, Shift &out) const override;
 
 	// Занятия в сутки d: true и абсолютные времена выезда туда и ухода обратно.
 	bool work_day(uint32_t id, const PersonalTimes &p, uint32_t day, int64_t &out_time, int64_t &back_time) const;
+	uint32_t shift_length(uint32_t id, const PersonalTimes &p, uint32_t day) const;
 
 private:
 	// Розыгрыш суток: счётчик (житель, номер, сутки, 1); номер — величина (DailyDraw). Каждая

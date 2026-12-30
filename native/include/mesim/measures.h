@@ -25,6 +25,7 @@ namespace mesim {
 class WorkerPool;
 
 enum class Measure : uint8_t { masks, remote, cordon };
+const char *measure_name(Measure measure);  // как в сценарии
 constexpr int kMeasures = 2;  // меры, которые каждый решает соблюдать; кордонов бывает несколько
 
 // Где действуют маски: биты видов групп; дома (бит 0) масок нет.
@@ -46,6 +47,7 @@ constexpr uint32_t kCommandCordonPostOff = 8;
 constexpr int32_t kFatigueFull = 10000;       // усталости нет
 constexpr double kMaxMoneyDays = 1.0e6;       // суммы — в суточных единицах
 constexpr uint32_t kMaxEstimateSample = 100000;
+constexpr uint32_t kRemoteLossPercent = 20;   // часть смены из дома, которая считается потерянной (game_setting)
 
 // Числа сценария, все — game_setting. Деньги — в суточных единицах (1 единица на 1000 жителей).
 struct MeasureSettings {
@@ -189,7 +191,12 @@ public:
 	bool can_work_remotely(uint32_t id) const { return bit(eligible_, id); }
 	int32_t fatigue(Measure m) const;  // множитель соблюдения, 1/10 000
 	int64_t money() const { return money_; }
+	int64_t income() const { return income_; }
 	int64_t daily_cost(uint32_t t) const;  // указов и постов, действующих в секунду t
+	int64_t cost(Measure m, const Decree &decree) const { return cost(int(m), decree); }  // в сутки
+	int64_t cost(const CordonDecree &decree, uint32_t t) const;
+	// Уплачено за указ с номером index: введение, посты и сутки. Запас + доходы − сумма по указам = money().
+	int64_t spent(uint32_t index) const { return index < spent_.size() ? spent_[index] : 0; }
 
 	const std::vector<DecreeRecord> &log() const { return log_; }
 	const std::vector<BudgetDay> &budget() const { return budget_; }
@@ -231,6 +238,7 @@ private:
 	std::vector<CordonDecree> proposals_, cordons_;
 	std::vector<uint64_t> pass_;
 	bool cordons_changed_ = false;
+	std::vector<int64_t> spent_;  // по номеру указа
 	std::vector<DecreeRecord> log_;
 	std::vector<BudgetDay> budget_;
 	std::vector<ComplianceEstimate> estimates_;
@@ -241,7 +249,7 @@ private:
 	}
 	int64_t cost(int m, const Decree &decree) const;
 	void note(uint32_t t, DecreeEvent event, uint32_t index, int m);
-	int64_t cost(const CordonDecree &decree, uint32_t t) const;
+	void pay(uint32_t index, int64_t price);
 	CordonDecree *cordon(uint32_t index);
 	void apply_cordon(const Command &command);
 	void midnight(uint32_t t);

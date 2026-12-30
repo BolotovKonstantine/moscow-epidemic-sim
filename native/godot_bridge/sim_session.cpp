@@ -704,6 +704,78 @@ Dictionary mayor_dict(const mesim::Snapshot &s) {
 	return mayor;
 }
 
+// Меры мэра (#146): деньги и часы — в единицах игры; истинного соблюдения нет, только оценка по выборке.
+Dictionary measures_dict(const mesim::Snapshot &s) {
+	// Ядро считает деньги в 1/1000 суточной единицы, а она — 1 на 1000 жителей.
+	const double unit = double(s.persons) / 1.0e6;
+	const auto hours = [](uint64_t seconds) { return int64_t((seconds + 1800) / 3600); };
+	Dictionary out;
+	out["money"] = int64_t(std::llround(double(s.money) * unit));
+	out["income"] = int64_t(std::llround(double(s.income) * unit));
+	out["daily_cost"] = int64_t(std::llround(double(s.daily_cost) * unit));
+	Array decrees;
+	for (const mesim::MayorDecree &d : s.decrees) {
+		Dictionary x;
+		x["index"] = int64_t(d.index);
+		x["measure"] = String(mesim::measure_name(d.measure));
+		x["from"] = int64_t(d.from);
+		x["active"] = d.active;
+		x["ending"] = d.ending;
+		x["daily_cost"] = int64_t(std::llround(double(d.daily) * unit));
+		x["spent"] = int64_t(std::llround(double(d.spent) * unit));
+		if (d.measure == mesim::Measure::masks) {
+			Array places;
+			for (int k = 0; k < mesim::kPresenceKinds; ++k) {
+				if ((d.places >> k) & 1) {
+					places.push_back(String(mesim::presence_kind_name(mesim::PresenceKind(k))));
+				}
+			}
+			x["places"] = places;
+		}
+		if (d.asked > 0) {
+			x["compliance"] = double(d.yes) / d.asked;
+		}
+		if (d.measure == mesim::Measure::cordon) {
+			Array posts;
+			for (const mesim::MayorPost &p : d.posts) {
+				Dictionary post;
+				post["number"] = int64_t(p.number);
+				post["position"] = Vector2(p.x, p.y);
+				post["working"] = p.working;
+				post["removed"] = p.removed;
+				post["waiting"] = int64_t(p.status.waiting);
+				post["passed"] = int64_t(p.status.passed);
+				post["max_wait_s"] = int64_t(p.status.max_wait_s);
+				posts.push_back(post);
+			}
+			x["posts"] = posts;
+			x["cancelled_day"] = int64_t(d.day.cancelled);
+			x["cancelled"] = int64_t(d.total.cancelled);
+			x["lost_h_day"] = hours(d.day.lost_s);
+			x["lost_h"] = hours(d.total.lost_s);
+		}
+		decrees.push_back(x);
+	}
+	out["decrees"] = decrees;
+	Array log;
+	for (const mesim::DecreeRecord &r : s.decree_log) {
+		Dictionary x;
+		x["time"] = int64_t(r.time);
+		x["event"] = String(mesim::decree_event_name(r.event));
+		x["index"] = int64_t(r.index);
+		x["measure"] = String(mesim::measure_name(r.measure));
+		x["money"] = int64_t(std::llround(double(r.money) * unit));
+		log.push_back(x);
+	}
+	out["log"] = log;
+	Dictionary lost;  // по закончившимся суткам
+	lost["illness"] = by_day(s.activity, [&](const mesim::ActivityDay &d) { return hours(d.illness_s); });
+	lost["remote"] = by_day(s.activity, [&](const mesim::ActivityDay &d) { return hours(d.remote_s); });
+	lost["cordon"] = by_day(s.activity, [&](const mesim::ActivityDay &d) { return hours(d.cordon_s); });
+	out["lost_h_by_day"] = lost;
+	return out;
+}
+
 // Истинные ряды по суткам (#118): заражения и число жителей в каждой стадии к концу суток (последние — сейчас).
 Dictionary truth_dict(const mesim::Snapshot &s) {
 	Dictionary stages;
@@ -853,6 +925,9 @@ Dictionary SimSession::get_snapshot(bool force) {
 	out["disease_shown"] = s.disease_shown;
 	if (s.has_reports) {
 		out["mayor"] = mayor_dict(s);
+	}
+	if (s.has_measures) {
+		out["measures"] = measures_dict(s);
 	}
 	if (s.disease_shown) {
 		add_disease(s, out);

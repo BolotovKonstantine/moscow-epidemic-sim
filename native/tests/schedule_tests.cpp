@@ -151,6 +151,41 @@ void test_next_trip(World &w) {
 	CHECK(checked > 0);
 }
 
+// Последняя смена (#146) — это последний выезд на работу по next_trip; длина — между прибытием и уходом.
+void test_last_shift(World &w) {
+	uint64_t shifts = 0;
+	for (uint32_t id = 0; id < w.population.persons(); id += 3) {
+		std::vector<uint32_t> trips;
+		ScheduledTrip trip;
+		for (uint32_t t = 0; w.schedule.next_trip(id, true, t, trip) && trip.time < 9 * kDay; t = trip.time + 1) {
+			if (trip.kind == TripKind::outbound) {
+				trips.push_back(trip.time);
+			}
+		}
+		const bool worker = Role(w.population.role[id]) == Role::worker;
+		Shift shift;
+		for (uint32_t t = 0; t < 9 * kDay; t += 3 * 3600 + 11) {
+			const auto next = std::upper_bound(trips.begin(), trips.end(), t);
+			const bool found = w.schedule.last_shift(id, t, shift);
+			if (next == trips.begin() || !worker || *(next - 1) + kDay < t) {
+				CHECK(!found);
+			} else {
+				CHECK(found && shift.out == *(next - 1));
+			}
+		}
+		for (size_t i = 0; worker && i < trips.size(); ++i) {
+			CHECK(w.schedule.last_shift(id, trips[i], shift) && shift.out == trips[i]);
+			ScheduledTrip back;
+			const uint32_t arrive = trips[i] + w.trips.plans[w.trips.pop.plan_index[id]].time_s;
+			if (w.schedule.next_trip(id, false, arrive, back)) {
+				CHECK(back.time == arrive + shift.length_s);
+			}
+			++shifts;
+		}
+	}
+	CHECK(shifts > 100);
+}
+
 // ---------- Учёт загрузки и хранилище ----------
 
 void test_crowding_and_store(World &w, const std::string &tmp) {
@@ -553,6 +588,7 @@ int main(int argc, char **argv) {
 		CHECK(plan_world(w, cache, report, 0, 9 * kDay));
 		test_personal(w);
 		test_next_trip(w);
+	test_last_shift(w);
 		test_empty_population(w);
 		test_crowding_and_store(w, argv[2]);
 		test_week(w);

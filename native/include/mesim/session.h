@@ -164,6 +164,32 @@ struct SelectedPerson {
 	std::string clinic_ref;       // здание его поликлиники
 };
 
+// Пропавшие рабочие часы закончившихся суток (#146), в секундах; смена из дома уже с долей kRemoteLossPercent.
+struct ActivityDay {
+	uint64_t illness_s = 0, remote_s = 0, cordon_s = 0;
+};
+
+// Указ, каким его видит мэр: готовится или действует. Деньги — 1/1000 суточной единицы.
+struct MayorPost {
+	uint32_t number = 0;  // в указе: им снимают пост (kCommandCordonPostOff)
+	float x = 0.0f, y = 0.0f;
+	bool working = false, removed = false;
+	PostStatus status;
+};
+struct MayorDecree {
+	uint32_t index = 0;
+	Measure measure = Measure::masks;
+	uint32_t from = 0;    // секунда вступления
+	bool active = false;  // иначе готовится
+	bool ending = false;  // отмена в ближайшую полночь
+	uint8_t places = 0;   // у масок
+	int64_t daily = 0, spent = 0;
+	uint32_t yes = 0, asked = 0;  // последняя оценка соблюдения; asked = 0 — её ещё нет
+	// Кордон: отменённые поездки и пропавшие часы — за последние закончившиеся сутки и всего.
+	std::vector<MayorPost> posts;
+	LostWork::Zone day, total;
+};
+
 struct Snapshot {
 	int64_t time = 0;
 	uint32_t weekday = 0;
@@ -195,6 +221,12 @@ struct Snapshot {
 	uint64_t report_cases = 0, report_deaths = 0;
 	bool has_hospitals = false;  // больницы есть в сценарии (#117); с отчётами или with_disease
 	uint64_t beds = 0, beds_busy = 0, beds_waiting = 0;  // коек, занято (вместе с теми, кого везут), ждут койку
+	// Меры мэра (#146): есть всегда, если меры есть в сценарии. Истинного соблюдения здесь нет.
+	bool has_measures = false;
+	int64_t money = 0, income = 0, daily_cost = 0;  // 1/1000 суточной единицы
+	std::vector<MayorDecree> decrees;               // действующие и готовящиеся по номеру
+	std::vector<DecreeRecord> decree_log;           // весь журнал указов
+	std::vector<ActivityDay> activity;              // закончившиеся сутки
 	// Болезнь — истинные числа, не наблюдения мэра (#118). has_disease — болезнь есть в сценарии;
 	// остальное заполнено только при with_disease (disease_shown).
 	bool has_disease = false;

@@ -248,6 +248,29 @@ bool TemplateSchedule::work_day(uint32_t id, const PersonalTimes &p, uint32_t da
 	return true;
 }
 
+uint32_t TemplateSchedule::shift_length(uint32_t id, const PersonalTimes &p, uint32_t day) const {
+	return uint32_t(int32_t(p.leave_s - p.arrive_s) + jitter(id, day, leave_jitter) - jitter(id, day, arrive_jitter));
+}
+
+bool TemplateSchedule::last_shift(uint32_t id, uint32_t t, Shift &out) const {
+	if (Role(population_->role[id]) != Role::worker) {
+		return false;
+	}
+	const PersonalTimes p = personal(id);
+	for (uint32_t d = t / kDay + 2; d-- > 0 && d + 1 >= t / kDay;) {
+		int64_t out_time = 0, back_time = 0;
+		if (work_day(id, p, d, out_time, back_time) && out_time >= 0 && out_time <= int64_t(t)) {
+			if (out_time + int64_t(kDay) < int64_t(t)) {
+				return false;
+			}
+			out.out = uint32_t(out_time);
+			out.length_s = shift_length(id, p, d);
+			return true;
+		}
+	}
+	return false;
+}
+
 bool TemplateSchedule::next_trip(uint32_t id, bool at_home, uint32_t t, ScheduledTrip &out) const {
 	const PersonalTimes p = personal(id);
 	const bool regular = p.regular && has_regular_trips(*pop_, id);

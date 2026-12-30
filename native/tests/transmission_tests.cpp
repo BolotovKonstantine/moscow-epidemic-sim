@@ -598,6 +598,28 @@ void check_cordon_log(const MobilitySim &mobility, const MeasuresSim &measures, 
 	}
 }
 
+// Пропавшие смены: у эталона — список [сутки, житель, причина], у ядра — сумма их длин по причинам.
+void check_lost_work(const LostWork &lost, const json::Value &absent, const std::vector<uint32_t> &arrive_by, const std::vector<uint32_t> &leave_at) {
+	uint64_t illness = 0, remote = 0, cordon = 0;
+	for (const json::Value &x : absent.items) {
+		const size_t id = size_t(inum(&x.items[1]));
+		const uint64_t length = leave_at[id] + (leave_at[id] < arrive_by[id] ? kDay : 0) - arrive_by[id];
+		const std::string &cause = x.items[2].string;
+		(cause == "illness" ? illness : cause == "remote" ? remote : cordon) += length;
+	}
+	CHECK(lost.illness_s == illness && lost.remote_s == remote && lost.cordon_s == cordon);
+	if (lost.illness_s != illness || lost.remote_s != remote || lost.cordon_s != cordon) {
+		std::fprintf(stderr, "потерянные часы: ядро %.2f %.2f %.2f, эталон %.2f %.2f %.2f\n", lost.illness_s / 3600.0, lost.remote_s / 3600.0,
+				lost.cordon_s / 3600.0, illness / 3600.0, remote / 3600.0, cordon / 3600.0);
+	}
+	uint64_t in_zones = 0;
+	for (const LostWork::Zone &z : lost.zones) {
+		in_zones += z.lost_s;
+		CHECK(z.cancelled > 0);
+	}
+	CHECK(in_zones <= lost.cordon_s && (lost.cordon_s == 0) == lost.zones.empty());
+}
+
 void test_scene(const std::string &dir, const std::string &name, unsigned threads, uint32_t step, uint32_t chunk) {
 	json::Value data, expected;
 	scene_test::Scene scene;
@@ -656,14 +678,15 @@ void test_scene(const std::string &dir, const std::string &name, unsigned thread
 	}
 	const uint32_t end = uint32_t(inum(data.get("days"))) * kDay;
 	const uint64_t seed = uint64_t(inum(data.get("seed")));
-	const FixedSchedule schedule(pop, arrive_by.data(), leave_at.data(), end);
+	const json::Value *decrees = data.get("measures");
+	const std::vector<uint8_t> worker = decrees != nullptr ? scene_test::scene_workers(*decrees, n) : std::vector<uint8_t>(n, 0);
+	const FixedSchedule schedule(pop, arrive_by.data(), leave_at.data(), end, worker.data());
 	MobilityOptions options;
 	options.horizon = end;
 	options.threads = threads;
 	options.resident_chunk = options.cluster_chunk = chunk;
 	options.presence = PresenceGroups{ household.data(), household_first.data(), uint32_t(household_first.size()) - 1,
 		collective.data(), collective_first.data(), members.data(), uint32_t(collective_first.size()) - 1 };
-	const json::Value *decrees = data.get("measures");
 	const json::Value *cordon = decrees != nullptr ? decrees->get("cordon") : nullptr;
 	Cordons cordons;
 	MeasuresSim measures;
@@ -731,18 +754,19 @@ void test_scene(const std::string &dir, const std::string &name, unsigned thread
 	RemoteWork remote;
 	std::vector<Command> commands;
 	if (decrees != nullptr) {
-		CHECK(measures.init(measure_settings, seed, profile.data(), scene_test::scene_workers(*decrees, n).data(), n,
+		CHECK(measures.init(measure_settings, seed, profile.data(), worker.data(), n,
 				kDefaultIntervalS, mobility.workers()).ok());
 		remote.init(measures, *gate.trips);
 		gate.trips = &remote;
 		json::Value roads;
 		if (cordon != nullptr) {
 			CHECK(scene_test::read_json(dir + "/" + data.get("mobility_scene")->string + "/scene.json", roads));
-			CHECK(measures.init_cordons(scene_test::scene_cordon(*cordon), planner.network(), scene_test::scene_workers(*decrees, n).data()).ok());
+			CHECK(measures.init_cordons(scene_test::scene_cordon(*cordon), planner.network(), worker.data()).ok());
 		}
 		commands = scene_test::scene_decrees(*decrees, &measures, &roads);
 	}
 	size_t next_command = 0;
+	LostWork lost;
 	for (const json::Value &p : data.get("initial")->items) {
 		CHECK(sim.infect(uint32_t(inum(p.get("person"))), p.get("stage")->string == "Ip").ok());
 	}
@@ -751,6 +775,9 @@ void test_scene(const std::string &dir, const std::string &name, unsigned thread
 			uint32_t to = std::min(t, mobility.now() + step);
 			if (decrees != nullptr) {  // границы интервалов — как у сессии
 				const uint32_t now = mobility.now();
+				if (now % kDay == 0) {
+					lost.add(mobility.take_lost_work());
+				}
 				to = std::min(to, (now / kDefaultIntervalS + 1) * kDefaultIntervalS);
 				if (now % kDefaultIntervalS == 0) {
 					for (; next_command < commands.size() && commands[next_command].time == now; ++next_command) {
@@ -782,6 +809,10 @@ void test_scene(const std::string &dir, const std::string &name, unsigned thread
 	}
 	advance(end);
 	CHECK(mobility.violation_count() == 0 && sim.stats().violations == 0);
+	if (decrees != nullptr) {
+		lost.add(mobility.take_lost_work());
+		check_lost_work(lost, *expected.get("absent"), arrive_by, leave_at);
+	}
 	if (cordon != nullptr) {
 		check_cordon_log(mobility, measures, *expected.get("cordon"));
 	}
