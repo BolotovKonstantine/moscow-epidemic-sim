@@ -5,13 +5,15 @@ extends RefCounted
 # заражения и течение считает эталон #111. Болезнь меняет поездки (#114), поэтому расчёт повторяется с
 # решениями по стадиям прошлого прохода, пока проходы не совпадут: решение зависит только от прошлого,
 # и каждый проход верен дальше предыдущего. С объектом medicine так же повторяются запись к врачу, поездки
-# на приём и изоляция (#116, medicine_reference.gd), койки и пребывания в больнице (#117). Формат сцены — tests/scenarios/README.md.
+# на приём и изоляция (#116, medicine_reference.gd), койки и пребывания в больнице (#117). Объект measures — указы мэра (#140): маски меняют
+# риск группы, удалённые работники не выезжают на работу. Формат сцены — tests/scenarios/README.md.
 
 const MobilityScene := preload("res://sim/mobility/mobility_scene.gd")
 const Mobility := preload("res://sim/mobility/mobility_reference.gd")
 const DiseaseScene := preload("res://sim/disease/disease_scene.gd")
 const Disease := preload("res://sim/disease/disease_reference.gd")
 const Medicine := preload("res://sim/disease/medicine_reference.gd")
+const Measures := preload("res://sim/measures/measures_reference.gd")
 const Philox := preload("res://sim/core/philox.gd")
 
 const DAY := 86400
@@ -27,14 +29,20 @@ static func load_file(path: String) -> Dictionary:
 	var data: Variant = JSON.parse_string(FileAccess.get_file_as_string(path))
 	if typeof(data) != TYPE_DICTIONARY:
 		return {"error": "не удалось прочитать %s" % path}
+	return load_data(data, path.get_base_dir())
+
+
+# Та же сцена из прочитанного JSON; dir — её каталог, рядом лежит сцена движения.
+static func load_data(data: Dictionary, dir: String) -> Dictionary:
 	for key in OWN_KEYS:
 		if not data.has(key):
 			return {"error": "сцена: нет поля %s" % key}
-	var moving := MobilityScene.load_file(path.get_base_dir().get_base_dir().path_join(data.mobility_scene).path_join("scene.json"))
+	var moving := MobilityScene.load_file(dir.get_base_dir().path_join(data.mobility_scene).path_join("scene.json"))
 	if moving.has("error"):
 		return moving
 	var disease_data: Dictionary = data.duplicate()
 	disease_data.erase("medicine")
+	disease_data.erase("measures")
 	for key in OWN_KEYS:
 		disease_data.erase(key)
 	disease_data.groups = []
@@ -86,6 +94,14 @@ static func load_file(path: String) -> Dictionary:
 		if medicine.has("error"):
 			return medicine
 		Medicine.attach(medicine, moving.scene)
+	var course := {}
+	if data.has("measures"):
+		var measures := Measures.parse(data.measures, n)
+		if measures.has("error"):
+			return measures
+		course = Measures.run(measures, scene.seed, profiles, scene.duration_s)
+		scene.masks = {"source": measures.source, "receiver": measures.receiver,
+				"changes": course.changes.filter(func(x): return x[1] == "masks").map(func(x): return [x[0], x[2], x[3]])}
 	moving.scene.duration_s = scene.duration_s
 	moving.scene.checkpoints_s = []
 	var standing: int = places.size()
@@ -99,10 +115,14 @@ static func load_file(path: String) -> Dictionary:
 		for x in transitions:
 			history[x[1]].append([x[0], x[3]])
 		var skipped := []
+		var remote := []
 		var out := Mobility.run_scene(moving.scene, [], false, func(id: int, which: int, t: int) -> int:
 			var decision := _decide(history[id], stays.home[id], which, t)
 			if decision == Mobility.GO and which == Mobility.OUTBOUND and Medicine.keeps_home(care, id, t):
 				decision = Mobility.SKIP
+			if decision == Mobility.GO and which == Mobility.OUTBOUND and Measures.works_home(course, id, t):
+				decision = Mobility.SKIP
+				remote.append([t, id])
 			if decision != Mobility.GO:
 				skipped.append([t, id, which])
 			return decision, care.errands, care.stays)
@@ -131,7 +151,7 @@ static func load_file(path: String) -> Dictionary:
 					departures[x[1]] += 1
 			skipped.sort()
 			return {"scene": scene, "places": places, "stays": stays.home, "skipped": skipped,
-					"departures": departures, "rounds": round + 1, "medicine": medicine, "care": care, "moves": out.log}
+					"departures": departures, "rounds": round + 1, "measures": course, "remote": remote, "medicine": medicine, "care": care, "moves": out.log}
 		transitions = next
 		care = next_care
 	return {"error": "проходы не сошлись"}
@@ -231,6 +251,16 @@ static func run_scene(loaded: Dictionary) -> Dictionary:
 		x[2] = loaded.places[x[2]] if x[2] >= 0 else []
 	out.skipped = loaded.skipped
 	out.departures = loaded.departures
+	if not loaded.measures.is_empty():
+		out.decrees = loaded.measures.log
+		out.budget = loaded.measures.budget
+		out.compliance = loaded.measures.changes.map(func(x):
+			var who: Array = x[3].keys()
+			who.sort()
+			return [x[0], x[1], x[2], who])
+		out.estimates = loaded.measures.estimates
+		loaded.remote.sort()
+		out.remote = loaded.remote
 	if not loaded.medicine.is_empty():
 		out.medicine = loaded.care.log
 		if loaded.medicine.has("hospitals"):

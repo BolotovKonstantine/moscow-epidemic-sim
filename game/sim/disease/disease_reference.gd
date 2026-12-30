@@ -5,6 +5,7 @@ extends RefCounted
 # (#117) даёт medicine_reference.gd полями admissions и hospital_factor. Правила —
 # docs/infection.md: накопленный риск сравнивается с личным порогом жителя, момент заражения
 # находится точно, поэтому результат не зависит от частоты проверок. Все величины целые.
+# Маски (#140, docs/measures.md) — поле masks {source, receiver, changes}: смена состава соблюдающих и мест.
 # Эталон ядро не вызывает и не оптимизирован: история групп хранится целиком.
 
 const Philox := preload("res://sim/core/philox.gd")
@@ -19,7 +20,7 @@ const LN2_Q26 := 46516320  # ln 2 в единицах 2⁻²⁶
 # Номера розыгрышей течения: у жителя одно заражение за партию, поэтому время в счётчик не входит.
 enum Draw { LATENT, PRESYMPTOMATIC, SYMPTOMATIC, INFECTIOUS, SEVERE, TO_SEVERE, DEATH, SEVERE_TIME }
 # Порядок событий одного жителя в одну секунду.
-enum Kind { LEAVE, STAGE, ENTER }
+enum Kind { LEAVE, STAGE, ENTER, MASKS }
 
 var scene: Dictionary
 var now := 0
@@ -33,6 +34,8 @@ var exposure: PackedInt64Array   # риск завершённых присут�
 var course: Array = []           # на жителя: будущие [время, стадия]
 var group_of: PackedInt32Array
 var groups: Array = []           # {rate, risk, time, slope, present, sources, history}
+var masked := {}                 # соблюдающие жители
+var mask_places: Array = []      # виды групп, где действуют маски
 var heap := MinHeap.new()
 var infections: Array = []       # [время, житель, группа, источник]
 var transitions: Array = []      # [время, житель, из, в]
@@ -54,7 +57,7 @@ func _init(scene_value: Dictionary, reverse_init := false) -> void:
 		course.append([])
 		limit[id] = risk_limit(Philox.draw(key_transmission, id, 0, 0, 0))
 	for name in scene.groups:
-		groups.append({"rate": scene.contexts[name], "risk": 0, "time": 0, "slope": 0,
+		groups.append({"kind": name, "rate": scene.contexts[name], "risk": 0, "time": 0, "slope": 0,
 				"present": {}, "sources": {}, "history": []})
 	var order := range(n)
 	if reverse_init:
@@ -63,6 +66,8 @@ func _init(scene_value: Dictionary, reverse_init := false) -> void:
 		for p in scene.presences[id]:
 			heap.push([p[0], id, Kind.ENTER, p[2]])
 			heap.push([p[1], id, Kind.LEAVE, p[2]])
+	for i in scene.get("masks", {}).get("changes", []).size():
+		heap.push([scene.masks.changes[i][0], NONE, Kind.MASKS, i])
 	for item in scene.initial:
 		_infect(item[0], 0, NONE, NONE, item[1] == "Ip")
 
@@ -116,6 +121,8 @@ func _retune(g: Dictionary) -> void:
 # так ядро может прибавлять вход и вычитать выход в любом порядке (docs/infection.md).
 func _gain(id: int, from: int, to: int) -> int:
 	var s: int = scene.persons[id].susceptibility
+	if _in_mask(id):
+		s = (s * scene.masks.receiver) >> 10
 	return ((to * s) >> 16) - ((from * s) >> 16)  # 2⁻³² × 1/1024 → 2⁻²⁶
 
 
@@ -148,10 +155,33 @@ func _leave(id: int) -> void:
 
 func _set_source(g: Dictionary, id: int) -> void:
 	var q: int = scene.infectiousness.get(stage[id], 0)
+	if _in_mask(id):
+		q = (q * scene.masks.source) >> 10
 	if q > 0:
 		g.sources[id] = q
 	else:
 		g.sources.erase(id)
+
+
+func _in_mask(id: int) -> bool:
+	return masked.has(id) and group_of[id] != NONE and mask_places.has(groups[group_of[id]].kind)
+
+
+# Меняется состав масок: прежний риск засчитывается по прежним множителям, дальше действуют новые.
+func _change_masks(change: Array) -> void:
+	for g in groups:
+		_touch(g)
+		for id in g.present.keys():
+			_check(id, g)
+			if stage[id] == "S":
+				exposure[id] += _gain(id, g.present[id], g.risk)
+			g.present[id] = g.risk
+	mask_places = change[1]
+	masked = change[2]
+	for g in groups:
+		for id in g.present:
+			_set_source(g, id)
+		_retune(g)
 
 
 # Дошёл ли риск жителя до порога; если да — первая секунда, когда это случилось, и источник среди
@@ -294,6 +324,8 @@ func _events_before(t: int) -> void:
 				_next_stage(e[1], now)
 			Kind.ENTER:
 				_enter(e[1], e[3])
+			Kind.MASKS:
+				_change_masks(scene.masks.changes[e[3]])
 
 
 func snapshot() -> Dictionary:
