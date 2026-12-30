@@ -71,9 +71,9 @@ class Chart:
 		elif line.size() == 1:
 			draw_circle(line[0], 3.0, TRUTH)
 		var x := LEFT
-		x = _key(font, x, CASES, "случаи по суткам отчёта")
+		x = _key(font, x, CASES, "выявлено за сутки")
 		if not infections.is_empty():
-			_key(font, x, TRUTH, "настоящие заражения")
+			_key(font, x, TRUTH, "заразилось")
 
 	func _key(font: Font, x: float, color: Color, text: String) -> float:
 		draw_rect(Rect2(x, 2.0, 8.0, 8.0), color)
@@ -130,6 +130,6 @@ func show_snapshot(snapshot: Dictionary) -> void:
 		var infected := 0
 		for n in truth.infections:
 			infected += n
-		_truth.text = "На самом деле (отладка): заразилось %s, сейчас больны %s, умерло %s" % [SessionPanel.number(infected),
+		_truth.text = "На самом деле: заразилось %s, сейчас больны %s, умерло %s" % [SessionPanel.number(infected),
 			SessionPanel.number(sick), SessionPanel.number(int(truth.stages.D[-1]))]
 	_chart.queue_redraw()

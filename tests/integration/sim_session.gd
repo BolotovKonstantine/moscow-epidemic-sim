@@ -347,7 +347,7 @@ func _test_client_and_panel() -> void:
 	for i in 3:
 		await process_frame
 	check(panel._info.text.contains("сутки 1, пн 09:00"), "время на панели: %s" % panel._info.text)
-	check(panel._counts.text.contains("всего ") and not panel._counts.text.contains("≠"), "итоги панели: %s" % panel._counts.text)
+	check(panel._counts.text.contains("дома ") and not panel._counts.text.contains("≠"), "итоги панели: %s" % panel._counts.text)
 	check(panel._speeds[0].button_pressed and not panel._speeds[4].button_pressed, "кнопка паузы нажата")
 	client.toggle_pause()
 	check(client.speed_index == 2 and client.status.speed == 4, "пробел возвращает прежнюю скорость: %s" % client.status.speed)
@@ -358,7 +358,7 @@ func _test_client_and_panel() -> void:
 	var empty := SessionPanel.new()
 	root.add_child(empty)
 	empty.bind(SimSessionClient.new(), "")
-	check(empty._start.disabled and empty._info.text.contains("Нет пакета"), "без пакета запуск недоступен")
+	check(empty._start.disabled and empty._info.visible and empty._info.text.contains("Нет пакета"), "без пакета запуск недоступен")
 	empty.client.free()
 	panel.queue_free()
 	empty.queue_free()

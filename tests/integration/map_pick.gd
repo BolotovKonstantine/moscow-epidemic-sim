@@ -116,28 +116,24 @@ func _test_card() -> void:
 		"function_source": "tag", "levels": 9.0, "levels_source": "tag", "footprint_m2": 812.5, "residents": 120,
 		"zone_id": "g1_2", "territory": "moscow", "facilities": [{"id": "n7", "kind": "school", "name": "Школа № 1"}]}}
 	var text := BuildingCard.card_text(observed)
-	check("w1" in text and "Дом [lb]1]" in text, "ID и экранированное название")
-	check(_line(text, "Функция").find("оценка") < 0, "функция по тегу здания — не оценка")
-	check(_line(text, "Этажность").find("оценка") < 0 and "9 ·" in _line(text, "Этажность"), "этажность по тегу — не оценка")
-	check("оценка" in _line(text, "Жители"), "жители всегда оценка")
-	check("оценка" in _line(text, "Учреждения"), "связь с учреждениями — оценка")
+	check("Дом [lb]1]" in text, "экранированное название")
+	check(_line(text, "Функция").ends_with("жилое") and _line(text, "Этажность").ends_with(" 9"), "функция и этажность без источников")
+	check(_line(text, "Жители").ends_with(" 120"), "жители — только число")
 	check("812.5 м²" in text and "Москва" in text and "Школа № 1 (школа)" in text, "площадь, территория, учреждение")
+	for extra in ["w1", "g1_2", "OSM", "GHS-POP", "оценка", "unknown"]:
+		check(not extra in text, "в карточке нет «%s»" % extra)
 
 	var estimated := {"id": "w2", "attributes": {"id": "w2", "name": null, "function": "work", "function_source": "site",
 		"levels": 2.0, "levels_source": "default", "footprint_m2": null, "residents": 0, "zone_id": null,
 		"territory": "buffer", "facilities": []}}
 	text = BuildingCard.card_text(estimated)
 	check("Здание без названия" in text, "здание без названия")
-	check("оценка" in _line(text, "Функция") and "оценка" in _line(text, "Этажность"), "функция по участку и этажность по умолчанию — оценка")
-	check("unknown" in _line(text, "Площадь") and "unknown" in _line(text, "Зона"), "нет площади и зоны — unknown")
-	check("нет" in _line(text, "Учреждения") and "оценка" in _line(text, "Учреждения"), "учреждений нет — «нет», это оценка")
-	check("0 ·" in _line(text, "Жители"), "оценка 0 жителей показана как 0")
+	check(_line(text, "Площадь").is_empty() and _line(text, "Учреждения").is_empty(), "нет значения — нет строки")
+	check(_line(text, "Жители").ends_with(" 0"), "0 жителей показан как 0")
 
 	var missing := {"id": "w3", "attributes": {"id": "w3", "function": "unknown", "function_source": "unknown",
 		"levels": null, "residents": null}}
-	text = BuildingCard.card_text(missing)
-	for row in ["Функция", "Этажность", "Жители", "Учреждения", "Территория"]:
-		check(_line(text, row).ends_with("unknown"), "%s без данных — unknown, а не 0: %s" % [row, _line(text, row)])
+	check(BuildingCard.card_text(missing) == "[b]Здание без названия[/b]", "без данных — только заголовок, а не нули")
 
 	var card := BuildingCard.new()
 	card.show_building(observed)

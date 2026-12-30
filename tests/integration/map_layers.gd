@@ -23,14 +23,11 @@ func _run() -> void:
 	var root_dir := ProjectSettings.globalize_path("res://")
 	_test_vertex_data(root_dir.path_join(FIXTURE).simplify_path())
 	_test_partial_classes()
-	_test_credit_text()
 	await _test_fixture(root_dir.path_join(FIXTURE).simplify_path())
 	await _test_without_data(root_dir.path_join(STREAM).simplify_path())
 	var package_map := preload("res://scripts/app/main.gd").latest_package_map(root_dir.path_join(PACKAGES).simplify_path())
 	if not package_map.is_empty():
-		var credits := preload("res://scripts/app/main.gd").credit_text(MapIndex.open(package_map).attribution).split("\n")
-		check(credits[0] == MapIndex.OSM_CREDIT and Array(credits).all(func(line): return credits.count(line) == 1),
-			"подпись атрибуции пакета без повторов: %s" % credits.size())
+		_test_about(MapIndex.open(package_map).attribution)
 		await _test_package(package_map)
 	print("FAIL: %d" % failures if failures else "OK: все проверки слоёв пройдены")
 	quit(1 if failures else 0)
@@ -40,12 +37,6 @@ func check(condition: bool, message: String) -> void:
 	if not condition:
 		failures += 1
 		printerr("FAIL: ", message)
-
-
-## Подпись главной сцены: одинаковые строки один раз, порядок первых вхождений.
-func _test_credit_text() -> void:
-	var text: String = preload("res://scripts/app/main.gd").credit_text(PackedStringArray(["OSM", "Росстат", "JRC", "Росстат", "OSM"]))
-	check(text == "OSM\nРосстат\nJRC", "атрибуция без повторов в исходном порядке: %s" % text.c_escape())
 
 
 func _map(map_dir: String) -> MapView:
@@ -142,18 +133,15 @@ func _test_fixture(fixture: String) -> void:
 	check(overlay.zone_outline.visible and overlay.facilities.visible, "сетка зон и учреждения видны")
 	check(map.streamer.loaded_total == loaded, "переключение слоёв не загружает участки заново")
 
-	# Легенда: переключатели связаны с картой, источник и пометки оценок.
+	# Легенда: переключатели связаны с картой, только обозначения — источники и оценки в окне «Об игре».
 	var panel := MapLayerPanel.new()
 	root.add_child(panel)
 	panel.bind(map)
-	check(panel.legend_text("population").contains("Оценка") and panel.legend_text("population").contains("GHS-POP"),
-		"легенда населения помечает оценку и источник")
-	check(panel.legend_text("functions").contains("оценка"), "легенда функций объясняет оценённые функции")
-	check(panel.legend_text("zones").contains("Модельная"), "зоны — модельная разбивка")
-	check(panel.legend_text("boundary").contains("Игровая настройка"), "граница региона — игровая настройка")
-	check(not panel.legend_text("roads").contains("Оценка") and panel.legend_text("roads").contains("OSM"), "дороги — данные OSM")
-	check(panel.legend_text("transit").contains("схема") and panel.legend_text("transit").contains("Оценка"), "метро — схема, остановки — оценка пайплайна")
-	check(panel.legend_text("facilities").contains("Оценка"), "точки учреждений — оценка пайплайна")
+	check(panel.legend_text("population").contains("км²") and panel.legend_text("roads").contains("магистраль"), "легенды с обозначениями")
+	for layer: String in MapView.LAYER_NAMES:
+		for extra in ["Источник", "ценка", "OSM", "GHS-POP", "Модельная", "Игровая настройка"]:
+			check(not panel.legend_text(layer).contains(extra), "в легенде %s нет «%s»" % [layer, extra])
+	_test_about(map.index.attribution)
 	var box: CheckBox = panel._boxes["functions"]
 	box.button_pressed = true
 	check(map.layers.functions and not map.layers.population and not panel._boxes["population"].button_pressed,
@@ -167,6 +155,22 @@ func _test_fixture(fixture: String) -> void:
 	panel.free()
 	map.free()
 	await process_frame
+
+
+## Окно «Об игре»: все источники индекса без повторов, ссылка на лицензию OSM, закрытие.
+func _test_about(attribution: PackedStringArray) -> void:
+	var about := AboutPanel.new()
+	root.add_child(about)
+	about.set_sources(attribution + attribution)
+	for line in attribution:
+		check(about._text.text.count(line) == 1, "источник указан один раз: %s" % line)
+	check(about._text.text.contains("[url=%s]" % AboutPanel.OSM_URL) and about._text.text.contains("оценки"), "ссылка OSM и сведения об оценках")
+	check(about._button.is_visible_in_tree() and not about.is_open(), "кнопка видна, окно закрыто")
+	about._button.pressed.emit()
+	check(about.is_open(), "кнопка открывает окно")
+	about.close()
+	check(not about.is_open(), "окно закрывается")
+	about.free()
 
 
 ## Участки без слоёв данных (как пакеты до 0.4.0): слои данных недоступны, остальное работает.
