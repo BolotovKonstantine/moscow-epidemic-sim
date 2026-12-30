@@ -25,9 +25,23 @@ namespace {
 constexpr uint32_t kDay = kSecondsPerDay;
 constexpr uint8_t kToStop = 0;  // пеший участок до очереди посадки
 constexpr uint8_t kToDest = 1;  // последний участок до цели
+constexpr uint8_t kToPost = 2;  // последний участок до поста кордона
+constexpr uint32_t kPostEntityBase = kOtherEntityBase + (uint32_t(1) << 30);  // ID событий постов — после рейсов
+
+void walk_leg(TripGeometry &g, const RoutePoint &a, const RoutePoint &b, uint32_t duration) {
+	TripLeg leg;
+	leg.kind = LegKind::walk;
+	leg.first = uint32_t(g.points.size());
+	leg.count = 2;
+	leg.duration_s = duration;
+	g.points.push_back(a);
+	g.points.push_back(b);
+	g.legs.push_back(leg);
+	g.time_s += duration;
+}
 
 const char *const kWhereaboutsNames[] = { "home", "place", "outside", "visit", "walk", "car", "wait", "ride", "return",
-	"hospital" };
+	"hospital", "post" };
 
 template <typename T>
 ColumnView<T> col(const CityData &city, TableId table, const char *name) {
@@ -101,7 +115,7 @@ void append_ordered(std::vector<T> &out, Lanes &lanes, Get get) {
 
 void add_stats(MobilityStats &a, const MobilityStats &b) {
 	a.trips += b.trips;
-	for (int i = 0; i < 4; ++i) {
+	for (int i = 0; i < kTripModes; ++i) {
 		a.by_mode[i] += b.by_mode[i];
 	}
 	a.arrivals += b.arrivals;
@@ -129,6 +143,13 @@ void add_stats(MobilityStats &a, const MobilityStats &b) {
 	a.groups += b.groups;
 	a.max_group = std::max(a.max_group, b.max_group);
 	a.violations += b.violations;
+	a.denied += b.denied;
+	a.denied_work += b.denied_work;
+	a.free_ways += b.free_ways;
+	a.post_passed += b.post_passed;
+	a.post_cancelled += b.post_cancelled;
+	a.post_wait_s += b.post_wait_s;
+	a.max_post_queue = std::max(a.max_post_queue, b.max_post_queue);
 }
 
 void add_violations(MobilityViolations &a, const MobilityViolations &b) {
@@ -155,10 +176,12 @@ void prefetch_line(const void *p) {
 struct MobilitySim::StopEvent {
 	enum Type : uint8_t {
 		resident,  // событие жителя (конец пешего участка и дальше)
-		enqueue,   // житель пришёл в очередь в своём прежнем событии
-		begin,     // выезд, отложенный до готового пути
+		arrival,   // житель пришёл в очередь или к посту в своём прежнем событии
+		begin,     // выезд или участок после поста, отложенный до готового пути
 		limit,     // предел ожидания на позиции
 		run,       // прибытие рейса (id — номер рейса, arg — слот)
+		post,      // пост проверил жителя и берёт следующего (arg — номер)
+		patience,  // житель у поста больше не ждёт
 	};
 	uint64_t key = 0;
 	uint32_t arg = 0;  // limit — позиция маршрута, run — слот рейса
@@ -322,12 +345,15 @@ bool has_regular_trips(const MobilityPopulation &pop, uint32_t id) {
 			pop.plans[k].mode != TripMode::none && pop.plans[k + 1].mode != TripMode::none;
 }
 
+uint32_t planned_time(const MobilityPopulation &pop, uint32_t plan) {
+	return pop.cordons == nullptr ? pop.plans[plan].time_s : pop.cordons->time(plan);
+}
+
 bool FixedSchedule::next_trip(uint32_t id, bool at_home, uint32_t t, ScheduledTrip &out) const {
 	if (!has_regular_trips(*pop_, id)) {
 		return false;
 	}
-	const TripPlan &there = pop_->plans[pop_->plan_index[id]];
-	const int64_t offset = at_home ? int64_t(arrive_by_[id]) - int64_t(there.time_s)
+	const int64_t offset = at_home ? int64_t(arrive_by_[id]) - int64_t(planned_time(*pop_, pop_->plan_index[id]))
 								   : int64_t(leave_at_[id]) + (leave_at_[id] < arrive_by_[id] ? int64_t(kDay) : 0);
 	const int64_t lo = t;
 	int64_t d = 0;
@@ -396,7 +422,10 @@ Status MobilitySim::init(const TripPlanner &planner, PathCache &cache, const Fle
 	}
 	// Рейс суток d кончается раньше (d + 1) суток + longest — до начала суток, которые займут его блок.
 	const uint64_t ride_blocks = 1 + std::max<uint64_t>(1, (longest + kDay - 1) / kDay);
-	if (numbers >= kOtherEntityBase) {
+	if (pop.cordons != nullptr && !pop.cordons->ready()) {
+		return Status::error(StatusCode::invalid_argument, "движение: кордоны не подготовлены");
+	}
+	if (numbers >= kPostEntityBase - kOtherEntityBase) {
 		return Status::error(StatusCode::limit_exceeded, "движение: рейсов в сутках больше пространства ID событий");
 	}
 	numbers_ = uint32_t(numbers);
@@ -419,7 +448,7 @@ Status MobilitySim::init(const TripPlanner &planner, PathCache &cache, const Fle
 	const size_t n = pop.persons;
 	if (!loc_.allocate(n) || !kind_.allocate(n) || !leg_.allocate(n) || !ride_ix_.allocate(n) ||
 			!moved_.allocate(n) || !ref_.allocate(n) ||
-			!next_.allocate(n) || !path_.allocate(n)) {
+			!next_.allocate(n) || !path_.allocate(n) || (pop.cordons != nullptr && !regime_.allocate(n))) {
 		return Status::error(StatusCode::limit_exceeded, "движение: нет памяти под состояние жителей");
 	}
 	std::fill_n(loc_.data(), n, uint8_t(Whereabouts::home));
@@ -430,6 +459,9 @@ Status MobilitySim::init(const TripPlanner &planner, PathCache &cache, const Fle
 	std::fill_n(ref_.data(), n, kRouteNone);
 	std::fill_n(next_.data(), n, kNoEvent);
 	std::fill_n(path_.data(), n, kRouteNone);
+	if (pop.cordons != nullptr) {
+		std::fill_n(regime_.data(), n, uint8_t(0));
+	}
 	counts_[size_t(Whereabouts::home)] = n;
 	waiting_.assign(net.pos_count(), StopQueue());
 	gen_.assign(net.route_count(), RouteGen());
@@ -506,6 +538,21 @@ Status MobilitySim::build_clusters() {
 			unite(s, other);
 		}
 	}
+	// Все посты кордонов — в одной группе вместе с остановками рядом с ними.
+	uint32_t near_posts = kRouteNone;
+	if (pop_.cordons != nullptr) {
+		for (const CordonPost &post : pop_.cordons->posts()) {
+			for (const PointGrid *grid : { &net.board_grid, &net.alight_grid }) {
+				grid->within(post.site.pos, radius + 2.0, near);
+				for (const auto &[stop, d] : near) {
+					if (near_posts == kRouteNone) {
+						near_posts = stop;
+					}
+					unite(stop, near_posts);
+				}
+			}
+		}
+	}
 	std::vector<uint32_t> number(net.stop_count(), kRouteNone);
 	cluster_count_ = 0;
 	pos_cluster_.resize(net.pos_count());
@@ -515,6 +562,13 @@ Status MobilitySim::build_clusters() {
 			c = cluster_count_++;
 		}
 		pos_cluster_[k] = c;
+	}
+	post_cluster_ = kRouteNone;
+	if (pop_.cordons != nullptr && !pop_.cordons->posts().empty()) {
+		post_cluster_ = near_posts == kRouteNone ? kRouteNone : number[find(near_posts)];
+		if (post_cluster_ == kRouteNone) {
+			post_cluster_ = cluster_count_++;
+		}
 	}
 	clusters_.reset(new (std::nothrow) Cluster[std::max(1u, cluster_count_)]);
 	return clusters_ ? Status::success() : Status::error(StatusCode::limit_exceeded, "движение: нет памяти под группы остановок");
@@ -575,6 +629,12 @@ void MobilitySim::reset() {
 	ref_.reset();
 	next_.reset();
 	path_.reset();
+	regime_.reset();
+	zones_.clear();
+	zones_changed_ = false;
+	posts_.clear();
+	post_cluster_ = kRouteNone;
+	visit_backs_.clear();
 	errands_.clear();
 	replaced_.clear();
 	moves_.clear();
@@ -663,6 +723,11 @@ Status MobilitySim::run_window(uint32_t end) {
 		});
 	}
 	run_hospital_moves();
+	const Status changed = run_cordon_change();
+	if (!changed.ok()) {
+		return changed;
+	}
+	forward_posts(*lanes_[0]);
 	residents_due_->take(minute, due_[0]);
 	drop_replaced(minute, due_[0]);
 	runs_due_->take(minute, due_[1]);
@@ -706,8 +771,8 @@ Status MobilitySim::run_window(uint32_t end) {
 				const uint32_t id = key_id(blocked[i].key);
 				next_[id] = kNoEvent;
 				lane.start_event(blocked[i].key, 0, true, 1);
-				begin_trip(lane, id);
-				if (next_[id] != kNoEvent && !(loc_[id] == uint8_t(Whereabouts::walk) && leg_[id] == kToStop && next_[id] == lane.now)) {
+				resume(lane, id);
+				if (next_[id] != kNoEvent && !(event_cluster(id) != kRouteNone && next_[id] == lane.now)) {
 					run_resident(lane, id);
 				}
 			}
@@ -757,10 +822,11 @@ void MobilitySim::run_resident(Lane &lane, uint32_t id) {
 			residents_due_->push(lane.index, t, id);
 			return;
 		}
-		if (loc_[id] == uint8_t(Whereabouts::walk) && leg_[id] == kToStop) {
+		const uint32_t cluster = event_cluster(id);
+		if (cluster != kRouteNone) {
 			StopEvent e;
 			e.key = event_key(t, id);
-			forward(lane, pos_cluster_[boarding_pos(id)], e);
+			forward(lane, cluster, e);
 			return;
 		}
 		next_[id] = kNoEvent;
@@ -773,10 +839,10 @@ void MobilitySim::run_resident(Lane &lane, uint32_t id) {
 	}
 }
 
-// Куда поставить следующее событие жителя после события группы или при регистрации. Ждущих ведёт очередь.
+// Куда поставить следующее событие жителя после события группы или при регистрации. Ждущих ведёт очередь или пост.
 void MobilitySim::dispatch(Lane &lane, uint32_t id) {
 	const uint32_t t = next_[id];
-	if (t == kNoEvent || loc_[id] == uint8_t(Whereabouts::wait)) {
+	if (t == kNoEvent || loc_[id] == uint8_t(Whereabouts::wait) || loc_[id] == uint8_t(Whereabouts::post)) {
 		return;
 	}
 	if (t >= window_end_) {
@@ -872,22 +938,30 @@ void MobilitySim::run_stop_event(Lane &lane, const StopEvent &e) {
 		lane.in_run = false;
 		return;
 	}
+	if (e.type == StopEvent::post) {
+		lane.start_event(e.key, 0, false);
+		post_event(lane, e.arg);
+		return;
+	}
 	const uint32_t t = key_time(e.key);
+	if (e.type == StopEvent::patience && (loc_[id] != uint8_t(Whereabouts::post) || next_[id] != t)) {
+		return;  // прошёл или проверяется
+	}
 	if (e.type == StopEvent::limit && (loc_[id] != uint8_t(Whereabouts::wait) || ref_[id] != e.arg || next_[id] != t)) {
 		return;  // сел раньше предела
 	}
 	next_[id] = kNoEvent;
-	const bool counted = e.counted || e.type == StopEvent::enqueue || e.type == StopEvent::begin;
-	lane.start_event(e.key, 0, counted, e.type == StopEvent::enqueue ? 2 : counted ? 1 : 0);
+	const bool counted = e.counted || e.type == StopEvent::arrival || e.type == StopEvent::begin;
+	lane.start_event(e.key, 0, counted, e.type == StopEvent::arrival ? 2 : counted ? 1 : 0);
 	if (!counted) {
 		++lane.stats.resident_events;
 	}
 	switch (e.type) {
-		case StopEvent::enqueue:
-			enqueue(lane, id);
+		case StopEvent::arrival:
+			leg_done(lane, id);
 			break;
 		case StopEvent::begin:
-			begin_trip(lane, id);
+			resume(lane, id);
 			break;
 		default:
 			resident_event(lane, id);
@@ -1110,10 +1184,19 @@ void MobilitySim::finish_errand(uint32_t id) {
 }
 
 Status MobilitySim::plan_trips(const std::vector<TripRequest> &requests, TripPlan *out) {
-	std::vector<RouteWorkspace *> workspaces;
-	for (const std::unique_ptr<Lane> &lane : lanes_) {
-		workspaces.push_back(&lane->workspace(*net_));
+	if (requests.empty()) {
+		return Status::success();
 	}
+	if (pop_.cordons == nullptr) {
+		return plan_usual(requests, out);
+	}
+	const std::vector<RouteWorkspace *> workspaces = lane_workspaces();
+	return pop_.cordons->route(requests, out, { pool_.get(), &workspaces });
+}
+
+// Без кордонов.
+Status MobilitySim::plan_usual(const std::vector<TripRequest> &requests, TripPlan *out) {
+	const std::vector<RouteWorkspace *> workspaces = lane_workspaces();
 	PlanOptions options;
 	options.pool = pool_.get();
 	options.workspaces = &workspaces;
@@ -1146,7 +1229,8 @@ Status MobilitySim::start_errands(const std::vector<Errand> &list, std::vector<u
 	auto by_id = [](const ActiveErrand &a, const ActiveErrand &b) { return a.errand.id < b.errand.id; };
 	std::sort(errands_.begin() + std::ptrdiff_t(kept), errands_.end(), by_id);
 	std::inplace_merge(errands_.begin(), errands_.begin() + std::ptrdiff_t(kept), errands_.end(), by_id);
-	return Status::success();
+	// Записи прошлых суток строились по прежним правилам: пути берутся заново.
+	return pop_.cordons != nullptr && pop_.cordons->ever() && errands_.size() > kept ? plan_errands() : Status::success();
 }
 
 // ---------- Больница (#117) ----------
@@ -1298,11 +1382,31 @@ void MobilitySim::after_arrival(Lane &lane, uint32_t id, TripKind arrived) {
 	settle(lane, id, lane.now);
 }
 
-void MobilitySim::plan_for(uint32_t id, TripPlan &plan, TripRequest &request) const {
+bool MobilitySim::moving(uint32_t id) const {
+	switch (Whereabouts(loc_[id])) {
+		case Whereabouts::home:
+		case Whereabouts::place:
+		case Whereabouts::outside:
+		case Whereabouts::visit:
+		case Whereabouts::hospital:
+			return false;
+		default:
+			return true;
+	}
+}
+
+// Поездка целиком: у начатой — по правилам времени выезда, у следующей — по действующим. Путь домой есть
+// всегда: если кордон его отрезал — прежний.
+void MobilitySim::whole_plan(uint32_t id, TripPlan &plan, TripRequest &request) const {
 	const TripKind kind = this->kind(id);
+	const uint8_t regime = plan_regime(id);
 	request.car = pop_.car[id];
 	if (kind == TripKind::outbound || kind == TripKind::back) {
-		plan = pop_.plans[pop_.plan_index[id] + (kind == TripKind::back ? 1 : 0)];
+		const uint32_t k = pop_.plan_index[id] + (kind == TripKind::back ? 1 : 0);
+		plan = regime == 0 ? pop_.plans[k] : pop_.cordons->plan(regime, k);
+		if (plan.mode == TripMode::none && kind == TripKind::back) {
+			plan = pop_.plans[k];
+		}
 		request.from = kind == TripKind::outbound ? pop_.home[id] : pop_.place[id];
 		request.to = kind == TripKind::outbound ? pop_.place[id] : pop_.home[id];
 		request.period = plan.period;
@@ -1316,13 +1420,52 @@ void MobilitySim::plan_for(uint32_t id, TripPlan &plan, TripRequest &request) co
 		request.period = plan.period;
 		return;
 	}
-	// Посещение — пешком по прямой с коэффициентом пешего пути.
+	if (kind == TripKind::visit_back) {
+		const VisitBack *cut = visit_back(id);
+		if (cut != nullptr) {
+			plan = cut->plan;
+			request.from = cut->building;
+			request.to = pop_.home[id];
+			request.period = plan.period;
+			return;
+		}
+	}
+	// Посещение — пешком по прямой с коэффициентом пешего пути, при кордоне — в обход зоны.
 	request.from = kind == TripKind::visit ? pop_.home[id] : ref_[id];
 	request.to = kind == TripKind::visit ? ref_[id] : pop_.home[id];
 	request.period = 0;
 	plan = TripPlan();
 	plan.mode = TripMode::walk;
-	plan.time_s = route_walk_s(net_->params, route_distance(net_->endpoint_pos[request.from], net_->endpoint_pos[request.to]));
+	const RoutePoint &a = net_->endpoint_pos[request.from], &b = net_->endpoint_pos[request.to];
+	plan.time_s = regime == 0 ? UINT32_MAX : route_walk_time(pop_.cordons->planner(regime).network(), a, b);
+	if (plan.time_s == UINT32_MAX) {
+		plan.time_s = route_walk_s(net_->params, route_distance(a, b));
+	}
+}
+
+const CordonTrip *MobilitySim::cordon_trip(uint32_t id) const {
+	const uint8_t regime = plan_regime(id);
+	if (regime == 0) {
+		return nullptr;
+	}
+	TripPlan plan;
+	TripRequest request;
+	whole_plan(id, plan, request);
+	return plan.mode == TripMode::cordon ? &pop_.cordons->trip(regime, plan) : nullptr;
+}
+
+// Текущий участок поездки: сама поездка или её часть между постами.
+void MobilitySim::plan_for(uint32_t id, TripPlan &plan, TripRequest &request) const {
+	whole_plan(id, plan, request);
+	if (plan.mode == TripMode::cordon) {
+		const CordonTrip &trip = pop_.cordons->trip(plan_regime(id), plan);
+		plan = trip.leg[stage(id)];
+		request = trip.request[stage(id)];
+	}
+}
+
+const RoutePoint &MobilitySim::point(uint32_t code) const {
+	return code < net_->endpoint_count() ? net_->endpoint_pos[code] : pop_.cordons->point(code);
 }
 
 void MobilitySim::begin_trip(Lane &lane, uint32_t id) {
@@ -1345,71 +1488,99 @@ void MobilitySim::begin_trip(Lane &lane, uint32_t id) {
 			return;
 		}
 	}
+	bool free = false;
+	if (pop_.cordons != nullptr && !begin_cordon(lane, id, free)) {
+		return;
+	}
 	TripPlan plan;
 	TripRequest request;
 	plan_for(id, plan, request);
-	if (plan.mode == TripMode::transit) {
-		if (path_[id] == kRouteNone) {
-			const PathKey key = trip_path_key(*net_, request, plan);
-			const uint32_t slot = cache_->pin_shared(key, lane.cache);
-			if (slot == kRouteNone) {
-				// Записи нет: путь считается здесь, вставляется между фазами, затем выезд продолжается.
-				Lane::FoundPath found;
-				found.id = id;
-				found.key = key;
-				found.ok = planner_->rebuild_path(lane.workspace(*net_), request, plan, found.path);
-				lane.paths.push_back(std::move(found));
-				next_[id] = lane.now;
-				if (lane.in_run) {
-					return;  // продолжит событие рейса (run_event)
-				}
-				StopEvent e;
-				e.key = event_key(lane.now, id);
-				e.type = StopEvent::begin;
-				lane.blocked.push_back(e);
-				return;
-			}
-			if (cache_->ride_count(slot) == 0) {
-				cache_->unpin_shared(slot, lane.cache);
-				path_[id] = kPathFailed;
-			} else {
-				path_[id] = slot;
-			}
-		}
+	if (plan.mode == TripMode::transit && !acquire_path(lane, id, plan, request)) {
 		if (path_[id] == kPathFailed) {
 			path_[id] = kRouteNone;
 			++lane.violations.path;
 			settle(lane, id, lane.now + 1);  // поездка пропускается, житель остаётся в своей точке
-			return;
 		}
+		return;
 	}
+	const TripMode mode = cordon_trip(id) != nullptr ? TripMode::cordon : plan.mode;
 	report(lane, id, standing_group(id), false);
 	moved_[id] = lane.now;
 	++lane.stats.trips;
-	++lane.stats.by_mode[size_t(plan.mode)];
-	record(lane, id, LogEvent::depart, uint32_t(plan.mode), uint32_t(kind(id)));
+	++lane.stats.by_mode[size_t(mode)];
+	if (free) {
+		++lane.stats.free_ways;
+		record(lane, id, LogEvent::free_way);
+	}
+	record(lane, id, LogEvent::depart, uint32_t(mode), uint32_t(kind(id)));
+	begin_leg(lane, id, plan);
+}
+
+// Путь участка закрепляется в path_. false — его нет: либо считается здесь и вставляется между фазами, затем
+// участок продолжит resume, либо не восстанавливается (path_ — kPathFailed).
+bool MobilitySim::acquire_path(Lane &lane, uint32_t id, const TripPlan &plan, const TripRequest &request) {
+	if (path_[id] != kRouteNone) {
+		return path_[id] != kPathFailed;
+	}
+	const TripPlanner &planner = planner_of(plan);
+	const PathKey key = trip_path_key(planner.network(), request, plan);
+	const uint32_t slot = cache_->pin_shared(key, lane.cache);
+	if (slot != kRouteNone) {
+		const bool rides = cache_->ride_count(slot) > 0;
+		if (!rides) {
+			cache_->unpin_shared(slot, lane.cache);
+		}
+		path_[id] = rides ? slot : kPathFailed;
+		return rides;
+	}
+	Lane::FoundPath found;
+	found.id = id;
+	found.key = key;
+	found.ok = planner.rebuild_path(lane.workspace(*net_), request, plan, found.path);
+	lane.paths.push_back(std::move(found));
+	next_[id] = lane.now;
+	if (!lane.in_run) {  // иначе продолжит событие рейса (run_event)
+		StopEvent e;
+		e.key = event_key(lane.now, id);
+		e.type = StopEvent::begin;
+		lane.blocked.push_back(e);
+	}
+	return false;
+}
+
+void MobilitySim::begin_leg(Lane &lane, uint32_t id, const TripPlan &plan) {
 	if (plan.mode == TripMode::transit) {
 		ride_ix_[id] = 0;
 		walk(lane, id, plan.access_s, kToStop);
+		return;
+	}
+	leg_[id] = last_leg(id);
+	set_loc(lane, id, plan.mode == TripMode::car ? Whereabouts::car : Whereabouts::walk);
+	after(lane, id, plan.time_s);
+}
+
+// Продолжить то, что ждало пути: выезд или участок после поста.
+void MobilitySim::resume(Lane &lane, uint32_t id) {
+	if (moving(id)) {
+		next_leg(lane, id);
 	} else {
-		leg_[id] = kToDest;
-		set_loc(lane, id, plan.mode == TripMode::car ? Whereabouts::car : Whereabouts::walk);
-		after(lane, id, plan.time_s);
+		begin_trip(lane, id);
 	}
 }
 
 void MobilitySim::after(Lane &lane, uint32_t id, uint32_t secs) {
-	if (loc_[id] == uint8_t(Whereabouts::walk) && leg_[id] == kToStop) {
+	const uint32_t cluster = event_cluster(id);
+	if (cluster != kRouteNone) {
 		if (lane.cluster == kRouteNone) {
-			if (secs == 0) {  // приход в очередь в том же событии исполнит группа остановок
+			if (secs == 0) {  // приход в очередь или к посту в том же событии исполнит группа остановок
 				StopEvent e;
 				e.key = event_key(lane.now, id);
-				e.type = StopEvent::enqueue;
+				e.type = StopEvent::arrival;
 				next_[id] = lane.now;
-				forward(lane, pos_cluster_[boarding_pos(id)], e);
+				forward(lane, cluster, e);
 				return;
 			}
-		} else if (lane.now + secs < window_end_ && pos_cluster_[boarding_pos(id)] != lane.cluster) {
+		} else if (lane.now + secs < window_end_ && cluster != lane.cluster) {
 			// Быстрее минуты в другую группу: по построению групп так не бывает.
 			++lane.violations.schedule;
 			secs = window_end_ - lane.now;
@@ -1447,6 +1618,8 @@ void MobilitySim::leg_done(Lane &lane, uint32_t id) {
 		settle(lane, id, lane.now);
 	} else if (leg_[id] == kToStop) {
 		enqueue(lane, id);
+	} else if (leg_[id] == kToPost) {
+		reach_post(lane, id);
 	} else {
 		arrive(lane, id);
 	}
@@ -1516,10 +1689,438 @@ void MobilitySim::resident_event(Lane &lane, uint32_t id) {
 		case Whereabouts::wait:
 			wait_limit(lane, id);
 			break;
+		case Whereabouts::post:
+			post_limit(lane, id);
+			break;
 		default:
 			++lane.violations.state;
 			break;
 	}
+}
+
+// ---------- Кордон (#144, #145) ----------
+
+const MobilitySim::VisitBack *MobilitySim::visit_back(uint32_t id) const {
+	const auto it = std::lower_bound(visit_backs_.begin(), visit_backs_.end(), id, [](const VisitBack &v, uint32_t x) { return v.id < x; });
+	return it != visit_backs_.end() && it->id == id ? &*it : nullptr;
+}
+
+uint32_t MobilitySim::walk_time(uint32_t id, const RoutePoint &a, const RoutePoint &b) const {
+	const uint32_t t = route_walk_time(planner_of(id).network(), a, b);
+	return t == UINT32_MAX ? route_walk_s(net_->params, route_distance(a, b)) : t;
+}
+
+uint8_t MobilitySim::last_leg(uint32_t id) const {
+	const CordonTrip *trip = cordon_trip(id);
+	return trip != nullptr && stage(id) + 1 < trip->legs ? kToPost : kToDest;
+}
+
+// Группа остановок, которая исполнит следующее событие жителя в пути; kRouteNone — он зависит только от себя.
+uint32_t MobilitySim::event_cluster(uint32_t id) const {
+	const Whereabouts w = Whereabouts(loc_[id]);
+	if (w == Whereabouts::walk && leg_[id] == kToStop) {
+		return pos_cluster_[boarding_pos(id)];
+	}
+	return (w == Whereabouts::walk || w == Whereabouts::car) && leg_[id] == kToPost ? post_cluster_ : kRouteNone;
+}
+
+// Можно ли начать поездку при действующих кордонах; free — домой прежним путём без контроля.
+bool MobilitySim::begin_cordon(Lane &lane, uint32_t id, bool &free) {
+	const Cordons &cordons = *pop_.cordons;
+	const uint8_t current = cordons.current();
+	regime_[id] = current;
+	if (current == 0) {
+		return true;
+	}
+	bool denied = false, no_way = false;
+	auto side = [&](uint32_t code) { return cordons.side(net_->endpoint_pos[code]); };
+	switch (kind(id)) {
+		case TripKind::outbound: {
+			const TripPlan &p = cordons.plan(current, pop_.plan_index[id]);
+			denied = p.mode == TripMode::none;
+			no_way = denied && !Cordons::no_pass(p);
+			break;
+		}
+		case TripKind::back: {
+			const TripPlan &p = cordons.plan(current, pop_.plan_index[id] + 1);
+			free = p.mode == TripMode::none;
+			lane.violations.state += Cordons::no_pass(p);  // путь назад считается каждому, кого кордон застал не дома
+			break;
+		}
+		case TripKind::clinic:
+			denied = no_way = errand(id).there.mode == TripMode::none;
+			break;
+		case TripKind::clinic_back:
+			free = errands_[errand_index(id)].free;
+			break;
+		case TripKind::visit:
+			denied = side(pop_.home[id]) != side(ref_[id]);
+			break;
+		default:
+			free = visit_back(id) == nullptr && side(ref_[id]) != side(pop_.home[id]);
+			break;
+	}
+	if (denied) {
+		++lane.stats.denied;
+		lane.stats.denied_work += kind(id) == TripKind::outbound;
+		record(lane, id, LogEvent::denied, no_way ? 1 : 0);
+		settle(lane, id, lane.now + 1);
+		return false;
+	}
+	if (free) {
+		regime_[id] = 0;
+	}
+	return true;
+}
+
+// События постов этого окна — группе постов.
+void MobilitySim::forward_posts(Lane &lane) {
+	for (uint32_t g = 0; g < posts_.size(); ++g) {
+		PostQueue &q = posts_[g];
+		StopEvent e;
+		e.arg = g;
+		if (q.wake < window_end_) {
+			e.key = event_key(q.wake, kPostEntityBase + g);
+			e.type = StopEvent::post;
+			forward(lane, post_cluster_, e);
+		}
+		e.type = StopEvent::patience;
+		for (; q.limit_head < q.limits.size() && q.limits[q.limit_head].first < window_end_; ++q.limit_head) {
+			e.key = event_key(q.limits[q.limit_head].first, q.limits[q.limit_head].second);
+			forward(lane, post_cluster_, e);
+		}
+		if (q.limit_head == q.limits.size() || q.limit_head >= 4096) {
+			q.limits.erase(q.limits.begin(), q.limits.begin() + std::ptrdiff_t(q.limit_head));
+			q.limit_head = 0;
+		}
+	}
+}
+
+void MobilitySim::reach_post(Lane &lane, uint32_t id) {
+	const uint32_t g = cordon_trip(id)->post[stage(id)];
+	const bool medical = kind(id) == TripKind::clinic || kind(id) == TripKind::clinic_back;
+	if (!pop_.cordons->posts()[g].standing) {  // зону сняли, пока житель ехал
+		pass_post(lane, id, g, nullptr);
+		return;
+	}
+	PostQueue &q = posts_[g];
+	const PostEntry entry{ uint8_t(medical ? 0 : 1), lane.now, id };
+	q.waiting.insert(std::upper_bound(q.waiting.begin(), q.waiting.end(), entry), entry);
+	lane.stats.max_post_queue = std::max<uint64_t>(lane.stats.max_post_queue, q.waiting.size() + (q.busy ? 1 : 0));
+	release_path(lane, id);
+	set_loc(lane, id, Whereabouts::post);
+	record(lane, id, LogEvent::post_queue, g);
+	if (kind(id) == TripKind::outbound || kind(id) == TripKind::clinic) {  // домой ждут, пока не пройдут
+		const uint32_t limit = lane.now + pop_.cordons->rules().patience_s;
+		schedule_resident(lane, id, limit);
+		q.limits.push_back({ limit, id });
+	}
+	if (q.wake == kNoEvent) {
+		q.wake = lane.now;
+		StopEvent e;
+		e.key = event_key(lane.now, kPostEntityBase + g);
+		e.arg = g;
+		e.type = StopEvent::post;
+		lane.late.push_back(e);
+		std::push_heap(lane.late.begin(), lane.late.end(), std::greater<StopEvent>());
+	}
+}
+
+// Проверенный проходит, затем пост берёт первого из очереди.
+void MobilitySim::post_event(Lane &lane, uint32_t g) {
+	PostQueue &q = posts_[g];
+	q.wake = kNoEvent;
+	if (q.busy) {
+		q.busy = false;
+		const PostEntry passed = q.serving;
+		pass_post(lane, passed.id, g, &passed);
+		if (next_[passed.id] != lane.now) {
+			dispatch(lane, passed.id);
+		}
+	}
+	if (q.waiting.empty()) {
+		return;
+	}
+	q.serving = q.waiting.front();
+	q.waiting.erase(q.waiting.begin());
+	q.busy = true;
+	next_[q.serving.id] = kNoEvent;
+	q.wake = lane.now + pop_.cordons->rules().service_s;
+	if (q.wake < window_end_) {
+		StopEvent e;
+		e.key = event_key(q.wake, kPostEntityBase + g);
+		e.arg = g;
+		e.type = StopEvent::post;
+		lane.late.push_back(e);
+		std::push_heap(lane.late.begin(), lane.late.end(), std::greater<StopEvent>());
+	}
+}
+
+void MobilitySim::pass_post(Lane &lane, uint32_t id, uint32_t g, const PostEntry *entry) {
+	release_path(lane, id);
+	next_[id] = kNoEvent;
+	if (entry != nullptr) {
+		const uint32_t waited = lane.now - entry->since;
+		moved_[id] += waited;
+		lane.stats.post_wait_s += waited;
+		PostQueue &q = posts_[g];
+		if (q.day != lane.now / kDay) {
+			q.day = lane.now / kDay;
+			q.today = PostStatus();
+		}
+		++q.today.passed;
+		q.today.max_wait_s = std::max(q.today.max_wait_s, waited);
+	}
+	++lane.stats.post_passed;
+	record(lane, id, LogEvent::post_pass, g);
+	kind_[id] = uint8_t((kind_[id] & ~kRerouted) + kStage);
+	next_leg(lane, id);
+}
+
+void MobilitySim::next_leg(Lane &lane, uint32_t id) {
+	TripPlan plan;
+	TripRequest request;
+	plan_for(id, plan, request);
+	if (plan.mode == TripMode::transit && !acquire_path(lane, id, plan, request)) {
+		if (path_[id] != kPathFailed) {
+			return;
+		}
+		path_[id] = kRouteNone;  // не должно случаться: пешком за то же время
+		++lane.violations.path;
+		plan.mode = TripMode::walk;
+	}
+	begin_leg(lane, id, plan);
+}
+
+// Терпение кончилось: домой тем же путём; через уже пройденный пост — без очереди.
+void MobilitySim::post_limit(Lane &lane, uint32_t id) {
+	const uint32_t g = cordon_trip(id)->post[stage(id)];
+	PostQueue &q = posts_[g];
+	const auto it = std::find_if(q.waiting.begin(), q.waiting.end(), [id](const PostEntry &e) { return e.id == id; });
+	moved_[id] += lane.now - it->since;
+	q.waiting.erase(it);
+	++lane.stats.post_cancelled;
+	record(lane, id, LogEvent::post_cancel, g);
+	ref_[id] = kAtPost | g;
+	set_loc(lane, id, Whereabouts::back);
+	after(lane, id, lane.now - moved_[id]);
+}
+
+PostStatus MobilitySim::post_status(uint32_t g) const {
+	PostStatus out;
+	if (g < posts_.size()) {
+		const PostQueue &q = posts_[g];
+		if (now_ > 0 && q.day == (now_ - 1) / kDay) {
+			out = q.today;
+		}
+		out.waiting = uint32_t(q.waiting.size()) + (q.busy ? 1 : 0);
+	}
+	return out;
+}
+
+std::vector<RouteWorkspace *> MobilitySim::lane_workspaces() {
+	std::vector<RouteWorkspace *> out;
+	for (const std::unique_ptr<Lane> &lane : lanes_) {
+		out.push_back(&lane->workspace(*net_));
+	}
+	return out;
+}
+
+// Зоны или посты меняются раньше остальных событий секунды и в одном потоке. Начатые поездки идут по прежним
+// правилам, стоящие получают новые пути и время выезда.
+Status MobilitySim::run_cordon_change() {
+	if (!zones_changed_) {
+		return Status::success();
+	}
+	zones_changed_ = false;
+	if (pop_.cordons == nullptr) {
+		return Status::error(StatusCode::invalid_state, "движение: кордонов в партии нет");
+	}
+	Cordons &cordons = *pop_.cordons;
+	posts_.resize(cordons.posts().size());
+	Status st = build_clusters();
+	if (!st.ok()) {
+		return st;
+	}
+	Lane &lane = *lanes_[0];
+	// Очередь снятой зоны проходит сразу.
+	for (uint32_t g = 0; g < posts_.size(); ++g) {
+		PostQueue &q = posts_[g];
+		if (cordons.posts()[g].standing) {
+			continue;
+		}
+		std::vector<PostEntry> all;
+		if (q.busy) {
+			all.push_back(q.serving);
+		}
+		all.insert(all.end(), q.waiting.begin(), q.waiting.end());
+		q.busy = false;
+		q.wake = kNoEvent;
+		q.waiting.clear();
+		q.limits.clear();
+		q.limit_head = 0;
+		for (const PostEntry &e : all) {
+			lane.start_event(event_key(now_, e.id), 0, true);
+			pass_post(lane, e.id, g, &e);
+			if (next_[e.id] != kNoEvent && next_[e.id] != now_) {
+				residents_due_->push(0, next_[e.id], e.id);
+			}
+		}
+	}
+	const uint8_t before = cordons.current();
+	std::vector<std::array<uint8_t, 256>> seen(pool_->size());
+	pool_->run(pop_.persons, 65536, [&](size_t a, size_t b, unsigned w) {
+		for (size_t id = a; id < b; ++id) {
+			if (regime_[id] != 0 && moving(uint32_t(id))) {
+				seen[w][regime_[id]] = 1;
+			}
+		}
+	});
+	std::vector<uint8_t> used(256, 0);
+	for (const auto &part : seen) {
+		for (size_t r = 0; r < used.size(); ++r) {
+			used[r] |= part[r];
+		}
+	}
+	const std::vector<RouteWorkspace *> workspaces = lane_workspaces();
+	st = cordons.change(zones_, loc_.data(), used, { pool_.get(), &workspaces });
+	if (st.ok()) {
+		trees_.erase(std::remove_if(trees_.begin(), trees_.end(), [](const KeptTree &t) { return (t.key >> 40) != 0; }), trees_.end());
+		st = plan_errands();
+	}
+	if (st.ok()) {
+		st = plan_visit_backs();
+	}
+	if (st.ok()) {
+		settle_affected(before);
+	}
+	return st;
+}
+
+// Новое время выезда стоящим, чей план изменился.
+void MobilitySim::settle_affected(uint8_t before) {
+	const Cordons &cordons = *pop_.cordons;
+	const uint8_t after = cordons.current();
+	std::vector<std::vector<uint32_t>> found(pool_->size());
+	pool_->run(pop_.persons, 4096, [&](size_t a, size_t b, unsigned w) {
+		for (size_t i = a; i < b; ++i) {
+			const uint32_t id = uint32_t(i), k = pop_.plan_index[id];
+			const TripKind kind = this->kind(id);
+			if (k == kRouteNone || moving(id) || loc_[id] == uint8_t(Whereabouts::hospital) ||
+					(kind != TripKind::outbound && kind != TripKind::back)) {
+				continue;
+			}
+			if (cordons.changed(before, k) || cordons.changed(before, k + 1) || cordons.changed(after, k) || cordons.changed(after, k + 1)) {
+				found[w].push_back(id);
+			}
+		}
+	});
+	std::vector<uint32_t> ids;
+	for (const std::vector<uint32_t> &part : found) {
+		ids.insert(ids.end(), part.begin(), part.end());
+	}
+	std::sort(ids.begin(), ids.end());
+	Lane &lane = *lanes_[0];
+	initializing_ = true;  // выезды этой секунды — событиями
+	for (uint32_t id : ids) {
+		lane.start_event(event_key(now_, id), 0, true);
+		if (next_[id] != kNoEvent) {
+			replaced_[next_[id] / kSecondsPerMinute].push_back(id);
+			next_[id] = kNoEvent;
+		}
+		settle(lane, id, now_);
+		if (next_[id] != kNoEvent) {
+			residents_due_->push(0, next_[id], id);
+		}
+	}
+	initializing_ = false;
+}
+
+// Пути разовых поездок, которые ещё не начались, — по действующим правилам; обратный без пути — прежний.
+Status MobilitySim::plan_errands() {
+	std::vector<TripRequest> requests;
+	std::vector<std::pair<ActiveErrand *, bool>> of;
+	for (ActiveErrand &a : errands_) {
+		const uint32_t id = a.errand.id;
+		if (a.done || (kind(id) == TripKind::clinic_back && moving(id))) {
+			continue;
+		}
+		if (kind(id) == TripKind::clinic && !moving(id)) {
+			requests.push_back({ pop_.home[id], a.errand.building, pop_.car[id], a.errand.there.period });
+			of.push_back({ &a, false });
+		}
+		requests.push_back({ a.errand.building, pop_.home[id], pop_.car[id], a.errand.back.period });
+		of.push_back({ &a, true });
+	}
+	std::vector<TripPlan> plans(requests.size());
+	Status st = plan_trips(requests, plans.data());
+	std::vector<TripRequest> cut;
+	std::vector<ActiveErrand *> cut_of;
+	for (size_t i = 0; st.ok() && i < requests.size(); ++i) {
+		ActiveErrand &a = *of[i].first;
+		(of[i].second ? a.errand.back : a.errand.there) = plans[i];
+		if (of[i].second) {
+			a.free = plans[i].mode == TripMode::none;
+			if (a.free) {
+				cut.push_back(requests[i]);
+				cut_of.push_back(&a);
+			}
+		}
+	}
+	if (st.ok() && !cut.empty()) {
+		std::vector<TripPlan> usual(cut.size());
+		st = plan_usual(cut, usual.data());
+		for (size_t i = 0; i < cut.size(); ++i) {
+			cut_of[i]->errand.back = usual[i];
+		}
+	}
+	return st;
+}
+
+// Обратный путь через посты тем, кого кордон застал на посещении по другую сторону границы.
+Status MobilitySim::plan_visit_backs() {
+	const Cordons &cordons = *pop_.cordons;
+	std::vector<VisitBack> kept;
+	for (const VisitBack &v : visit_backs_) {
+		if (kind(v.id) == TripKind::visit_back && moving(v.id)) {
+			kept.push_back(v);
+		}
+	}
+	std::vector<std::vector<uint32_t>> found(pool_->size());
+	if (cordons.current() != 0) {
+		pool_->run(pop_.persons, 4096, [&](size_t a, size_t b, unsigned w) {
+			for (size_t i = a; i < b; ++i) {
+				const uint32_t id = uint32_t(i);
+				const bool there = kind(id) == TripKind::visit && moving(id);
+				const bool stays = kind(id) == TripKind::visit_back && loc_[id] == uint8_t(Whereabouts::visit);
+				if ((there || stays) && cordons.side(net_->endpoint_pos[pop_.home[id]]) != cordons.side(net_->endpoint_pos[ref_[id]])) {
+					found[w].push_back(id);
+				}
+			}
+		});
+	}
+	std::vector<VisitBack> made;
+	for (const std::vector<uint32_t> &part : found) {
+		for (uint32_t id : part) {
+			made.push_back({ id, ref_[id], TripPlan() });
+		}
+	}
+	std::sort(made.begin(), made.end(), [](const VisitBack &a, const VisitBack &b) { return a.id < b.id; });
+	std::vector<TripRequest> requests;
+	for (const VisitBack &v : made) {
+		requests.push_back({ v.building, pop_.home[v.id], pop_.car[v.id], uint8_t(route_period_at(*net_, now_)) });
+	}
+	std::vector<TripPlan> plans(made.size());
+	const Status st = plan_trips(requests, plans.data());
+	for (size_t i = 0; i < made.size(); ++i) {
+		made[i].plan = plans[i];
+		if (plans[i].mode != TripMode::none) {
+			kept.push_back(made[i]);
+		}
+	}
+	std::sort(kept.begin(), kept.end(), [](const VisitBack &a, const VisitBack &b) { return a.id < b.id; });
+	visit_backs_.swap(kept);
+	return st;
 }
 
 // ---------- Новый путь после предела ожидания (#44) ----------
@@ -1538,7 +2139,7 @@ uint32_t MobilitySim::destination_endpoint(uint32_t id) const {
 void MobilitySim::wait_limit(Lane &lane, uint32_t id) {
 	const uint32_t k = ref_[id];
 	Reroute r;
-	const bool first = !(kind_[id] & kRerouted);
+	const bool first = !(kind_[id] & kRerouteUsed);
 	if (first && !take_reroute(lane, id, k, r)) {
 		StopEvent e;
 		e.key = event_key(lane.now, id);
@@ -1560,7 +2161,7 @@ void MobilitySim::wait_limit(Lane &lane, uint32_t id) {
 	// ref_ остаётся позицией очереди: от этой остановки идёт новый путь или возвращение (положение в снимке).
 	if (first && r.plan.mode != TripMode::none) {
 		release_path(lane, id);
-		kind_[id] |= kRerouted;
+		kind_[id] |= kRerouted | kRerouteUsed;
 		++lane.stats.rerouted;
 		if (r.plan.mode == TripMode::transit) {
 			path_[id] = r.slot;
@@ -1570,7 +2171,7 @@ void MobilitySim::wait_limit(Lane &lane, uint32_t id) {
 		} else {
 			++lane.stats.rerouted_walk;
 			record(lane, id, LogEvent::reroute, uint32_t(r.plan.mode), 0, 0);
-			walk(lane, id, r.plan.time_s, kToDest);
+			walk(lane, id, r.plan.time_s, last_leg(id));
 		}
 		return;
 	}
@@ -1604,7 +2205,7 @@ bool MobilitySim::take_reroute(Lane &lane, uint32_t id, uint32_t pos, Reroute &o
 	found.reroute.id = id;
 	found.reroute.pos = pos;
 	found.reroute.time = lane.now;
-	planner_->reroute(lane.workspace(net), net.pos_stop[pos], net.pos_route[pos], uint8_t(route_period_at(net, lane.now)),
+	planner_of(id).reroute(lane.workspace(net), net.pos_stop[pos], net.pos_route[pos], uint8_t(route_period_at(net, lane.now)),
 			&to, 1, &found.reroute.plan, &found.path);
 	++lane.stats.reroute_trees;
 	lane.reroutes.push_back(std::move(found));
@@ -1617,7 +2218,7 @@ void MobilitySim::insert_reroute(Reroute &r, const TransitPath &path) {
 		return;
 	}
 	PathKey key;
-	key.tree = TransitTree::reroute;
+	key.tree = r.plan.tree;
 	key.origin = reroute_origin(net_->pos_stop[r.pos], net_->pos_route[r.pos]);
 	key.end_stop = r.plan.end_stop;
 	key.period = r.plan.period;
@@ -1651,15 +2252,15 @@ void MobilitySim::prepare_reroutes(uint32_t begin, uint32_t end) {
 	} timer{ stats_.reroute_s, t0 };
 	const RouteNetwork &net = *net_;
 	struct Job {
-		uint32_t pos, period, id, time, to;
+		uint32_t tag, pos, period, id, time, to;
 	};
 	std::vector<Job> jobs;
 	for (uint32_t k = 0; k < waiting_.size(); ++k) {
 		const StopQueue &q = waiting_[k];  // пределы не убывают
 		for (size_t i = q.head; i < q.items.size() && q.items[i].limit < end; ++i) {
 			const uint32_t id = q.items[i].id;
-			if (!(kind_[id] & kRerouted)) {
-				jobs.push_back(Job{ k, route_period_at(net, q.items[i].limit), id, q.items[i].limit, destination_endpoint(id) });
+			if (!(kind_[id] & kRerouteUsed)) {
+				jobs.push_back(Job{ planner_of(id).tag(), k, route_period_at(net, q.items[i].limit), id, q.items[i].limit, destination_endpoint(id) });
 			}
 		}
 	}
@@ -1667,11 +2268,11 @@ void MobilitySim::prepare_reroutes(uint32_t begin, uint32_t end) {
 		return;
 	}
 	std::sort(jobs.begin(), jobs.end(), [](const Job &a, const Job &b) {
-		return a.pos != b.pos ? a.pos < b.pos : a.period != b.period ? a.period < b.period : a.id < b.id;
+		return std::tie(a.tag, a.pos, a.period, a.id) < std::tie(b.tag, b.pos, b.period, b.id);
 	});
 	std::vector<size_t> first;
 	for (size_t i = 0; i < jobs.size(); ++i) {
-		if (i == 0 || jobs[i].pos != jobs[i - 1].pos || jobs[i].period != jobs[i - 1].period) {
+		if (i == 0 || jobs[i].tag != jobs[i - 1].tag || jobs[i].pos != jobs[i - 1].pos || jobs[i].period != jobs[i - 1].period) {
 			first.push_back(i);
 		}
 	}
@@ -1685,14 +2286,14 @@ void MobilitySim::prepare_reroutes(uint32_t begin, uint32_t end) {
 	}
 	std::vector<uint64_t> keys(groups);
 	for (size_t g = 0; g < groups; ++g) {
-		keys[g] = uint64_t(jobs[first[g]].pos) << 8 | jobs[first[g]].period;
+		keys[g] = uint64_t(jobs[first[g]].tag) << 40 | uint64_t(jobs[first[g]].pos) << 8 | jobs[first[g]].period;
 	}
 	const std::vector<const StopTree *> trees = reroute_trees(keys);
 	pool_->run(groups, 1, [&](size_t g0, size_t g1, unsigned w) {
 		for (size_t g = g0; g < g1; ++g) {
 			const size_t a = first[g];
 			const Job &j = jobs[a];
-			planner_->reroute(lanes_[w]->workspace(net), *trees[g], net.pos_stop[j.pos], uint8_t(j.period), to.data() + a,
+			tagged_planner(j.tag).reroute(lanes_[w]->workspace(net), *trees[g], net.pos_stop[j.pos], uint8_t(j.period), to.data() + a,
 					first[g + 1] - a, plans.data() + a, paths.data() + a);
 		}
 	});
@@ -1710,7 +2311,7 @@ void MobilitySim::prepare_reroutes(uint32_t begin, uint32_t end) {
 	std::sort(ready_.begin(), ready_.end(), [](const Reroute &a, const Reroute &b) { return a.id < b.id; });
 }
 
-// Деревья для ключей (позиция << 8 | период, по возрастанию): сохранённые с прошлых окон и построенные
+// Деревья для ключей (метка сети << 40 | позиция << 8 | период, по возрастанию): сохранённые с прошлых окон и построенные
 // сейчас в нескольких потоках. Сверх предела памяти уходят деревья, которые дольше всех не нужны, но не
 // нужные сейчас.
 std::vector<const StopTree *> MobilitySim::reroute_trees(const std::vector<uint64_t> &keys) {
@@ -1777,8 +2378,8 @@ std::vector<const StopTree *> MobilitySim::reroute_trees(const std::vector<uint6
 	}
 	pool_->run(build.size(), 1, [&](size_t a, size_t b, unsigned w) {
 		for (size_t m = a; m < b; ++m) {
-			const uint32_t pos = uint32_t(keys[missing[m]] >> 8);
-			planner_->reroute_tree(lanes_[w]->workspace(net), net.pos_stop[pos], net.pos_route[pos], uint8_t(keys[missing[m]]),
+			const uint32_t pos = uint32_t(keys[missing[m]] >> 8);  // без метки сети
+			tagged_planner(uint32_t(keys[missing[m]] >> 40)).reroute_tree(lanes_[w]->workspace(net), net.pos_stop[pos], net.pos_route[pos], uint8_t(keys[missing[m]]),
 					*build[m]);
 		}
 	});
@@ -1911,7 +2512,7 @@ void MobilitySim::run_event(Lane &lane, const StopEvent &event) {
 		run.paused = kRouteNone;
 		lane.order_seq = run.paused_seq;
 		next_[id] = kNoEvent;
-		begin_trip(lane, id);
+		resume(lane, id);
 		if (paused(id)) {
 			return;
 		}
@@ -1963,8 +2564,7 @@ void MobilitySim::run_event(Lane &lane, const StopEvent &event) {
 			walk_after = cache_->rides(path_[id])[ix].walk_after_s;
 		} else if (kind_[id] & kRerouted) {
 			// Отход нового пути — от остановки выхода к цели (в плане его нет).
-			walk_after = route_walk_s(net.params, route_distance(net.stop_pos[net.pos_stop[k]],
-					net.endpoint_pos[destination_endpoint(id)]));
+			walk_after = walk_time(id, net.stop_pos[net.pos_stop[k]], point(destination_endpoint(id)));
 		} else {
 			TripPlan plan;
 			TripRequest request;
@@ -1972,7 +2572,7 @@ void MobilitySim::run_event(Lane &lane, const StopEvent &event) {
 			walk_after = plan.egress_s;
 		}
 		ride_ix_[id] = uint8_t(ix + 1);
-		walk(lane, id, walk_after, ix + 1 < rides ? kToStop : kToDest);
+		walk(lane, id, walk_after, ix + 1 < rides ? kToStop : last_leg(id));
 		if (paused(id)) {
 			run.onboard.insert(run.onboard.end(), leaving.begin() + std::ptrdiff_t(i + 1), leaving.end());
 			return;
@@ -2181,6 +2781,10 @@ Location MobilitySim::location(uint32_t id) const {
 			out.b = net_->pos_index[ref_[id]];
 			out.c = next_[id];
 			break;
+		case Whereabouts::post:
+			out.a = cordon_trip(id)->post[stage(id)];
+			out.c = next_[id];
+			break;
 		case Whereabouts::ride: {
 			const Run &run = runs_[ref_[id]];
 			out.a = run.day;
@@ -2208,6 +2812,10 @@ uint32_t MobilitySim::trip_endpoint(uint32_t id, bool origin) const {
 			return origin ? pop_.place[id] : pop_.home[id];
 		case TripKind::visit:
 			return origin ? pop_.home[id] : ref_[id];  // посещения пешком: ref_ — здание
+		case TripKind::visit_back: {
+			const VisitBack *cut = visit_back(id);
+			return !origin ? pop_.home[id] : cut != nullptr ? cut->building : ref_[id];
+		}
 		case TripKind::clinic:
 			return origin ? pop_.home[id] : errand(id).building;
 		case TripKind::clinic_back:
@@ -2241,20 +2849,39 @@ Anchor MobilitySim::anchor(uint32_t id) const {
 			out.index = net_->pos_stop[net_->route_first[run.route] + run.pos];
 			break;
 		}
+		case Whereabouts::post:
+			out.index = pop_.cordons->post_code(cordon_trip(id)->post[stage(id)], false);
+			break;
 		case Whereabouts::walk:
 			if (leg_[id] == kToStop && ride_ix_[id] > 0 && path_[id] != kRouteNone && ride_ix_[id] < cache_->ride_count(path_[id])) {
 				const TransitRide ride = cache_->rides(path_[id])[ride_ix_[id]];
 				out.stop = true;
 				out.index = net_->pos_stop[net_->route_first[ride.route] + ride.board];
 			} else {
-				out.index = trip_endpoint(id, !(leg_[id] == kToDest && path_[id] != kRouteNone));
+				TripPlan plan;
+				TripRequest request;
+				plan_for(id, plan, request);
+				out.index = leg_[id] != kToStop && path_[id] != kRouteNone ? request.to : request.from;
 			}
 			break;
-		default:  // машина и возвращение после отмены
+		case Whereabouts::car: {
+			TripPlan plan;
+			TripRequest request;
+			plan_for(id, plan, request);
+			out.index = request.from;
+			break;
+		}
+		default:  // возвращение после отмены
 			out.index = trip_endpoint(id, true);
 			break;
 	}
 	return out;
+}
+
+// Откуда возвращается после отмены: остановка очереди или пост.
+Anchor MobilitySim::returns_from(uint32_t id) const {
+	const uint32_t at = ref_[id];
+	return (at & kAtPost) != 0 ? Anchor{ false, pop_.cordons->post_code(at & ~kAtPost, false) } : Anchor{ true, net_->pos_stop[at] };
 }
 
 Placement MobilitySim::placement(uint32_t id) const {
@@ -2262,8 +2889,8 @@ Placement MobilitySim::placement(uint32_t id) const {
 	const RouteNetwork &net = *net_;
 	auto endpoint = [](uint32_t index) { return Anchor{ false, index }; };
 	auto stop_at = [&](uint32_t route, uint32_t index) { return Anchor{ true, net.pos_stop[net.route_first[route] + index] }; };
-	auto point = [&](const Anchor &a) -> const RoutePoint & { return a.stop ? net.stop_pos[a.index] : net.endpoint_pos[a.index]; };
-	auto walk_s = [&](const Anchor &a, const Anchor &b) { return route_walk_s(net.params, route_distance(point(a), point(b))); };
+	auto point = [&](const Anchor &a) -> const RoutePoint & { return a.stop ? net.stop_pos[a.index] : this->point(a.index); };
+	auto walk_s = [&](const Anchor &a, const Anchor &b) { return walk_time(id, point(a), point(b)); };
 	// Доля участка [end − duration, end] на now_.
 	auto along = [&](uint32_t end, uint32_t duration) {
 		if (duration == 0 || end <= now_) {
@@ -2302,11 +2929,11 @@ Placement MobilitySim::placement(uint32_t id) const {
 					out.from = endpoint(request.from);
 					duration = plan.access_s;
 				}
-			} else if (leg_[id] == kToDest && rides != nullptr && ix > 0) {  // от остановки выхода к цели
+			} else if (leg_[id] != kToStop && rides != nullptr && ix > 0) {  // от остановки выхода к цели
 				out.from = stop_at(rides[ix - 1].route, rides[ix - 1].alight);
 				out.to = endpoint(request.to);
 				duration = rerouted ? walk_s(out.from, out.to) : plan.egress_s;
-			} else if (leg_[id] == kToDest && rides == nullptr) {  // вся поездка пешком
+			} else if (leg_[id] != kToStop && rides == nullptr) {  // вся поездка пешком
 				out.to = endpoint(request.to);
 				out.from = rerouted ? Anchor{ true, net.pos_stop[ref_[id]] } : endpoint(request.from);
 				duration = rerouted ? walk_s(out.from, out.to) : plan.time_s;
@@ -2330,7 +2957,7 @@ Placement MobilitySim::placement(uint32_t id) const {
 			// Возвращение длится столько, сколько житель был в пути без ожидания: moved_ — начало поездки
 			// плюс ожидание, конец = отмена + (отмена − moved_), отсюда отмена = (конец + moved_) / 2.
 			const uint32_t end = next_[id];
-			out.from = Anchor{ true, net.pos_stop[ref_[id]] };
+			out.from = returns_from(id);
 			out.to = endpoint(trip_endpoint(id, true));
 			const uint32_t start = uint32_t((uint64_t(end) + moved_[id]) / 2);
 			out.along = along(end, end - start);
@@ -2358,10 +2985,8 @@ Status MobilitySim::trip_route(uint32_t id, RouteWorkspace &ws, TripRoute &out) 
 	if (net_ == nullptr || id >= pop_.persons) {
 		return Status::error(StatusCode::invalid_argument, "маршрут: нет жителя");
 	}
-	const RouteNetwork &net = *net_;
 	const Whereabouts w = Whereabouts(loc_[id]);
-	out.current = !(w == Whereabouts::home || w == Whereabouts::place || w == Whereabouts::outside || w == Whereabouts::visit ||
-			w == Whereabouts::hospital);
+	out.current = moving(id);
 	if (!out.current) {
 		out.depart = next_[id];
 		if (out.depart == kNoEvent) {
@@ -2370,61 +2995,111 @@ Status MobilitySim::trip_route(uint32_t id, RouteWorkspace &ws, TripRoute &out) 
 	}
 	TripPlan plan;
 	TripRequest request;
-	plan_for(id, plan, request);
+	whole_plan(id, plan, request);
 	out.kind = kind(id);
 	out.from = request.from;
 	out.to = request.to;
-	TripGeometry &g = out.geometry;
-	auto walk_leg = [&](const RoutePoint &a, const RoutePoint &b, uint32_t duration) {
-		TripLeg leg;
-		leg.kind = LegKind::walk;
-		leg.first = uint32_t(g.points.size());
-		leg.count = 2;
-		leg.duration_s = duration;
-		g.points.push_back(a);
-		g.points.push_back(b);
-		g.legs.push_back(leg);
-		g.time_s += duration;
-	};
-	auto walk_s = [&](const RoutePoint &a, const RoutePoint &b) { return route_walk_s(net.params, route_distance(a, b)); };
 	if (w == Whereabouts::back) {
-		// Как положение в снимке: от остановки ожидания к началу поездки, столько, сколько ехал без ожидания.
+		// Как положение в снимке: от остановки ожидания или поста к началу поездки, столько, сколько ехал без ожидания.
 		const uint32_t end = next_[id];
 		const uint32_t start = uint32_t((uint64_t(end) + moved_[id]) / 2);
+		const Anchor from = returns_from(id);
 		out.returning = true;
 		out.mode = TripMode::walk;
 		out.to = trip_endpoint(id, true);
-		walk_leg(net.stop_pos[net.pos_stop[ref_[id]]], net.endpoint_pos[out.to], end - start);
-		return Status::success();
-	}
-	if (out.current && (kind_[id] & kRerouted)) {
-		out.rerouted = true;
-		const RoutePoint &to = net.endpoint_pos[request.to];
-		if (path_[id] == kRouteNone) {
-			// Новый путь пешком: от остановки ожидания к цели (ref_ — позиция очереди), как и положение в
-			// снимке — и после уже проеханного рейса (ride_ix_ > 0 на пересадке).
-			out.mode = TripMode::walk;
-			const RoutePoint &a = net.stop_pos[net.pos_stop[ref_[id]]];
-			walk_leg(a, to, walk_s(a, to));
-			return Status::success();
-		}
-		// Остановка ожидания известна, пока житель идёт от неё к первой посадке нового пути (ref_ —
-		// позиция очереди); дальше путь — с начальной остановки нового пути.
-		const bool from_wait = w == Whereabouts::walk && ride_ix_[id] == 0;
-		const TransitPath path = cache_->path(path_[id]);
-		const RoutePoint &first = net.stop_pos[path.start_stop];
-		const RoutePoint &a = from_wait ? net.stop_pos[net.pos_stop[ref_[id]]] : first;
-		uint32_t egress = 0;
-		if (!path.rides.empty()) {
-			const TransitRide &last = path.rides.back();
-			egress = walk_s(net.stop_pos[net.pos_stop[net.route_first[last.route] + last.alight]], to);
-		}
-		out.mode = TripMode::transit;
-		planner_->expand_transit(a, to, path, walk_s(a, first), egress, uint8_t(route_period_at(net, now_)), g);
+		walk_leg(out.geometry, from.stop ? net_->stop_pos[from.index] : point(from.index), net_->endpoint_pos[out.to], end - start);
 		return Status::success();
 	}
 	out.mode = plan.mode;
-	return planner_->expand(ws, request, plan, *cache_, g);
+	if (plan.mode == TripMode::cordon) {
+		return cordon_route(id, ws, pop_.cordons->trip(plan_regime(id), plan), request, out);
+	}
+	return leg_route(id, ws, plan, request, out.current, out);
+}
+
+// Поездка через посты: участки подряд; у текущего — его новый путь после ожидания, если он был.
+Status MobilitySim::cordon_route(uint32_t id, RouteWorkspace &ws, const CordonTrip &trip, const TripRequest &whole, TripRoute &out) const {
+	const TripPlanner &planner = pop_.cordons->planner(plan_regime(id));
+	const RouteNetwork &net = planner.network();
+	auto parking = [&](uint32_t code) { return net.endpoint_parking[code] ? net.params.parking_s : 0; };
+	bool inside = net.side(net.endpoint_pos[whole.from]) != kRouteNone;
+	uint32_t node = net.endpoint_depart[whole.from], extra = parking(whole.from);
+	for (uint32_t i = 0; i < trip.legs; ++i) {
+		const TripRequest &request = trip.request[i];
+		uint32_t end = net.endpoint_arrive[whole.to], next = kRouteNone, half = parking(whole.to), rest = 0;
+		if (i + 1u < trip.legs) {
+			const PostSite &site = pop_.cordons->posts()[trip.post[i]].site;
+			end = inside ? site.inner : site.outer;
+			next = inside ? site.outer : site.inner;
+			half = site.edge_s / 2;
+			rest = site.edge_s - half;
+			inside = !inside;
+		}
+		const Status st = trip.leg[i].mode == TripMode::car
+				? planner.expand_car(ws, point(request.from), point(request.to), node, end, extra + half, trip.leg[i].time_s, out.geometry)
+				: leg_route(id, ws, trip.leg[i], request, out.current && stage(id) == i, out);
+		if (!st.ok()) {
+			return st;
+		}
+		node = next;
+		extra = rest;
+	}
+	return Status::success();
+}
+
+// Поездка или её участок между постами; пути добавляются к out.geometry.
+Status MobilitySim::leg_route(uint32_t id, RouteWorkspace &ws, const TripPlan &plan, const TripRequest &request, bool moving_now,
+		TripRoute &out) const {
+	const RouteNetwork &net = *net_;
+	TripGeometry g;
+	Status st = Status::success();
+	if (moving_now && (kind_[id] & kRerouted)) {
+		out.rerouted = true;
+		const bool whole = out.mode != TripMode::cordon;
+		const RoutePoint &to = point(request.to);
+		if (path_[id] == kRouteNone) {
+			// Новый путь пешком: от остановки ожидания к цели (ref_ — позиция очереди), как и положение в
+			// снимке — и после уже проеханного рейса (ride_ix_ > 0 на пересадке).
+			out.mode = whole ? TripMode::walk : out.mode;
+			const RoutePoint &a = net.stop_pos[net.pos_stop[ref_[id]]];
+			walk_leg(g, a, to, walk_time(id, a, to));
+		} else {
+			// Остановка ожидания известна, пока житель идёт от неё к первой посадке нового пути (ref_ —
+			// позиция очереди); дальше путь — с начальной остановки нового пути.
+			const bool from_wait = loc_[id] == uint8_t(Whereabouts::walk) && ride_ix_[id] == 0;
+			const TransitPath path = cache_->path(path_[id]);
+			const RoutePoint &first = net.stop_pos[path.start_stop];
+			const RoutePoint &a = from_wait ? net.stop_pos[net.pos_stop[ref_[id]]] : first;
+			uint32_t egress = 0;
+			if (!path.rides.empty()) {
+				const TransitRide &last = path.rides.back();
+				egress = walk_time(id, net.stop_pos[net.pos_stop[net.route_first[last.route] + last.alight]], to);
+			}
+			out.mode = whole ? TripMode::transit : out.mode;
+			planner_->expand_transit(a, to, path, walk_time(id, a, first), egress, uint8_t(route_period_at(net, now_)), g);
+		}
+	} else {
+		if (plan.mode == TripMode::walk) {
+			walk_leg(g, point(request.from), point(request.to), plan.time_s);
+		} else if (plan.mode == TripMode::transit) {
+			st = planner_of(plan).expand(ws, request, plan, *cache_, g);  // сеть, по которой построен путь
+		} else {
+			const uint8_t regime = plan_regime(id);
+			st = (regime == 0 ? *planner_ : pop_.cordons->planner(regime)).expand(ws, request, plan, *cache_, g);
+			if (!st.ok() && regime != 0) {  // домой по прежнему пути без контроля
+				st = planner_->expand(ws, request, plan, *cache_, g);
+			}
+		}
+	}
+	const uint32_t offset = uint32_t(out.geometry.points.size());
+	for (TripLeg &leg : g.legs) {
+		leg.first += offset;
+	}
+	out.geometry.points.insert(out.geometry.points.end(), g.points.begin(), g.points.end());
+	out.geometry.legs.insert(out.geometry.legs.end(), g.legs.begin(), g.legs.end());
+	out.geometry.car_arcs.insert(out.geometry.car_arcs.end(), g.car_arcs.begin(), g.car_arcs.end());
+	out.geometry.time_s += g.time_s;
+	return st;
 }
 
 std::vector<ActiveRun> MobilitySim::active_runs() const {
@@ -2484,7 +3159,10 @@ uint64_t MobilitySim::memory_bytes() const {
 	for (uint32_t c = 0; c < cluster_count_; ++c) {
 		bytes += sizeof(Cluster) + clusters_[c].inbox.capacity() * sizeof(StopEvent);
 	}
-	bytes += errands_.capacity() * sizeof(ActiveErrand);
+	bytes += errands_.capacity() * sizeof(ActiveErrand) + visit_backs_.capacity() * sizeof(VisitBack) + regime_.bytes();
+	for (const PostQueue &q : posts_) {
+		bytes += sizeof(q) + q.waiting.capacity() * sizeof(PostEntry) + q.limits.capacity() * sizeof(q.limits[0]);
+	}
 	for (const auto &minute : replaced_) {
 		bytes += sizeof(minute) + 4 * sizeof(void *) + minute.second.capacity() * sizeof(uint32_t);
 	}
@@ -2551,6 +3229,14 @@ uint64_t MobilitySim::state_hash() const {
 		h = mix(h, uint64_t(q.route) << 32 | q.pos);
 		for (uint32_t id : q.ids) {
 			h = mix(h, id);
+		}
+	}
+	for (uint32_t g = 0; g < posts_.size(); ++g) {
+		const PostQueue &q = posts_[g];
+		h = mix(h, uint64_t(g) << 32 | q.wake);
+		h = mix(h, q.busy ? q.serving.id : kRouteNone);
+		for (const PostEntry &e : q.waiting) {
+			h = mix(h, uint64_t(e.since) << 32 | e.id);
 		}
 	}
 	return mix(h, now_);

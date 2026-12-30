@@ -32,7 +32,7 @@ const char *state_name(int state) {
 
 const char *log_event_name(mesim::LogEvent e) {
 	static const char *const kNames[] = { "depart", "queue", "board", "alight", "arrive", "cancel", "returned", "reroute",
-		"hospital", "discharged" };
+		"hospital", "discharged", "denied", "free_way", "post_queue", "post_pass", "post_cancel" };
 	const size_t i = size_t(e);
 	return i < sizeof(kNames) / sizeof(kNames[0]) ? kNames[i] : "?";
 }

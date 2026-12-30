@@ -13,7 +13,7 @@ inline Command decree(uint32_t t, uint32_t kind, Measure m, uint8_t places = 0) 
 }
 
 inline Measure measure_of(const std::string &name) {
-	return name == "masks" ? Measure::masks : Measure::remote;
+	return name == "masks" ? Measure::masks : name == "remote" ? Measure::remote : Measure::cordon;
 }
 
 inline uint8_t places_of(const json::Value *names) {
@@ -61,11 +61,67 @@ inline std::vector<uint8_t> scene_workers(const json::Value &measures, size_t pe
 	return worker;
 }
 
-inline std::vector<Command> scene_decrees(const json::Value &measures) {
+inline CordonSettings scene_cordon(const json::Value &c) {
+	CordonSettings s;
+	s.pass = dnum(c.get("pass"));
+	s.service_s = uint32_t(inum(c.get("service_s")));
+	s.patience_h = dnum(c.get("patience_h"));
+	s.prepare_h = uint32_t(inum(c.get("prepare_h")));
+	s.post_prepare_h = dnum(c.get("post_prepare_h"));
+	s.area_min_km2 = dnum(&c.get("area_m2")->items[0]) / 1.0e6;
+	s.area_max_km2 = dnum(&c.get("area_m2")->items[1]) / 1.0e6;
+	s.max_zones = uint32_t(inum(c.get("max_zones")));
+	s.max_posts = uint32_t(inum(c.get("max_posts")));
+	s.zone = { dnum(&c.get("intro")->items[0]), dnum(&c.get("daily")->items[0]) };
+	s.post = { dnum(&c.get("intro")->items[1]), dnum(&c.get("daily")->items[1]) };
+	s.new_post = dnum(c.get("new_post"));
+	return s;
+}
+
+// Команды сцены; зоны кордонов предлагаются в sim, улицы постов — рёбра сцены движения moves.
+inline std::vector<Command> scene_decrees(const json::Value &measures, MeasuresSim *sim = nullptr, const json::Value *moves = nullptr) {
 	std::vector<Command> out;
+	auto street = [&](const json::Value &edge) {
+		const json::Value &e = moves->get("road_edges")->items[size_t(inum(&edge))];
+		return std::make_pair(uint32_t(inum(e.get("from"))), uint32_t(inum(e.get("to"))));
+	};
 	for (const json::Value &d : measures.get("decrees")->items) {
-		out.push_back(decree(uint32_t(inum(d.get("time_s"))), d.get("action")->string == "issue" ? kCommandDecree : kCommandRepeal,
-				measure_of(d.get("measure")->string), places_of(d.get("places"))));
+		const uint32_t t = uint32_t(inum(d.get("time_s")));
+		const std::string &action = d.get("action")->string;
+		const Measure m = measure_of(d.get("measure")->string);
+		if (m != Measure::cordon) {
+			out.push_back(decree(t, action == "issue" ? kCommandDecree : kCommandRepeal, m, places_of(d.get("places"))));
+			continue;
+		}
+		Command c;
+		c.time = t;
+		if (action == "issue") {
+			Polygon points;
+			std::vector<std::pair<uint32_t, uint32_t>> streets;
+			for (const json::Value &p : d.get("polygon")->items) {
+				points.push_back(RoutePoint{ dnum(&p.items[0]), dnum(&p.items[1]) });
+			}
+			for (const json::Value &e : d.get("posts")->items) {
+				streets.push_back(street(e));
+			}
+			uint32_t index = UINT32_MAX;
+			const Status st = sim->propose_cordon(points, streets, index);
+			if (!st.ok()) {
+				std::fprintf(stderr, "%s\n", st.message.c_str());
+			}
+			c.kind = kCommandCordon;
+			c.value = index;
+		} else {
+			c.target = uint32_t(inum(d.get("decree")));
+			c.kind = action == "repeal" ? kCommandCordonRepeal : action == "add_post" ? kCommandCordonPost : kCommandCordonPostOff;
+			if (action == "add_post") {
+				const auto [a, b] = street(*d.get("edge"));
+				c.value = int64_t(uint64_t(a) << 32 | b);
+			} else if (action == "remove_post") {
+				c.value = inum(d.get("post"));
+			}
+		}
+		out.push_back(c);
 	}
 	return out;
 }

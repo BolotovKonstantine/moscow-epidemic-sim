@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "mesim/geometry.h"
 #include "mesim/status.h"
 
 // Сеть для маршрутов жителей (#42): внутренний граф машины, концы поездок (здания и внешние входы),
@@ -21,14 +22,6 @@ class CityData;
 
 constexpr uint32_t kRouteNone = 0xFFFFFFFFu;
 
-// Точка плоскости в метрах (у пакета — сантиметры таблиц / 100).
-struct RoutePoint {
-	double x = 0.0;
-	double y = 0.0;
-};
-
-double route_distance(const RoutePoint &a, const RoutePoint &b);
-
 // Параметры путей: game_setting и estimated из docs/mobility.md (значения пакета — таблицы
 // `mobility` и `mobility_estimates`).
 struct RouteParams {
@@ -43,6 +36,7 @@ struct RouteParams {
 	uint32_t board_penalty_s = 180;
 	uint32_t walk_only_max_s = 2400;
 	uint32_t walk_fallback_max_s = 4800;
+	double attach_radius_m = 1000.0;   // узел основной компоненты у здания; нужен привязке у границы кордона
 };
 
 // Предел пешей поездки, если иначе пути нет (docs/mobility.md: 80 минут). В таблицах пакета его
@@ -94,6 +88,7 @@ struct RouteNetwork {
 	std::vector<uint32_t> car_to;
 	std::vector<uint32_t> car_ds;
 	std::vector<uint32_t> car_source;
+	std::vector<uint8_t> node_use;  // биты: 1 — узел основной компоненты, 2 — внутри региона (привязка у кордона)
 
 	// Концы поездок: сначала здания [0, buildings), затем внешние входы. Узел отправления и прибытия —
 	// привязка к графу машины или kRouteNone (тогда пути на машине нет). parking — парковка у двери.
@@ -129,6 +124,18 @@ struct RouteNetwork {
 	PointGrid alight_grid;
 	bool finalized = false;
 
+	// Кордон (#144): зоны, вокруг которых идут пешком; пусто — все пути по прямой. Такую сеть делает
+	// CordonNetwork из обычной: остановки зон закрыты, дуги и пересадки через границу убраны.
+	std::vector<WalkZone> zones;
+	uint32_t side(const RoutePoint &p) const {  // номер зоны точки или kRouteNone
+		for (uint32_t z = 0; z < zones.size(); ++z) {
+			if (zones[z].contains(p)) {
+				return z;
+			}
+		}
+		return kRouteNone;
+	}
+
 	uint32_t node_count() const { return uint32_t(node_pos.size()); }
 	uint32_t stop_count() const { return uint32_t(stop_pos.size()); }
 	uint32_t route_count() const { return route_first.empty() ? 0 : uint32_t(route_first.size() - 1); }
@@ -163,6 +170,14 @@ uint32_t route_period_at(const RouteNetwork &net, uint64_t t);
 uint32_t route_round_s(double x);
 // Пешком по прямой: round(d × walk_detour / walk_speed).
 uint32_t route_walk_s(const RouteParams &params, double distance_m);
+// Длина пешего пути: по прямой или в обход зон кордона; через границу — бесконечность.
+double route_walk_m(const RouteNetwork &net, const RoutePoint &a, const RoutePoint &b);
+// Время этого пути; пути нет — UINT32_MAX.
+uint32_t route_walk_time(const RouteNetwork &net, const RoutePoint &a, const RoutePoint &b);
+// Отрезок пересекает зону.
+bool route_crosses(const RouteNetwork &net, const RoutePoint &a, const RoutePoint &b);
+// Годится ли дерево центра ячейки точке: они по одну сторону границ, и зоны между ними нет.
+bool route_cell_usable(const RouteNetwork &net, const RoutePoint &center, const RoutePoint &origin);
 // Пешая пересадка: round(d × walk_detour / walk_speed + надбавка), не меньше 1 с.
 uint32_t route_transfer_s(const RouteParams &params, double distance_m);
 

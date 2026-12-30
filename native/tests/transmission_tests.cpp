@@ -547,6 +547,57 @@ MedicineSettings scene_medicine(const json::Value &m) {
 	return s;
 }
 
+// Отказы, посты и очереди по жителям. Номер поста в эталоне — по зонам в порядке вступления, в ядре — по появлению.
+void check_cordon_log(const MobilitySim &mobility, const MeasuresSim &measures, const json::Value &expected) {
+	std::vector<const CordonDecree *> zones;
+	for (const CordonDecree &c : measures.cordons()) {
+		for (const DecreeRecord &r : measures.log()) {
+			if (r.event == DecreeEvent::in_force && r.measure == Measure::cordon && r.index == c.index) {
+				zones.push_back(&c);
+			}
+		}
+	}
+	std::stable_sort(zones.begin(), zones.end(), [](const CordonDecree *a, const CordonDecree *b) { return a->from < b->from; });
+	std::map<uint32_t, int64_t> number;
+	int64_t next = 0;
+	for (const CordonDecree *c : zones) {
+		for (const CordonPostDecree &p : c->posts) {
+			number[p.number] = next++;
+		}
+	}
+	using Row = std::tuple<uint32_t, uint32_t, std::string, std::string>;
+	std::vector<Row> got, want;
+	for (const LogRecord &r : mobility.log()) {
+		switch (r.event) {
+			case LogEvent::denied: got.emplace_back(r.time, r.id, "denied", r.a == 0 ? "pass" : "path"); break;
+			case LogEvent::free_way: got.emplace_back(r.time, r.id, "free", ""); break;
+			case LogEvent::post_queue: got.emplace_back(r.time, r.id, "post_queue", std::to_string(number[r.a])); break;
+			case LogEvent::post_pass: got.emplace_back(r.time, r.id, "post_pass", std::to_string(number[r.a])); break;
+			case LogEvent::post_cancel: got.emplace_back(r.time, r.id, "post_cancel", std::to_string(number[r.a])); break;
+			default: break;
+		}
+	}
+	for (const json::Value &x : expected.items) {
+		const std::vector<json::Value> &w = x.items;
+		want.emplace_back(uint32_t(inum(&w[0])), uint32_t(inum(&w[1])), w[2].string,
+				w.size() < 4 ? "" : w[3].is_string() ? w[3].string : std::to_string(inum(&w[3])));
+	}
+	std::sort(got.begin(), got.end());
+	std::sort(want.begin(), want.end());
+	CHECK(got.size() == want.size());
+	for (size_t i = 0; i < std::min(got.size(), want.size()); ++i) {
+		CHECK(got[i] == want[i]);
+		if (got[i] != want[i]) {
+			const auto show = [](const char *who, const Row &x) {
+				std::fprintf(stderr, "%s: %u житель %u %s %s\n", who, std::get<0>(x), std::get<1>(x), std::get<2>(x).c_str(), std::get<3>(x).c_str());
+			};
+			show("ядро", got[i]);
+			show("эталон", want[i]);
+			break;
+		}
+	}
+}
+
 void test_scene(const std::string &dir, const std::string &name, unsigned threads, uint32_t step, uint32_t chunk) {
 	json::Value data, expected;
 	scene_test::Scene scene;
@@ -612,13 +663,24 @@ void test_scene(const std::string &dir, const std::string &name, unsigned thread
 	options.resident_chunk = options.cluster_chunk = chunk;
 	options.presence = PresenceGroups{ household.data(), household_first.data(), uint32_t(household_first.size()) - 1,
 		collective.data(), collective_first.data(), members.data(), uint32_t(collective_first.size()) - 1 };
+	const json::Value *decrees = data.get("measures");
+	const json::Value *cordon = decrees != nullptr ? decrees->get("cordon") : nullptr;
+	Cordons cordons;
+	MeasuresSim measures;
+	if (cordon != nullptr) {
+		Cordons::Rules rules;
+		rules.service_s = uint32_t(inum(cordon->get("service_s")));
+		rules.patience_s = uint32_t(dnum(cordon->get("patience_h")) * 3600.0);
+		CHECK(cordons.init(planner, cache, pop, rules, measures.pass_bits()).ok());
+		pop.cordons = &cordons;
+		options.log_all = true;
+	}
 	MobilitySim mobility;
 	CHECK(mobility.init(planner, cache, scene.fleet, scene.seed, pop, schedule, options).ok());
 	DiseaseParams params;
 	TransmissionOptions transmission_options;
 	transmission_options.sweep_s = uint32_t(inum(data.get("sweep_s")));
 	transmission_options.log_all = true;
-	const json::Value *decrees = data.get("measures");
 	const MeasureSettings measure_settings = decrees != nullptr ? scene_test::scene_measures(*decrees) : MeasureSettings();
 	transmission_options.mask_source = measure_settings.mask_source;
 	transmission_options.mask_receiver = measure_settings.mask_receiver;
@@ -666,7 +728,6 @@ void test_scene(const std::string &dir, const std::string &name, unsigned thread
 		gate.trips = &medicine;
 	}
 	mobility.set_trip_gate(&gate);
-	MeasuresSim measures;
 	RemoteWork remote;
 	std::vector<Command> commands;
 	if (decrees != nullptr) {
@@ -674,7 +735,12 @@ void test_scene(const std::string &dir, const std::string &name, unsigned thread
 				kDefaultIntervalS, mobility.workers()).ok());
 		remote.init(measures, *gate.trips);
 		gate.trips = &remote;
-		commands = scene_test::scene_decrees(*decrees);
+		json::Value roads;
+		if (cordon != nullptr) {
+			CHECK(scene_test::read_json(dir + "/" + data.get("mobility_scene")->string + "/scene.json", roads));
+			CHECK(measures.init_cordons(scene_test::scene_cordon(*cordon), planner.network(), scene_test::scene_workers(*decrees, n).data()).ok());
+		}
+		commands = scene_test::scene_decrees(*decrees, &measures, &roads);
 	}
 	size_t next_command = 0;
 	for (const json::Value &p : data.get("initial")->items) {
@@ -691,6 +757,9 @@ void test_scene(const std::string &dir, const std::string &name, unsigned thread
 						measures.apply_command(commands[next_command]);
 					}
 					measures.begin(now);
+					if (measures.cordons_changed()) {
+						mobility.change_cordons(measures.sync_cordons(cordons, now));
+					}
 					CHECK(!measures.masks_changed() || sim.set_masks(measures.mask_places(), measures.complying_bits(Measure::masks)).ok());
 				}
 			}
@@ -713,6 +782,9 @@ void test_scene(const std::string &dir, const std::string &name, unsigned thread
 	}
 	advance(end);
 	CHECK(mobility.violation_count() == 0 && sim.stats().violations == 0);
+	if (cordon != nullptr) {
+		check_cordon_log(mobility, measures, *expected.get("cordon"));
+	}
 	if (care != nullptr) {
 		CHECK(medicine.conserved());
 		const std::vector<CareEvent> got = medicine.log();
@@ -757,6 +829,9 @@ void test_scene(const std::string &dir, const std::string &name, unsigned thread
 	std::vector<int64_t> departures(n, 0);
 	for (const auto &x : gate.started) {
 		++departures[std::get<1>(x)];
+	}
+	for (const LogRecord &r : mobility.log()) {  // кого кордон не пустил, тот не выехал
+		departures[r.id] -= r.event == LogEvent::denied;
 	}
 	for (uint32_t id = 0; id < n; ++id) {
 		CHECK(departures[id] == inum(&expected.get("departures")->items[id]));
@@ -1249,7 +1324,7 @@ int main(int argc, char **argv) {
 		test_random(seed, true);
 	}
 	for (const char *name : { "epidemic_mini", "epidemic_long", "clinic_mini", "clinic_early", "hospital_mini", "hospital_early", "measures_mini",
-				 "measures_clinic" }) {
+				 "measures_clinic", "cordon_mini" }) {
 		test_scene(argv[1], name, 1, kDay, 128);
 		test_scene(argv[1], name, 4, 1801, 1);
 		test_scene(argv[1], name, 8, 37, 1);

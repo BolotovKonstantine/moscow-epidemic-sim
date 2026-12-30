@@ -26,7 +26,7 @@ namespace mesim {
 
 // Сценарий — JSON с версией схемы (docs/sim-core.md#сценарий). Значения — game_setting.
 // Прежние версии читаются: 1 — без болезни, 2 — без медицины, 5 — без мер.
-constexpr uint32_t kScenarioSchemaVersion = 6;
+constexpr uint32_t kScenarioSchemaVersion = 7;
 constexpr size_t kMaxScenarioBytes = 1 << 20;
 constexpr size_t kMaxJournalIds = 64;
 
@@ -61,6 +61,8 @@ struct ScenarioConfig {
 	MedicineSettings medicine;
 	bool has_measures = false;          // без мер команды указов отклоняются
 	MeasureSettings measures;
+	bool has_cordon = false;            // объект measures.cordon
+	CordonSettings cordon;
 };
 
 // Строгий разбор: неизвестные поля, неверные типы и значения вне диапазона — format_error с сообщением.
@@ -230,6 +232,7 @@ struct SessionMemory {
 	uint64_t runs_queues = 0;      // рейсы, очереди на остановках, журналы
 	uint64_t path_cache = 0;       // общий кеш путей
 	uint64_t disease = 0;          // стадии, риск групп, решения о поездках, медицина, меры
+	uint64_t cordons = 0;          // сети и планы при кордонах
 	uint64_t snapshot_index = 0;   // точки привязки и внешние ID для снимков
 	uint64_t total = 0;
 };
@@ -255,7 +258,7 @@ public:
 	uint64_t persons() const;
 
 	// Команда — на границу интервала не раньше now() (docs/sim-core.md#интерфейс-ядра). Виды —
-	// kCommandJournalOn/Off (mobility.h), target — ID жителя; kCommandDecree/Repeal (measures.h), если меры
+	// kCommandJournalOn/Off (mobility.h), target — ID жителя; kCommandDecree … kCommandCordonPostOff (measures.h), если меры
 	// есть в сценарии. Другой вид, ID или мера — invalid_argument.
 	Status submit(const Command &command, int64_t &applied_at);
 	// До границы time в [now(), end_time()]; результат не зависит от разбиения на порции.
@@ -270,6 +273,11 @@ public:
 	const DiseaseSim &disease() const;  // без болезни в сценарии — пустой
 	const MedicineSim &medicine() const;  // без медицины в сценарии — пустой
 	const MeasuresSim &measures() const;  // без мер в сценарии — пустой
+	const Cordons &cordons() const;       // без кордонов — пустой
+	// Кордон для команды kCommandCordon (measures.h): зона — оболочка точек, посты — улицы (пары узлов из
+	// cordon_streets). Вызывается, как submit, из потока расчёта.
+	Status propose_cordon(const Polygon &points, const std::vector<std::pair<uint32_t, uint32_t>> &streets, uint32_t &index);
+	std::vector<PostSite> cordon_streets(const Polygon &points) const;  // где можно поставить пост
 	const TransmissionSim &transmission() const;  // без болезни в сценарии — пустой
 	Role person_role(uint32_t id) const;
 	uint32_t patient_zero() const;      // kNoSource — болезни нет

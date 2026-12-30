@@ -42,7 +42,7 @@ int64_t tile_of(double meters) {
 
 bool is_moving(Whereabouts w) {
 	return w == Whereabouts::walk || w == Whereabouts::car || w == Whereabouts::wait || w == Whereabouts::ride ||
-			w == Whereabouts::back;
+			w == Whereabouts::back || w == Whereabouts::post;
 }
 
 } // namespace
@@ -182,7 +182,11 @@ Status parse_scenario(const std::string &text, ScenarioConfig &out) {
 			return scenario_error("measures — только вместе с disease");
 		}
 		out.has_measures = true;
-		return parse_measures(*measures, out.measures);
+		st = parse_measures(*measures, out.measures, out.has_cordon, out.cordon);
+		if (st.ok() && out.has_cordon && schema->magnitude < 7) {
+			return scenario_error("measures.cordon — с версии схемы 7");
+		}
+		return st;
 	}
 	return Status::success();
 }
@@ -257,6 +261,7 @@ struct Session::State {
 	SessionTrips trips;
 	TemplateSchedule schedule;
 	std::unique_ptr<PathCache> cache;
+	Cordons cordons;
 	MobilitySim sim;
 	// Болезнь считается в пуле потоков движения, поэтому уничтожается раньше него.
 	DiseaseSim disease;
@@ -290,6 +295,9 @@ struct Session::State {
 	std::string endpoint_ref(uint32_t index) const {
 		if (index == kRouteNone) {
 			return std::string();
+		}
+		if (index >= net.endpoint_count()) {
+			return "post:" + std::to_string((index - net.endpoint_count()) / 2);
 		}
 		return index < building_osm.size() ? osm_ref(building_osm[index])
 										   : "gateway:" + std::to_string(index - net.buildings);
@@ -337,6 +345,9 @@ struct Session::State {
 		const float *a = anchor_xy(p.from), *b = anchor_xy(p.to);
 		x = a[0] + (b[0] - a[0]) * p.along;
 		y = a[1] + (b[1] - a[1]) * p.along;
+		return tile_at(x, y);
+	}
+	uint32_t tile_at(double x, double y) const {
 		const int64_t tx = tile_of(x) - tile_x0, ty = tile_of(y) - tile_y0;
 		return tx >= 0 && ty >= 0 && tx < int64_t(tile_nx) && ty < int64_t(tile_ny) ? uint32_t(ty) * tile_nx + uint32_t(tx)
 																					: kRouteNone;
@@ -360,6 +371,16 @@ struct Session::State {
 			const Status st = transmission.set_masks(measures.mask_places(), measures.complying_bits(Measure::masks));
 			if (!st.ok()) {
 				return st;
+			}
+		}
+		if (measures.cordons_changed()) {
+			sim.change_cordons(measures.sync_cordons(cordons, uint32_t(begin)));
+			// Точки постов — после зданий и входов, как их коды (Cordons::post_code).
+			for (size_t code = endpoint_tile.size(); code < net.endpoint_count() + 2 * cordons.posts().size(); ++code) {
+				const RoutePoint &p = cordons.point(uint32_t(code));
+				endpoint_xy.push_back(float(p.x));
+				endpoint_xy.push_back(float(p.y));
+				endpoint_tile.push_back(tile_at(p.x, p.y));
 			}
 		}
 		return sim.run_interval(begin, end);
@@ -551,8 +572,11 @@ Status Session::State::start_measures() {
 	for (size_t id = 0; id < n; ++id) {
 		worker[id] = Role(population.role[id]) == Role::worker && has_regular_trips(trips.pop, uint32_t(id));
 	}
-	const Status st = measures.init(scenario.measures, disease_seed, population.profile.data(), worker.data(), n,
+	Status st = measures.init(scenario.measures, disease_seed, population.profile.data(), worker.data(), n,
 			scenario.clock.interval_s, sim.workers());
+	if (st.ok() && scenario.has_cordon) {
+		st = measures.init_cordons(scenario.cordon, net, worker.data());
+	}
 	if (st.ok()) {
 		remote.init(measures, has_medicine() ? static_cast<const TripGate &>(medicine) : illness);
 		sim.set_trip_gate(&remote);
@@ -845,6 +869,16 @@ Status Session::create(const std::string &package_dir, const ScenarioConfig &sce
 			uint32_t(s->population.households()), s->places.person_group.data(), s->places.group_first.data(),
 			s->places.group_members.data(), uint32_t(s->places.groups()) };
 	}
+	if (scenario.has_disease && scenario.has_measures && scenario.has_cordon) {
+		Cordons::Rules rules;
+		rules.service_s = scenario.cordon.service_s;
+		rules.patience_s = uint32_t(scenario.cordon.patience_h * 3600.0 + 0.5);
+		st = s->cordons.init(s->planner, *s->cache, s->trips.pop, rules, s->measures.pass_bits());
+		if (!st.ok()) {
+			return fail(st);
+		}
+		s->trips.pop.cordons = &s->cordons;
+	}
 	mo.threads = options.threads;
 	mo.reroute_window_s = options.reroute_window_s;
 	st = s->sim.init(s->planner, *s->cache, s->fleet, scenario.seed, s->trips.pop, s->schedule, mo);
@@ -912,7 +946,7 @@ Status Session::submit(const Command &command, int64_t &applied_at) {
 		if (!s_->measures.active()) {
 			return Status::error(StatusCode::invalid_argument, "Указ: в сценарии нет мер");
 		}
-		const Status valid = MeasuresSim::check_command(command);
+		const Status valid = s_->measures.check_command(command);
 		return valid.ok() ? s_->clock.submit(command, applied_at) : valid;
 	}
 	if ((command.kind != kCommandJournalOn && command.kind != kCommandJournalOff) || command.target >= persons()) {
@@ -983,6 +1017,20 @@ const MeasuresSim &Session::measures() const {
 	return s_ ? s_->measures : empty;
 }
 
+const Cordons &Session::cordons() const {
+	static const Cordons empty;
+	return s_ ? s_->cordons : empty;
+}
+
+Status Session::propose_cordon(const Polygon &points, const std::vector<std::pair<uint32_t, uint32_t>> &streets, uint32_t &index) {
+	return s_ ? s_->measures.propose_cordon(points, streets, index) : Status::error(StatusCode::invalid_state, "Сессия не подготовлена");
+}
+
+std::vector<PostSite> Session::cordon_streets(const Polygon &points) const {
+	const Polygon zone = convex_hull(points);
+	return s_ && zone.size() > 2 ? cordon_sites(s_->net, zone) : std::vector<PostSite>();
+}
+
 uint32_t Session::patient_zero() const {
 	return s_ ? s_->patient : kNoSource;
 }
@@ -1031,8 +1079,9 @@ SessionMemory Session::memory_parts() const {
 			(s.endpoint_tile.capacity() + s.stop_tile.capacity()) * sizeof(uint32_t) +
 			(s.building_osm.capacity() + s.stop_osm.capacity() + s.route_osm.capacity()) * sizeof(uint64_t) +
 			s.route_piece.capacity() * sizeof(uint16_t);
+	m.cordons = s.cordons.memory_bytes();
 	m.total = m.population + m.network + m.car_ch + m.places + m.visits + m.trips + m.residents + m.event_queue +
-			m.runs_queues + m.path_cache + m.disease + m.snapshot_index;
+			m.runs_queues + m.path_cache + m.disease + m.cordons + m.snapshot_index;
 	return m;
 }
 

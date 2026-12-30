@@ -243,8 +243,7 @@ bool TemplateSchedule::work_day(uint32_t id, const PersonalTimes &p, uint32_t da
 	if (!works) {
 		return false;
 	}
-	const TripPlan &there = pop_->plans[pop_->plan_index[id]];
-	out_time = int64_t(day) * kDay + p.arrive_s + jitter(id, day, arrive_jitter) - int64_t(there.time_s);
+	out_time = int64_t(day) * kDay + p.arrive_s + jitter(id, day, arrive_jitter) - int64_t(planned_time(*pop_, pop_->plan_index[id]));
 	back_time = int64_t(day) * kDay + p.leave_s + jitter(id, day, leave_jitter);
 	return true;
 }

@@ -79,11 +79,18 @@ void test_scene(const std::string &root, const std::string &name, unsigned threa
 	MeasuresSim sim;
 	CHECK(sim.init(scene_measures(m), uint64_t(inum(scene.get("seed"))), profile.data(), worker.data(), profile.size(),
 			kDefaultIntervalS, pool).ok());
+	scene_test::Scene moves;
+	json::Value roads;
+	if (m.get("cordon") != nullptr) {
+		const std::string path = root + "/" + scene.get("mobility_scene")->string + "/scene.json";
+		CHECK(scene_test::load_scene(path, moves) && scene_test::read_json(path, roads));
+		CHECK(sim.init_cordons(scene_test::scene_cordon(*m.get("cordon")), moves.net, worker.data()).ok());
+	}
 	SimClock clock;
 	CHECK(clock.init(ClockConfig(), 0).ok());
-	for (const Command &c : scene_test::scene_decrees(m)) {
+	for (const Command &c : scene_test::scene_decrees(m, &sim, &roads)) {
 		int64_t applied = 0;
-		CHECK(MeasuresSim::check_command(c).ok() && clock.submit(c, applied).ok() && applied == c.time);
+		CHECK(sim.check_command(c).ok() && clock.submit(c, applied).ok() && applied == c.time);
 	}
 	Model model{ sim, {} };
 	const int64_t end = inum(scene.get("days")) * kDay;
@@ -237,15 +244,15 @@ void test_rejects() {
 	CHECK(code([](MeasureSettings &s) { s.price[1].daily = 1.0e9; }) == StatusCode::invalid_argument);
 	CHECK(code([](MeasureSettings &s) { s.prepare_h[0] = 721; }) == StatusCode::invalid_argument);
 	CHECK(sim.init(settings(), 1, town.profile.data(), town.worker.data(), 100, 7000, pool).code == StatusCode::invalid_argument);
-	CHECK(MeasuresSim::check_command(decree(0, kCommandDecree, Measure::masks, kMaskRide)).ok());
-	CHECK(MeasuresSim::check_command(decree(0, kCommandDecree, Measure::remote)).ok());
-	CHECK(MeasuresSim::check_command(decree(0, kCommandRepeal, Measure::masks)).ok());
-	CHECK(!MeasuresSim::check_command(decree(0, kCommandDecree, Measure::masks)).ok());
-	CHECK(!MeasuresSim::check_command(decree(0, kCommandDecree, Measure::masks, kMaskRide | 16)).ok());
-	CHECK(!MeasuresSim::check_command(decree(0, kCommandDecree, Measure::masks, 1)).ok());
-	CHECK(!MeasuresSim::check_command(decree(0, kCommandDecree, Measure::remote, kMaskRide)).ok());
-	CHECK(!MeasuresSim::check_command(decree(0, kCommandDecree, Measure::count)).ok());
-	CHECK(!MeasuresSim::check_command(decree(0, 77, Measure::masks)).ok());
+	CHECK(sim.check_command(decree(0, kCommandDecree, Measure::masks, kMaskRide)).ok());
+	CHECK(sim.check_command(decree(0, kCommandDecree, Measure::remote)).ok());
+	CHECK(sim.check_command(decree(0, kCommandRepeal, Measure::masks)).ok());
+	CHECK(!sim.check_command(decree(0, kCommandDecree, Measure::masks)).ok());
+	CHECK(!sim.check_command(decree(0, kCommandDecree, Measure::masks, kMaskRide | 16)).ok());
+	CHECK(!sim.check_command(decree(0, kCommandDecree, Measure::masks, 1)).ok());
+	CHECK(!sim.check_command(decree(0, kCommandDecree, Measure::remote, kMaskRide)).ok());
+	CHECK(!sim.check_command(decree(0, kCommandDecree, Measure::cordon)).ok());
+	CHECK(!sim.check_command(decree(0, 77, Measure::masks)).ok());
 	// При интервале 45 минут час подготовки не попадает на границу: указ вступает на следующей.
 	MeasureSettings s = settings();
 	s.prepare_h[0] = 1;
@@ -263,7 +270,7 @@ int main(int argc, char **argv) {
 	}
 	test_rejects();
 	test_shares();
-	for (const char *name : { "measures_mini", "measures_clinic" }) {
+	for (const char *name : { "measures_mini", "measures_clinic", "cordon_mini" }) {
 		test_scene(argv[1], name, 1, 24 * kDay);
 		test_scene(argv[1], name, 4, 300);
 		test_scene(argv[1], name, 8, 7 * 300);

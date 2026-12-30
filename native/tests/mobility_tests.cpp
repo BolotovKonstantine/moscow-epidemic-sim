@@ -205,6 +205,8 @@ std::string log_json(const Scene &s, const LogRecord &r) {
 			return out + q("hospital") + "]";
 		case LogEvent::discharged:
 			return out + q("discharged") + "]";
+		default:  // кордонов в этих сценах нет
+			break;
 	}
 	(void)s;
 	return out + "]";
@@ -977,6 +979,7 @@ void test_edge_coverage(const std::string &dir) {
 					break;
 				case LogEvent::hospital:  // в этих сценах медицины нет
 				case LogEvent::discharged:
+				default:
 					CHECK(false);
 					break;
 			}

@@ -7,6 +7,7 @@
 #include <memory>
 #include <vector>
 
+#include "mesim/cordon.h"
 #include "mesim/event_queue.h"
 #include "mesim/presence.h"
 #include "mesim/sim_clock.h"
@@ -29,9 +30,9 @@ class MinuteWheel;
 class WorkerPool;
 
 // Где житель: ровно одно значение в каждый момент.
-enum class Whereabouts : uint8_t { home, place, outside, visit, walk, car, wait, ride, back, hospital, count };
+enum class Whereabouts : uint8_t { home, place, outside, visit, walk, car, wait, ride, back, hospital, post, count };
 constexpr int kWhereabouts = static_cast<int>(Whereabouts::count);
-// Имена как в эталоне; back — «return» (возвращение после отмены).
+// Имена как в эталоне; back — «return» (возвращение после отмены), post — в очереди или на проверке у поста кордона.
 const char *whereabouts_name(Whereabouts w);
 
 // Поездка дня: туда (дом → место), обратно (место → дом), посещение (дом → здание посещения) и
@@ -137,7 +138,11 @@ struct MobilityPopulation {
 	const uint32_t *plan_index = nullptr;
 	const TripPlan *plans = nullptr;
 	size_t plan_count = 0;
+	Cordons *cordons = nullptr;       // кордоны (#144); nullptr — их в партии не бывает
 };
+
+// Ожидаемое время регулярной поездки (номер в plans) по действующим кордонам.
+uint32_t planned_time(const MobilityPopulation &pop, uint32_t plan);
 
 // Регулярные поездки жителя: оба плана есть и ни один не «нет пути».
 bool has_regular_trips(const MobilityPopulation &pop, uint32_t id);
@@ -158,11 +163,13 @@ private:
 	uint32_t horizon_;
 };
 
-enum class LogEvent : uint8_t { depart, queue, board, alight, arrive, cancel, returned, reroute, hospital, discharged };
+enum class LogEvent : uint8_t { depart, queue, board, alight, arrive, cancel, returned, reroute, hospital, discharged,
+	denied, free_way, post_queue, post_pass, post_cancel };
 
 // Запись журнала: depart — (вид поездки TripMode, TripKind); queue и cancel — (маршрут, позиция);
 // board и alight — (сутки рейса, номер, вагон); arrive — (Whereabouts); reroute — (вид нового пути
-// TripMode, начальная и конечная остановки транспортом, у пешего 0, 0); hospital — (здание).
+// TripMode, начальная и конечная остановки транспортом, у пешего 0, 0); hospital — (здание). Кордон: denied — (0 —
+// нельзя через границу, 1 — нет пути); free_way — домой прежним путём без контроля; post_* — (номер поста).
 struct LogRecord {
 	uint32_t time = 0;
 	uint32_t id = 0;
@@ -182,7 +189,8 @@ struct RunInfo {
 };
 
 // Место жителя для снимка: home/place/visit/hospital — здание; outside — номер входа; wait — маршрут,
-// позиция, время предела; ride — сутки, номер рейса, вагон; walk/car/return — время конца участка.
+// позиция, время предела; ride — сутки, номер рейса, вагон; walk/car/return — время конца участка; post — номер
+// поста, 0, время конца терпения.
 struct Location {
 	Whereabouts where = Whereabouts::home;
 	uint32_t a = 0, b = 0, c = 0;
@@ -195,7 +203,7 @@ struct Location {
 // пересадка — остановка следующей посадки; последний участок после транспорта — цель поездки.
 struct Anchor {
 	bool stop = false;
-	uint32_t index = 0;
+	uint32_t index = 0;  // остановка или код конца; коды постов кордона — Cordons::post_code
 };
 
 // Положение жителя для снимка (#46): прямая между концами текущего участка пути и доля пройденного
@@ -276,7 +284,7 @@ struct MobilityOptions {
 
 struct MobilityStats {
 	uint64_t trips = 0;
-	uint64_t by_mode[4] = {};
+	uint64_t by_mode[kTripModes] = {};
 	uint64_t arrivals = 0;
 	uint64_t boardings = 0;
 	uint64_t left_behind = 0;   // не поместились при приходе рейса
@@ -300,6 +308,21 @@ struct MobilityStats {
 	uint64_t groups = 0;        // групп (рейс, вагон) хотя бы с одним пассажиром у завершённых рейсов
 	uint64_t max_group = 0;     // наибольшее число пассажиров группы за рейс
 	uint64_t violations = 0;
+	// Кордон (#144, #145).
+	uint64_t denied = 0;          // поездок не начато: нельзя через границу или нет пути
+	uint64_t denied_work = 0;     // из них на работу и учёбу
+	uint64_t free_ways = 0;       // домой без контроля: иначе не добраться
+	uint64_t post_passed = 0;
+	uint64_t post_cancelled = 0;  // не дождались у поста
+	uint64_t post_wait_s = 0;     // ожидание прошедших, человеко-секунд
+	uint64_t max_post_queue = 0;
+};
+
+// Пост для мэра: очередь и суточные итоги.
+struct PostStatus {
+	uint32_t waiting = 0;    // вместе с проверяемым
+	uint32_t passed = 0;     // с полуночи
+	uint32_t max_wait_s = 0; // наибольшее ожидание прошедших с полуночи
 };
 
 // Нарушения инвариантов, найденные по ходу (все нули — норма).
@@ -374,6 +397,14 @@ public:
 		return w == Whereabouts::home || w == Whereabouts::place || w == Whereabouts::visit;
 	}
 	const TripPlanner &planner() const { return *planner_; }
+	// Кордоны (pop.cordons): зоны и посты Cordons::posts() изменились. Вступает началом следующего окна, раньше
+	// остальных событий: очереди снятых зон проходят, стоящие получают новые пути и время выезда.
+	void change_cordons(std::vector<CordonZone> zones) {
+		zones_ = std::move(zones);
+		zones_changed_ = true;
+	}
+	PostStatus post_status(uint32_t post) const;
+	const RoutePoint &point(uint32_t code) const;  // точка конца поездки или поста
 	// Спланировать разовые поездки между окнами потоками и буферами движения; пути — в общий кеш.
 	Status plan_trips(const std::vector<TripRequest> &requests, TripPlan *out);
 	WorkerPool &workers() { return *pool_; }
@@ -402,6 +433,23 @@ public:
 	uint64_t state_hash() const;
 
 private:
+	struct PostEntry {  // в очереди: едущие к врачу раньше, затем (время прихода, ID)
+		uint8_t order = 1;
+		uint32_t since = 0, id = 0;
+		bool operator<(const PostEntry &o) const {
+			return order != o.order ? order < o.order : since != o.since ? since < o.since : id < o.id;
+		}
+	};
+	struct PostQueue {
+		std::vector<PostEntry> waiting;  // по порядку
+		bool busy = false;
+		PostEntry serving;
+		uint32_t wake = kNoEvent;        // следующее событие поста
+		std::vector<std::pair<uint32_t, uint32_t>> limits;  // (конец терпения, ID) по времени; прошедшие отбрасываются при исполнении
+		size_t limit_head = 0;
+		uint32_t day = 0;
+		PostStatus today;
+	};
 	// Поток расчёта, событие группы остановок и её входящие события — mobility.cpp.
 	struct Lane;
 	struct StopEvent;
@@ -490,23 +538,35 @@ private:
 	struct ActiveErrand {
 		Errand errand;
 		bool done = false;
+		bool free = false;  // обратно — прежним путём без контроля
 	};
 	std::vector<ActiveErrand> errands_;
 	// Выезды по расписанию, уступившие место разовым: записи минуты, которые колесо ещё отдаст.
 	std::map<uint32_t, std::vector<uint32_t>> replaced_;
 	std::vector<HospitalMove> moves_;  // исполнит следующее окно
+	// Кордоны (#144, #145).
+	std::vector<CordonZone> zones_;
+	bool zones_changed_ = false;
+	Buffer<uint8_t> regime_;           // режим кордонов начатой поездки; 0 — обычные пути
+	std::vector<PostQueue> posts_;     // по номеру поста
+	uint32_t post_cluster_ = kRouteNone;
+	struct VisitBack {  // возвращение с посещения, которое отрезал кордон
+		uint32_t id = 0, building = 0;
+		TripPlan plan;
+	};
+	std::vector<VisitBack> visit_backs_;  // по возрастанию ID
 
 	// Жители (SoA).
 	Buffer<uint8_t> loc_;       // Whereabouts
-	Buffer<uint8_t> kind_;      // TripKind текущей или запланированной поездки | kRerouted
-	Buffer<uint8_t> leg_;       // 0 — к очереди посадки, 1 — к цели
+	Buffer<uint8_t> kind_;      // TripKind текущей или запланированной поездки | участок между постами | kReroute…
+	Buffer<uint8_t> leg_;       // 0 — к очереди посадки, 1 — к цели, 2 — к посту
 	Buffer<uint8_t> ride_ix_;
 	// Начало поездки плюс всё время ожидания в очередях: возвращение после отмены идёт
 	// now − moved_ (пройденный путь без ожидания). Время прихода в очередь не хранится: в очереди
 	// событие жителя — предел ожидания, приход = его время − max_wait.
 	Buffer<uint32_t> moved_;
 	// wait — позиция очереди; ride — слот рейса; посещение и больница — здание; после предела ожидания (новый
-	// путь или возвращение) — позиция очереди, где ждал (начало участка для положения в снимке).
+	// путь или возвращение) — позиция очереди, где ждал (начало участка для положения в снимке), или kAtPost | пост.
 	Buffer<uint32_t> ref_;
 	Buffer<uint32_t> next_;     // время следующего события или kNoEvent
 	Buffer<uint32_t> path_;     // закреплённая запись кеша на время поездки транспортом
@@ -562,8 +622,45 @@ private:
 	void release_path(Lane &lane, uint32_t id);
 	void release_all_paths();
 	void reset();
-	static constexpr uint8_t kRerouted = 0x80;  // у поездки уже был новый путь после предела ожидания
-	TripKind kind(uint32_t id) const { return TripKind(kind_[id] & ~kRerouted); }
+	static constexpr uint8_t kRerouted = 0x80;     // участок идёт по новому пути после предела ожидания
+	static constexpr uint8_t kRerouteUsed = 0x40;  // новый путь за поездку уже был
+	static constexpr uint8_t kStage = 0x10;        // единица номера участка между постами (биты 4–5)
+	static constexpr uint32_t kAtPost = 0x80000000u;
+	TripKind kind(uint32_t id) const { return TripKind(kind_[id] & 0x0F); }
+	uint32_t stage(uint32_t id) const { return (kind_[id] >> 4) & 3; }
+	uint8_t regime(uint32_t id) const { return regime_.data() == nullptr ? uint8_t(0) : regime_[id]; }
+	bool moving(uint32_t id) const;
+	uint8_t plan_regime(uint32_t id) const { return pop_.cordons == nullptr ? uint8_t(0) : moving(id) ? regime_[id] : pop_.cordons->current(); }
+	const TripPlanner &planner_of(uint32_t id) const { return pop_.cordons == nullptr ? *planner_ : pop_.cordons->planner(regime_[id]); }
+	const TripPlanner &planner_of(const TripPlan &plan) const {
+		return pop_.cordons == nullptr ? *planner_ : pop_.cordons->tagged(tree_tag(plan.tree));
+	}
+	void whole_plan(uint32_t id, TripPlan &plan, TripRequest &request) const;  // поездка целиком, вид бывает cordon
+	const CordonTrip *cordon_trip(uint32_t id) const;                          // nullptr — путь не через посты
+	const VisitBack *visit_back(uint32_t id) const;
+	bool begin_cordon(Lane &lane, uint32_t id, bool &free);
+	bool acquire_path(Lane &lane, uint32_t id, const TripPlan &plan, const TripRequest &request);
+	void resume(Lane &lane, uint32_t id);
+	uint32_t walk_time(uint32_t id, const RoutePoint &a, const RoutePoint &b) const;
+	const TripPlanner &tagged_planner(uint32_t tag) const { return tag == 0 ? *planner_ : pop_.cordons->tagged(uint8_t(tag)); }
+	void begin_leg(Lane &lane, uint32_t id, const TripPlan &plan);
+	uint8_t last_leg(uint32_t id) const;
+	uint32_t event_cluster(uint32_t id) const;
+	void forward_posts(Lane &lane);
+	void reach_post(Lane &lane, uint32_t id);
+	void post_event(Lane &lane, uint32_t post);
+	void pass_post(Lane &lane, uint32_t id, uint32_t post, const PostEntry *entry);
+	void next_leg(Lane &lane, uint32_t id);
+	void post_limit(Lane &lane, uint32_t id);
+	Status run_cordon_change();
+	Status plan_errands();
+	Status plan_usual(const std::vector<TripRequest> &requests, TripPlan *out);
+	Anchor returns_from(uint32_t id) const;
+	Status leg_route(uint32_t id, RouteWorkspace &ws, const TripPlan &plan, const TripRequest &request, bool moving_now, TripRoute &out) const;
+	Status cordon_route(uint32_t id, RouteWorkspace &ws, const CordonTrip &trip, const TripRequest &whole, TripRoute &out) const;
+	Status plan_visit_backs();
+	void settle_affected(uint8_t before);
+	std::vector<RouteWorkspace *> lane_workspaces();
 	uint32_t destination_endpoint(uint32_t id) const;
 	void wait_limit(Lane &lane, uint32_t id);
 	bool take_reroute(Lane &lane, uint32_t id, uint32_t pos, Reroute &out);

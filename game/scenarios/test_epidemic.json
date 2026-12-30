@@ -1,6 +1,6 @@
 {
   "format": "mesim-scenario",
-  "schema_version": 6,
+  "schema_version": 7,
   "name": "Тестовая вспышка",
   "package": {"id": "moscow-2021"},
   "seed": 20261013,
@@ -72,6 +72,19 @@
       "masks": {"intro": 2, "daily": 0.3},
       "remote": {"intro": 5, "daily": 0.5}
     },
-    "estimate_sample": 1000
+    "estimate_sample": 1000,
+    "cordon": {
+      "pass": 0.15,
+      "service_s": 9,
+      "patience_h": 2,
+      "prepare_h": 24,
+      "post_prepare_h": 6,
+      "area_km2": {"min": 0.25, "max": 25},
+      "max_zones": 4,
+      "max_posts": 8,
+      "intro": {"zone": 2, "post": 0.5},
+      "daily": {"zone": 0.1, "post": 0.1},
+      "new_post": 0.5
+    }
   }
 }
