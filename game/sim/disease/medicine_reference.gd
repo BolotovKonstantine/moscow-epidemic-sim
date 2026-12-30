@@ -254,6 +254,8 @@ static func run(m: Dictionary, mover, scene: Dictionary, seed: int, profiles: Ar
 				r.periods = [planner.period_at(maxi(0, r.slot - m.early)), planner.period_at(r.slot + m.visit)]
 				r.there = mover.route(now, profile, home, place, r.periods[0])
 				r.back = mover.route(now, profile, place, home, r.periods[1])
+				if r.back.mode == "none":  # кордон не пускает назад: домой вернётся обычным путём без контроля
+					r.back = planner.choose(profile, place, home, r.periods[1])
 				if r.there.mode == "none" or r.back.mode == "none":
 					log.append([item[2], id, "no_path", clinic])
 					r.state = State.CLOSED
