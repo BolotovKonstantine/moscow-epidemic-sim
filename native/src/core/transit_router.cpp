@@ -16,13 +16,22 @@ void transit_seeds(const RouteNetwork &net, const RoutePoint &from, double radiu
 	out.clear();
 	std::vector<std::pair<uint32_t, double>> near;
 	net.board_grid.within(from, radius, near);
-	for (const auto &[stop, d] : near) {
-		out.push_back(TransitSeed{ stop, route_walk_s(net.params, d) });
+	for (const auto &[stop, straight] : near) {
+		const double d = net.zones.empty() ? straight : route_walk_m(net, from, net.stop_pos[stop]);
+		if (d <= radius) {
+			out.push_back(TransitSeed{ stop, route_walk_s(net.params, d) });
+		}
 	}
 }
 
 void transit_end_stops(const RouteNetwork &net, const RoutePoint &to, std::vector<std::pair<uint32_t, double>> &out) {
 	net.alight_grid.within(to, net.params.access_radius_m, out);
+	if (!net.zones.empty()) {
+		for (auto &e : out) {
+			e.second = route_walk_m(net, to, net.stop_pos[e.first]);
+		}
+		out.erase(std::remove_if(out.begin(), out.end(), [&](const auto &e) { return !(e.second <= net.params.access_radius_m); }), out.end());
+	}
 	std::sort(out.begin(), out.end(), [](const auto &a, const auto &b) {
 		return a.second != b.second ? a.second < b.second : a.first < b.first;
 	});
@@ -563,19 +572,32 @@ void PathCache::evict_to(uint64_t target) {
 		if (!s.used || s.pins.get() != 0 || s.stamp.get() != stamp) {
 			continue;
 		}
-		erase_index(i);
-		live_bytes_ -= entry_bytes(s.rides);
-		free_rides_count_ += s.rides;
-		--stats_.entries;
+		erase(i);
 		++stats_.evictions;
-		if (s.rides > 0) {
-			if (free_rides_.size() <= s.rides) {
-				free_rides_.resize(size_t(s.rides) + 1);
-			}
-			free_rides_[s.rides].push_back(s.ride_at);
+	}
+}
+
+void PathCache::erase(uint32_t i) {
+	Slot &s = slots_[i];
+	erase_index(i);
+	live_bytes_ -= entry_bytes(s.rides);
+	free_rides_count_ += s.rides;
+	--stats_.entries;
+	if (s.rides > 0) {
+		if (free_rides_.size() <= s.rides) {
+			free_rides_.resize(size_t(s.rides) + 1);
 		}
-		s = Slot();
-		free_slots_.push_back(i);
+		free_rides_[s.rides].push_back(s.ride_at);
+	}
+	s = Slot();
+	free_slots_.push_back(i);
+}
+
+void PathCache::drop_tag(uint8_t tag) {
+	for (uint32_t i = 0; i < slots_.size(); ++i) {
+		if (slots_[i].used && slots_[i].pins.get() == 0 && tree_tag(TransitTree(slots_[i].tree)) == tag) {
+			erase(i);
+		}
 	}
 }
 

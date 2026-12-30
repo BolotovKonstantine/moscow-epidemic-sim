@@ -77,6 +77,8 @@ private:
 class TransitSearch {
 public:
 	explicit TransitSearch(const RouteNetwork &net);
+	// Перейти на сеть с теми же остановками и маршрутами (сеть кордона).
+	void bind(const RouteNetwork &net) { net_ = &net; }
 
 	// Дерево от затравки для периода. Если заданы targets (остановки выхода), поиск останавливается,
 	// когда выходы на всех них просмотрены: их метки и цепочки предков уже окончательны, поэтому
@@ -125,6 +127,19 @@ private:
 // начала (origin — код конца поездки) или новый путь после предела ожидания (origin — остановка
 // ожидания << 32 | исключённый маршрут, #44), конечная остановка и период.
 enum class TransitTree : uint8_t { cell, origin, reroute };
+
+// У путей сети кордона (#144) в старших битах — её метка 1..63: у них свои деревья, хотя остановки и
+// маршруты общие. 0 — обычная сеть.
+constexpr uint8_t kMaxNetworkTag = 63;
+constexpr TransitTree tag_tree(TransitTree tree, uint8_t tag) {
+	return TransitTree(uint8_t(tree) | uint8_t(tag << 2));
+}
+constexpr TransitTree tree_kind(TransitTree tree) {
+	return TransitTree(uint8_t(tree) & 3);
+}
+constexpr uint8_t tree_tag(TransitTree tree) {
+	return uint8_t(uint8_t(tree) >> 2);
+}
 
 uint64_t reroute_origin(uint32_t stop, uint32_t skip_route);
 
@@ -200,6 +215,9 @@ public:
 	// Поездки записи; указатель действителен до следующей вставки.
 	const TransitRide *rides(uint32_t slot) const { return pool_.data() + slots_[slot].ride_at; }
 
+	// Убрать незакреплённые записи сети с меткой tag (кордон снят, метку займёт другая сеть).
+	void drop_tag(uint8_t tag);
+
 	// Слоты всех записей по возрастанию ключа (для сохранения кеша на диск).
 	std::vector<uint32_t> live_slots() const;
 
@@ -256,6 +274,7 @@ private:
 	void touch(uint32_t slot);
 	void collect_victims();
 	void evict_to(uint64_t target);
+	void erase(uint32_t slot);
 	void compact();
 
 	uint64_t live_bytes_ = 0;  // записи без свободных участков пула

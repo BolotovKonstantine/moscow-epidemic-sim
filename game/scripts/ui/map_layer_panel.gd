@@ -23,7 +23,7 @@ const TRANSIT_NAMES := {"subway": "метро", "train": "электричка",
 const FACILITY_NAMES := {"medical": "медицина", "education": "образование", "police": "полиция"}
 const PERSON_NAMES := {"home": "дома", "place": "на работе или учёбе", "visit": "в гостях и магазинах",
 	"outside": "вне региона", "walk": "пешком", "car": "на машине", "wait": "ждут транспорт", "ride": "в транспорте",
-	"return": "возвращаются", "hospital": "в больнице"}
+	"return": "возвращаются", "hospital": "в больнице", "post": "у постов кордона"}
 
 var _map: MapView
 var _boxes := {}     # слой → CheckBox

@@ -18,7 +18,7 @@ const DEFAULT_STORE := "user://session-store"
 const WEEKDAYS: Array[String] = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
 ## Виды местонахождения ядра (Whereabouts) по порядку: point_where снимка — номер в этом списке.
 const WHEREABOUTS: Array[String] = ["home", "place", "outside", "visit", "walk", "car", "wait", "ride", "return",
-	"hospital"]
+	"hospital", "post"]
 ## Стадии болезни ядра (Stage) по порядку: point_stage — номер в этом списке.
 const STAGES: Array[String] = ["S", "E", "Ip", "Ia", "Is", "V", "H", "R", "D"]
 const SECONDS_PER_DAY := 86400

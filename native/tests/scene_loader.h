@@ -240,6 +240,10 @@ inline bool load_scene(const std::string &path, Scene &s) {
 	}
 	car_csr(net, arcs);
 	const std::vector<uint8_t> main = main_component(net);
+	net.params.attach_radius_m = attach_radius;
+	for (uint8_t m : main) {
+		net.node_use.push_back(uint8_t((m ? 1 : 0) | 2));
+	}
 	for (const json::Value &b : v.get("buildings")->items) {
 		const RoutePoint pt{ dnum(&b.items[0]), dnum(&b.items[1]) };
 		const uint32_t node = attach(net, main, attach_radius, pt);

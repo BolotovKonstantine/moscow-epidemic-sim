@@ -69,7 +69,7 @@ void test_parse() {
 	CHECK(code(scenario_text("", "\"id\": \"x\", \"hash\": \"y\"")) == StatusCode::format_error);
 	CHECK(code(scenario_text("", "\"id\": \"\"")) == StatusCode::format_error);
 	CHECK(code("{\"format\": \"other\", \"schema_version\": 1}") == StatusCode::format_error);
-	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 7}") == StatusCode::version_mismatch);
+	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 8}") == StatusCode::version_mismatch);
 	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 1, \"package\": {\"id\": \"x\"}, \"seed\": -1, \"days\": 1}") ==
 			StatusCode::format_error);
 	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 1, \"package\": {\"id\": \"x\"}, \"seed\": 1, \"days\": 0}") ==
@@ -408,7 +408,7 @@ std::string measures_text(const std::string &scenarios, const std::string &from 
 
 // Он же без мер — сценарий версии 5.
 std::string epidemic_text(const std::string &scenarios, const std::string &from = "", const std::string &to = "") {
-	std::string text = measures_text(scenarios, "\"schema_version\": 6", "\"schema_version\": 5");
+	std::string text = measures_text(scenarios, "\"schema_version\": 7", "\"schema_version\": 5");
 	const size_t cut = text.find(",\n  \"measures\"");
 	CHECK(cut != std::string::npos);
 	text = text.substr(0, cut) + "\n}\n";
@@ -1035,12 +1035,17 @@ void test_parse_measures(const std::string &scenarios) {
 	CHECK(m.compliance[2] == 0.85 && m.mask_capability[0] == 0.8 && m.remote_eligible[3] == 0.6 && m.grace_days == 14);
 	CHECK(m.fatigue_per_day == 0.01 && m.fatigue_floor == 0.5 && m.mask_source == 0.5 && m.mask_receiver == 0.7);
 	CHECK(m.prepare_h[0] == 24 && m.prepare_h[1] == 48 && m.budget_start == 60.0 && m.budget_income == 0.2);
+	CHECK(sc.has_cordon && sc.cordon.pass == 0.15 && sc.cordon.service_s == 9 && sc.cordon.post.daily == 0.1 && sc.cordon.max_posts == 8);
 	CHECK(m.price[0].intro == 2.0 && m.price[1].daily == 0.5 && m.estimate_sample == 1000);
 	struct Case {
 		const char *from, *to, *field;
 	};
 	const Case cases[] = {
-		{ "\"schema_version\": 6", "\"schema_version\": 5", "measures" },
+		{ "\"schema_version\": 7", "\"schema_version\": 5", "measures" },
+		{ "\"schema_version\": 7", "\"schema_version\": 6", "measures.cordon" },
+		{ "\"max\": 25", "\"max\": 0.1", "Кордон" },
+		{ "\"service_s\": 9", "\"service_s\": 0", "measures.cordon.service_s" },
+		{ "\"new_post\": 0.5", "\"new_posts\": 0.5", "new_posts" },
 		{ "\"value_kind\": \"game_setting\"", "\"value_kind\": \"observed\"", "measures.value_kind" },
 		{ "\"average\": 0.6, \"careful\": 0.85, \"strict\": 0.95}", "\"average\": 0.6, \"careful\": 1.85, \"strict\": 0.95}", "measures.compliance.careful" },
 		{ "\"floor\": 0.5", "\"floor\": -1", "measures.fatigue.floor" },
@@ -1112,6 +1117,85 @@ void test_measures(const std::string &fixture, const std::string &tmp, const std
 			ma.complying(Measure::remote), (long long)ma.money());
 }
 
+// Кордон в сессии (#144): зона и посты вступают по командам, снимок не меняет расчёта, точки постов есть на карте.
+void test_cordon(const std::string &fixture, const std::string &tmp, const std::string &scenarios) {
+	ScenarioConfig sc;
+	CHECK(parse_scenario(measures_text(scenarios, "\"moscow-2021\"", "\"synthetic-mini-city\""), sc).ok());
+	sc.days = 6;
+	sc.cordon.area_min_km2 = 0.1;
+	sc.cordon.service_s = 120;
+	sc.cordon.patience_h = 0.25;
+	SessionOptions one, many;
+	one.store_dir = many.store_dir = tmp + "/store";
+	one.threads = 1;
+	many.threads = 4;
+	Session a, b;
+	const Status st = a.create(fixture, sc, one);
+	CHECK(st.ok() && b.create(fixture, sc, many).ok());
+	if (!st.ok()) {
+		std::fprintf(stderr, "%s\n", st.message.c_str());
+		return;
+	}
+	const int64_t end = 6 * kDay;
+	const Polygon zone = { { 35950, 36500 }, { 36300, 36500 }, { 36300, 36900 }, { 35950, 36900 } };
+	const std::vector<PostSite> streets = a.cordon_streets(zone);
+	CHECK(streets.size() == 2);
+	if (streets.size() != 2) {
+		return;
+	}
+	const std::pair<uint32_t, uint32_t> first{ streets[0].inner, streets[0].outer }, second{ streets[1].inner, streets[1].outer };
+	uint32_t index = 99;
+	int64_t applied = -1;
+	CHECK(a.propose_cordon(zone, {}, index).code == StatusCode::invalid_argument);
+	CHECK(a.propose_cordon(zone, { first, first }, index).code == StatusCode::invalid_argument);
+	CHECK(a.propose_cordon({ { 0, 0 }, { 1, 0 }, { 0, 1 } }, { first }, index).code == StatusCode::invalid_argument);
+	CHECK(a.submit({ 0, kCommandCordon, 0, 0 }, applied).code == StatusCode::invalid_argument);
+	for (Session *s : { &a, &b }) {
+		CHECK(s->propose_cordon(zone, { first }, index).ok() && index == 0);
+		CHECK(s->submit({ 3600, kCommandCordon, 0, 0 }, applied).ok());
+		CHECK(s->submit({ 7200, kCommandCordon, 0, 0 }, applied).ok());  // пересекается сама с собой
+		CHECK(s->submit({ 2 * kDay + 3600, kCommandCordonPost, 0, int64_t(uint64_t(second.first) << 32 | second.second) }, applied).ok());
+		CHECK(s->submit({ 3 * kDay + 3600, kCommandCordonPostOff, 0, 0 }, applied).ok());
+		CHECK(s->submit({ 4 * kDay + 3600, kCommandCordonRepeal, 0, 0 }, applied).ok());
+	}
+	CHECK(a.advance_to(end).ok());
+	SnapshotRequest r;
+	r.with_disease = true;
+	Snapshot snap;
+	uint32_t at_post = 0;
+	while (b.now() < end) {
+		CHECK(b.advance_to(std::min<int64_t>(end, b.now() + 5 * 300)).ok());
+		r.selected.clear();
+		for (uint32_t id = 0; id < b.persons() && r.selected.size() < 8; ++id) {
+			if (b.mobility().where(id) == Whereabouts::post) {
+				r.selected.push_back(id);
+			}
+		}
+		b.fill_snapshot(r, snap);
+		uint64_t total = 0;
+		for (uint64_t c : snap.counts) {
+			total += c;
+		}
+		CHECK(total == b.persons());
+		for (const SelectedPerson &p : snap.selected) {
+			CHECK(p.location_ref.rfind("post:", 0) == 0 && p.trip_ok && p.x > 35900 && p.x < 36350 && p.y > 36450 && p.y < 36950);
+			++at_post;
+		}
+	}
+	CHECK(at_post > 0 && a.state_hash() == b.state_hash() && a.conserved() && b.conserved());
+	CHECK(a.violation_count() == 0 && b.violation_count() == 0);
+	const std::vector<DecreeRecord> &log = a.measures().log();
+	const DecreeEvent want[] = { DecreeEvent::issued, DecreeEvent::refused, DecreeEvent::in_force, DecreeEvent::post_added,
+		DecreeEvent::post_removed, DecreeEvent::repealed };
+	CHECK(log.size() == 6);
+	for (size_t i = 0; i < std::min<size_t>(6, log.size()); ++i) {
+		CHECK(log[i].event == want[i] && log[i].measure == Measure::cordon);
+	}
+	CHECK(log.size() == 6 && log[2].time == 2 * kDay && log[5].time == 5 * kDay);
+	CHECK(a.cordons().posts().size() == 2 && a.cordons().current() == 0 && a.mobility().stats().post_passed > 0);
+	CHECK(a.memory_parts().cordons > 0);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1130,6 +1214,7 @@ int main(int argc, char **argv) {
 	test_outbreak(argv[1], argv[2], argv[3]);
 	test_parse_measures(argv[3]);
 	test_measures(argv[1], argv[2], argv[3]);
+	test_cordon(argv[1], argv[2], argv[3]);
 	std::printf("session_tests: %d checks, %d failures\n", g_checks, g_failures);
 	return g_failures == 0 ? 0 : 1;
 }

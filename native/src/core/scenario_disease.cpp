@@ -271,10 +271,11 @@ Status parse_medicine(const json::Value &v, const StayHomeSettings &stay_home, M
 	return Status::success();
 }
 
-Status parse_measures(const json::Value &v, MeasureSettings &out) {
+Status parse_measures(const json::Value &v, MeasureSettings &out, bool &has_cordon, CordonSettings &cordon) {
 	Reader r;
 	MeasureSettings m;
-	if (!r.object(v, "measures", { "value_kind", "compliance", "fatigue", "masks", "remote", "budget", "estimate_sample" })) {
+	const json::Value *zones = v.get("cordon");
+	if (!r.object(v, "measures", { "value_kind", "compliance", "fatigue", "masks", "remote", "budget", "estimate_sample" }, {}, "cordon")) {
 		return r.status();
 	}
 	const json::Value &kind = *v.get("value_kind");
@@ -315,9 +316,43 @@ Status parse_measures(const json::Value &v, MeasureSettings &out) {
 		}
 	}
 	m.estimate_sample = r.whole(*v.get("estimate_sample"), "measures.estimate_sample", 1, kMaxEstimateSample);
+	CordonSettings c;
+	if (zones != nullptr && r.object(*zones, "measures.cordon", { "pass", "service_s", "patience_h", "prepare_h", "post_prepare_h",
+				"area_km2", "max_zones", "max_posts", "intro", "daily", "new_post" })) {
+		const json::Value &z = *zones;
+		c.pass = r.number(*z.get("pass"), "measures.cordon.pass", 0.0, 1.0);
+		c.service_s = r.whole(*z.get("service_s"), "measures.cordon.service_s", 1, 3600);
+		c.patience_h = r.number(*z.get("patience_h"), "measures.cordon.patience_h", 1.0 / 60.0, 24.0);
+		c.prepare_h = r.whole(*z.get("prepare_h"), "measures.cordon.prepare_h", 0, 720);
+		c.post_prepare_h = r.number(*z.get("post_prepare_h"), "measures.cordon.post_prepare_h", 0.0, 720.0);
+		if (r.object(*z.get("area_km2"), "measures.cordon.area_km2", { "min", "max" })) {
+			c.area_min_km2 = r.number(*z.get("area_km2")->get("min"), "measures.cordon.area_km2.min", 0.01, 1000.0);
+			c.area_max_km2 = r.number(*z.get("area_km2")->get("max"), "measures.cordon.area_km2.max", 0.01, 1000.0);
+		}
+		c.max_zones = r.whole(*z.get("max_zones"), "measures.cordon.max_zones", 1, kMaxCordonZones);
+		c.max_posts = r.whole(*z.get("max_posts"), "measures.cordon.max_posts", 1, kMaxCordonPosts);
+		for (const char *part : { "intro", "daily" }) {
+			const std::string where = std::string("measures.cordon.") + part;
+			const json::Value &price = *z.get(part);
+			if (r.object(price, where, { "zone", "post" })) {
+				const bool intro = part[0] == 'i';
+				(intro ? c.zone.intro : c.zone.daily) = r.number(*price.get("zone"), where + ".zone", 0.0, kMaxMoneyDays);
+				(intro ? c.post.intro : c.post.daily) = r.number(*price.get("post"), where + ".post", 0.0, kMaxMoneyDays);
+			}
+		}
+		c.new_post = r.number(*z.get("new_post"), "measures.cordon.new_post", 0.0, kMaxMoneyDays);
+		if (r.ok()) {
+			const Status st = check_cordon_settings(c);
+			if (!st.ok()) {
+				r.fail(st.message);
+			}
+		}
+	}
 	if (!r.ok()) {
 		return r.status();
 	}
+	has_cordon = zones != nullptr;
+	cordon = c;
 	out = m;
 	return Status::success();
 }

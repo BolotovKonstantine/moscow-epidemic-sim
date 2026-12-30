@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <string>
 
 #include "mesim/city_data.h"
@@ -50,6 +51,88 @@ uint32_t route_walk_s(const RouteParams &params, double distance_m) {
 
 uint32_t route_transfer_s(const RouteParams &params, double distance_m) {
 	return std::max<uint32_t>(1, route_round_s(distance_m * params.walk_detour / params.walk_speed_mps + params.transfer_overhead_s));
+}
+
+bool route_crosses(const RouteNetwork &net, const RoutePoint &a, const RoutePoint &b) {
+	return std::any_of(net.zones.begin(), net.zones.end(), [&](const WalkZone &z) { return z.crosses(a, b); });
+}
+
+double route_walk_m(const RouteNetwork &net, const RoutePoint &a, const RoutePoint &b) {
+	const double straight = route_distance(a, b);
+	if (net.zones.empty()) {
+		return straight;
+	}
+	const uint32_t side = net.side(a);
+	if (side != net.side(b)) {
+		return std::numeric_limits<double>::infinity();
+	}
+	if (side != kRouteNone || !route_crosses(net, a, b)) {
+		return straight;
+	}
+	if (net.zones.size() == 1) {
+		return polygon_around(net.zones[0].polygon, a, b);
+	}
+	// Зон несколько: кратчайший путь идёт по их вершинам.
+	const size_t n = net.corners.size();
+	std::vector<double> last(n, std::numeric_limits<double>::infinity());
+	for (size_t j = 0; j < n; ++j) {
+		if (!route_crosses(net, net.corners[j], b)) {
+			last[j] = route_distance(net.corners[j], b);
+		}
+	}
+	double best = std::numeric_limits<double>::infinity();
+	for (size_t i = 0; i < n; ++i) {
+		if (route_crosses(net, a, net.corners[i])) {
+			continue;
+		}
+		const double first = route_distance(a, net.corners[i]);
+		for (size_t j = 0; j < n; ++j) {
+			best = std::min(best, first + net.corner_m[i * n + j] + last[j]);
+		}
+	}
+	return best;
+}
+
+void route_set_zones(RouteNetwork &net, std::vector<WalkZone> zones) {
+	net.zones = std::move(zones);
+	net.corners.clear();
+	net.corner_m.clear();
+	if (net.zones.size() < 2) {
+		return;
+	}
+	for (const WalkZone &z : net.zones) {
+		net.corners.insert(net.corners.end(), z.polygon.begin(), z.polygon.end());
+	}
+	const size_t n = net.corners.size();
+	std::vector<double> &d = net.corner_m;
+	d.assign(n * n, std::numeric_limits<double>::infinity());
+	for (size_t i = 0; i < n; ++i) {
+		for (size_t j = 0; j < n; ++j) {
+			if (!route_crosses(net, net.corners[i], net.corners[j])) {
+				d[i * n + j] = route_distance(net.corners[i], net.corners[j]);
+			}
+		}
+	}
+	for (size_t k = 0; k < n; ++k) {
+		for (size_t i = 0; i < n; ++i) {
+			for (size_t j = 0; j < n; ++j) {
+				d[i * n + j] = std::min(d[i * n + j], d[i * n + k] + d[k * n + j]);
+			}
+		}
+	}
+}
+
+uint32_t route_walk_time(const RouteNetwork &net, const RoutePoint &a, const RoutePoint &b) {
+	const double d = route_walk_m(net, a, b);
+	return std::isfinite(d) ? route_walk_s(net.params, d) : UINT32_MAX;
+}
+
+bool route_cell_usable(const RouteNetwork &net, const RoutePoint &center, const RoutePoint &origin) {
+	if (net.zones.empty()) {
+		return true;
+	}
+	const uint32_t side = net.side(origin);
+	return side == net.side(center) && (side != kRouteNone || !route_crosses(net, center, origin));
 }
 
 uint32_t route_period_at(const RouteNetwork &net, uint64_t t) {
@@ -225,7 +308,7 @@ Status set_route_headways(RouteNetwork &net, std::vector<uint32_t> headways) {
 
 uint64_t RouteNetwork::memory_bytes() const {
 	auto v = [](const auto &x) { return uint64_t(x.capacity()) * sizeof(x[0]); };
-	return v(period_start) + v(headway_s) + v(route_headway_s) + v(node_pos) + v(car_first) + v(car_to) + v(car_ds) + v(car_source) +
+	return v(period_start) + v(headway_s) + v(route_headway_s) + v(node_pos) + v(car_first) + v(car_to) + v(car_ds) + v(car_source) + v(node_use) +
 			v(endpoint_pos) + v(endpoint_depart) + v(endpoint_arrive) + v(endpoint_parking) + v(stop_pos) +
 			v(stop_inside) + v(route_first) + v(route_mode) + v(pos_stop) + v(pos_ride_s) + v(area_transfers) +
 			v(pos_route) + v(pos_index) + v(board_first) + v(board_pos) + v(transfer_first) + v(transfer_to) +
@@ -263,6 +346,9 @@ Status finalize_route_network(RouteNetwork &net) {
 	}
 	// Граф машины.
 	const uint32_t n = net.node_count();
+	if (!net.node_use.empty() && net.node_use.size() != n) {
+		return bad("признаки узлов не согласованы");
+	}
 	if (net.car_first.size() != size_t(n) + 1 || net.car_first[0] != 0 || net.car_first[n] != net.car_to.size() ||
 			net.car_ds.size() != net.car_to.size() || net.car_source.size() != net.car_to.size()) {
 		return bad("CSR графа машины не согласован");
@@ -585,6 +671,11 @@ Status build_route_network(const CityData &city, RouteNetwork &out, uint32_t wal
 		const auto main = col<uint8_t>(city, TableId::road_nodes, "car_main");
 		const auto ninside = col<uint8_t>(city, TableId::road_nodes, "inside");
 		const auto mobility_max = col<uint32_t>(city, TableId::mobility, "building_node_max_cm");
+		out.params.attach_radius_m = mobility_max.size == 1 ? double(mobility_max[0]) / 100.0 : 0.0;
+		out.node_use.resize(out.node_pos.size());
+		for (size_t i = 0; i < out.node_use.size(); ++i) {
+			out.node_use[i] = uint8_t((main[i] ? 1 : 0) | (ninside[i] ? 2 : 0));
+		}
 		// Транспортный вход для поездки на машине привязывается к дорогам по правилу зданий пакета:
 		// ближайший узел основной компоненты не дальше building_node_max, иначе ближайший внутренний узел
 		// с исходящей (отправление) или входящей (прибытие) дугой машины.

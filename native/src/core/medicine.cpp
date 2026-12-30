@@ -223,6 +223,7 @@ Status MedicineSim::init(MobilitySim &mobility, DiseaseSim &disease, const Illne
 	events_.clear();
 	changed_.clear();
 	plans_.clear();
+	cordon_seen_ = kNoEvent;
 	log_.clear();
 	stats_ = MedicineStats();
 	hospital_.clear();
@@ -423,13 +424,43 @@ Status MedicineSim::book(uint32_t now, const std::vector<Event> &batch) {
 	return Status::success();
 }
 
+// Кордон изменил пути: записанные раньше выезжают по новому времени пути. Пути на приём без нового остаются прежними.
+Status MedicineSim::replan(uint32_t now) {
+	std::vector<uint32_t> booked;
+	std::vector<TripRequest> requests;
+	for (uint32_t i = 0; i < records_.size(); ++i) {
+		const CareRecord &r = records_[i];
+		if (r.state == CareState::booked && r.depart >= now) {
+			booked.push_back(i);
+			requests.push_back({ home_[r.id], clinic_[r.clinic].building, car_[r.id], plans_[i].there.period });
+		}
+	}
+	std::vector<TripPlan> plans(requests.size());
+	const Status st = mobility_->plan_trips(requests, plans.data());
+	for (size_t i = 0; st.ok() && i < booked.size(); ++i) {
+		CareRecord &r = records_[booked[i]];
+		if (plans[i].mode == TripMode::none) {
+			continue;
+		}
+		plans_[booked[i]].there = plans[i];
+		const uint32_t ready = r.slot - std::min(r.slot, early_s_);
+		const uint32_t depart = std::max(now, ready - std::min(ready, plans[i].time_s));
+		if (depart != r.depart) {
+			r.depart = depart;
+			push(depart / kSecondsPerMinute * kSecondsPerMinute, Step::depart, depart, booked[i]);
+		}
+	}
+	return st;
+}
+
 // Выезды следующей минуты. Кого нет дома — останется записан и пропустит приём.
 Status MedicineSim::depart(const std::vector<Event> &batch) {
 	std::vector<Errand> errands;
 	std::vector<uint32_t> index;
 	for (const Event &e : batch) {
 		const CareRecord &r = records_[e.index];
-		if (r.state != CareState::booked || r.depart != e.time) {
+		// Время выезда могло вернуться к прежнему после двух смен кордона: тогда событий два, одно за другим.
+		if (r.state != CareState::booked || r.depart != e.time || (!index.empty() && index.back() == e.index)) {
 			continue;
 		}
 		const TripPair &plans = plans_[e.index];
@@ -477,6 +508,12 @@ void MedicineSim::report(uint32_t now) {
 
 Status MedicineSim::step(uint32_t now) {
 	take_changes(now);
+	if (mobility_->cordon_changed_at() != cordon_seen_ && mobility_->cordon_changed_at() != kNoEvent) {
+		cordon_seen_ = mobility_->cordon_changed_at();
+		if (!records_.empty()) {
+			push(now, Step::replan, cordon_seen_, 0);
+		}
+	}
 	std::vector<Event> batch;
 	Status st = Status::success();
 	while (st.ok() && !events_.empty() && events_.front().boundary <= now) {
@@ -520,6 +557,9 @@ Status MedicineSim::step(uint32_t now) {
 				break;
 			case Step::book:
 				st = book(now, batch);
+				break;
+			case Step::replan:
+				st = replan(now);
 				break;
 			case Step::depart:
 				st = depart(batch);

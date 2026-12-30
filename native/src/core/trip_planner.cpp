@@ -16,7 +16,7 @@ namespace mesim {
 
 namespace {
 
-const char *const kTripModeNames[] = { "none", "walk", "car", "transit" };
+const char *const kTripModeNames[] = { "none", "walk", "car", "transit", "cordon" };
 
 struct GroupItem {
 	uint64_t key;
@@ -88,7 +88,7 @@ const char *trip_mode_name(TripMode mode) {
 PathKey trip_path_key(const RouteNetwork &net, const TripRequest &request, const TripPlan &plan) {
 	PathKey k;
 	k.tree = plan.tree;
-	k.origin = plan.tree == TransitTree::cell ? cell_key(net, net.endpoint_pos[request.from]) : request.from;
+	k.origin = tree_kind(plan.tree) == TransitTree::cell ? cell_key(net, net.endpoint_pos[request.from]) : request.from;
 	k.end_stop = plan.end_stop;
 	k.period = plan.period;
 	return k;
@@ -100,6 +100,7 @@ Status TripPlanner::build(const RouteNetwork &net) {
 		return Status::error(StatusCode::invalid_state, "планировщик поездок: сеть маршрутов не проверена");
 	}
 	crowd_.clear();
+	tag_ = 0;
 	Status st = car_.build(net);
 	if (st.ok()) {
 		net_ = &net;
@@ -181,7 +182,7 @@ TripPlan TripPlanner::choose(const TripRequest &r, const Car &car, bool transit,
 				(net.endpoint_parking[r.to] ? net.params.parking_s : 0);
 		return p;
 	}
-	const uint32_t walk = route_walk_s(net.params, route_distance(net.endpoint_pos[r.from], net.endpoint_pos[r.to]));
+	const uint32_t walk = route_walk_time(net, net.endpoint_pos[r.from], net.endpoint_pos[r.to]);
 	if (walk <= net.params.walk_only_max_s && (!transit || walk <= transit_s)) {
 		p.mode = TripMode::walk;
 		p.time_s = walk;
@@ -193,7 +194,7 @@ TripPlan TripPlanner::choose(const TripRequest &r, const Car &car, bool transit,
 		p.access_s = uint16_t(access_s);
 		p.egress_s = uint16_t(egress_s);
 		p.end_stop = end_stop;
-		p.tree = tree;
+		p.tree = tag_tree(tree, tag_);
 		return p;
 	}
 	if (walk <= net.params.walk_fallback_max_s) {
@@ -218,18 +219,26 @@ TripPlan TripPlanner::plan_one(RouteWorkspace &ws, const TripRequest &r) const {
 	const RoutePoint &dest = net.endpoint_pos[r.to];
 	uint8_t reasons = 0;
 	TransitTree tree = TransitTree::cell;
-	transit_seeds(net, cell_center(net, cell_key(net, origin)), cell_radius(net.params), ws.seeds);
-	bool ok = !ws.seeds.empty();
+	ws.bind(net);
+	ws.targets.clear();
+	add_targets(ws, net, dest);
+	const RoutePoint center = cell_center(net, cell_key(net, origin));
+	const bool usable = route_cell_usable(net, center, origin);
+	bool ok = true;
 	uint32_t end_stop = kRouteNone, egress = 0;
 	TransitPath path;
+	if (usable) {
+		transit_seeds(net, center, cell_radius(net.params), ws.seeds);
+		ok = !ws.seeds.empty();
+	}
 	if (!ok) {
 		reasons |= trip_no_access_stop;
 	} else {
-		ws.targets.clear();
-		add_targets(ws, net, dest);
-		ws.transit.run(ws.seeds, r.period, &ws.targets, crowd_row(r.period));
-		ok = path_from_tree(ws.transit, ws, dest, end_stop, egress, reasons) && ws.transit.extract(end_stop, path);
-		if (ok && route_distance(origin, net.stop_pos[path.start_stop]) > net.params.access_radius_m) {
+		if (usable) {
+			ws.transit.run(ws.seeds, r.period, &ws.targets, crowd_row(r.period));
+			ok = path_from_tree(ws.transit, ws, dest, end_stop, egress, reasons) && ws.transit.extract(end_stop, path);
+		}
+		if (!usable || (ok && route_walk_m(net, origin, net.stop_pos[path.start_stop]) > net.params.access_radius_m)) {
 			tree = TransitTree::origin;
 			reasons |= trip_origin_tree;
 			transit_seeds(net, origin, net.params.access_radius_m, ws.seeds);
@@ -242,7 +251,7 @@ TripPlan TripPlanner::plan_one(RouteWorkspace &ws, const TripRequest &r) const {
 	}
 	uint32_t access = 0, total = 0;
 	if (ok) {
-		access = route_walk_s(net.params, route_distance(origin, net.stop_pos[path.start_stop]));
+		access = route_walk_time(net, origin, net.stop_pos[path.start_stop]);
 		total = access + path.core_s + egress;
 	}
 	return choose(r, car, ok, total, access, egress, end_stop, tree, reasons);
@@ -251,6 +260,7 @@ TripPlan TripPlanner::plan_one(RouteWorkspace &ws, const TripRequest &r) const {
 void TripPlanner::reroute(RouteWorkspace &ws, uint32_t stop, uint32_t skip_route, uint8_t period, const uint32_t *to,
 		size_t n, TripPlan *plans, TransitPath *paths) const {
 	const RouteNetwork &net = *net_;
+	ws.bind(net);
 	transit_seeds(net, net.stop_pos[stop], net.params.access_radius_m, ws.seeds);
 	ws.targets.clear();
 	if (!ws.seeds.empty()) {
@@ -266,6 +276,7 @@ void TripPlanner::reroute(RouteWorkspace &ws, uint32_t stop, uint32_t skip_route
 
 void TripPlanner::reroute_tree(RouteWorkspace &ws, uint32_t stop, uint32_t skip_route, uint8_t period, StopTree &out) const {
 	const RouteNetwork &net = *net_;
+	ws.bind(net);
 	transit_seeds(net, net.stop_pos[stop], net.params.access_radius_m, ws.seeds);
 	ws.transit.run(ws.seeds, period, nullptr, crowd_row(period), skip_route);
 	ws.transit.save(period, !ws.seeds.empty(), out);
@@ -299,14 +310,14 @@ void TripPlanner::reroute_plans(const Tree &tree, bool seeded, RouteWorkspace &w
 			}
 		}
 		if (ok) {
-			access = route_walk_s(net.params, route_distance(from, net.stop_pos[path.start_stop]));
+			access = route_walk_time(net, from, net.stop_pos[path.start_stop]);
 			total = access + path.core_s + egress;
 		}
 		TripPlan &p = plans[i];
 		p = TripPlan();
 		p.period = period;
 		p.reasons = reasons;
-		const uint32_t walk = route_walk_s(net.params, route_distance(from, dest));
+		const uint32_t walk = route_walk_time(net, from, dest);
 		if ((walk <= net.params.walk_only_max_s && (!ok || walk <= total)) || (!ok && walk <= net.params.walk_fallback_max_s)) {
 			p.mode = TripMode::walk;
 			p.time_s = walk;
@@ -316,7 +327,7 @@ void TripPlanner::reroute_plans(const Tree &tree, bool seeded, RouteWorkspace &w
 			p.access_s = uint16_t(access);
 			p.egress_s = uint16_t(egress);
 			p.end_stop = end_stop;
-			p.tree = TransitTree::reroute;
+			p.tree = tag_tree(TransitTree::reroute, tag_);
 		} else {
 			p.reasons |= trip_walk_too_long;
 		}
@@ -367,6 +378,9 @@ Status TripPlanner::plan(const TripRequest *requests, size_t n, TripPlan *out, P
 			}
 		});
 	};
+	for (RouteWorkspace *w : ws) {
+		w->bind(net);
+	}
 	stats.trips = n;
 	auto cancelled = [&options]() { return options.cancel != nullptr && options.cancel->load(std::memory_order_relaxed); };
 	const Status cancel_status = Status::error(StatusCode::cancelled, "Планирование поездок прервано");
@@ -384,6 +398,7 @@ Status TripPlanner::plan(const TripRequest *requests, size_t n, TripPlan *out, P
 		cars[i] = car_trip(ws[w]->car, requests[i]);
 	});
 	std::vector<GroupItem> items;
+	std::vector<uint8_t> need_origin(n, 0);
 	for (size_t i = 0; i < n; ++i) {
 		const TripRequest &r = requests[i];
 		if (r.car) {
@@ -392,7 +407,12 @@ Status TripPlanner::plan(const TripRequest *requests, size_t n, TripPlan *out, P
 		if (r.car && cars[i].ds != kCarUnreachable) {
 			out[i] = choose(r, cars[i], false, 0, 0, 0, kRouteNone, TransitTree::cell, 0);
 		} else {
-			items.push_back(GroupItem{ cell_key(net, net.endpoint_pos[r.from]), r.period, uint32_t(i) });
+			const uint64_t key = cell_key(net, net.endpoint_pos[r.from]);
+			if (route_cell_usable(net, cell_center(net, key), net.endpoint_pos[r.from])) {
+				items.push_back(GroupItem{ key, r.period, uint32_t(i) });
+			} else {
+				need_origin[i] = 1;
+			}
 		}
 	}
 	stats.car_s = seconds_since(t0);
@@ -440,7 +460,6 @@ Status TripPlanner::plan(const TripRequest *requests, size_t n, TripPlan *out, P
 	std::vector<size_t> bounds = group_bounds(items);
 	const size_t groups = bounds.size() - 1;
 	stats.cell_trees = groups;
-	std::vector<uint8_t> need_origin(n, 0);
 	std::vector<uint64_t> settled(threads, 0);
 	for (size_t g0 = 0; g0 < groups; g0 += kGroupBatch) {
 		if (cancelled()) {
@@ -481,13 +500,13 @@ Status TripPlanner::plan(const TripRequest *requests, size_t n, TripPlan *out, P
 						reasons |= trip_transit_unreachable;  // не помещается в запись
 					}
 				}
-				if (ok && route_distance(origin, net.stop_pos[path->start_stop]) > net.params.access_radius_m) {
+				if (ok && route_walk_m(net, origin, net.stop_pos[path->start_stop]) > net.params.access_radius_m) {
 					need_origin[i] = 1;
 					continue;
 				}
 				uint32_t access = 0, total = 0;
 				if (ok) {
-					access = route_walk_s(net.params, route_distance(origin, net.stop_pos[path->start_stop]));
+					access = route_walk_time(net, origin, net.stop_pos[path->start_stop]);
 					total = access + path->core_s + egress;
 				}
 				out[i] = choose(r, cars[i], ok, total, access, egress, end_stop, TransitTree::cell, reasons);
@@ -495,7 +514,7 @@ Status TripPlanner::plan(const TripRequest *requests, size_t n, TripPlan *out, P
 					add_load(w, period, s.memo[memo]);
 				}
 				if (fill && out[i].mode == TripMode::transit) {
-					keep(s, found[gi], PathKey{ key, end_stop, uint8_t(period), TransitTree::cell }, memo);
+					keep(s, found[gi], PathKey{ key, end_stop, uint8_t(period), tag_tree(TransitTree::cell, tag_) }, memo);
 				}
 			}
 			memo_reset(s);
@@ -554,7 +573,7 @@ Status TripPlanner::plan(const TripRequest *requests, size_t n, TripPlan *out, P
 				uint32_t access = 0, total = 0;
 				if (ok) {
 					const TransitPath &path = s.memo[memo];
-					access = route_walk_s(net.params, route_distance(origin, net.stop_pos[path.start_stop]));
+					access = route_walk_time(net, origin, net.stop_pos[path.start_stop]);
 					total = access + path.core_s + egress;
 				}
 				out[i] = choose(r, cars[i], ok, total, access, egress, end_stop, TransitTree::origin, reasons);
@@ -562,7 +581,7 @@ Status TripPlanner::plan(const TripRequest *requests, size_t n, TripPlan *out, P
 					add_load(w, period, s.memo[memo]);
 				}
 				if (fill && out[i].mode == TripMode::transit) {
-					keep(s, found[gi], PathKey{ from, end_stop, uint8_t(period), TransitTree::origin }, memo);
+					keep(s, found[gi], PathKey{ from, end_stop, uint8_t(period), tag_tree(TransitTree::origin, tag_) }, memo);
 				}
 			}
 			memo_reset(s);
@@ -594,7 +613,8 @@ Status TripPlanner::plan(const TripRequest *requests, size_t n, TripPlan *out, P
 bool TripPlanner::rebuild(RouteWorkspace &ws, const TripRequest &r, const TripPlan &plan, TransitPath &out) const {
 	const RouteNetwork &net = *net_;
 	const RoutePoint &origin = net.endpoint_pos[r.from];
-	if (plan.tree == TransitTree::cell) {
+	ws.bind(net);
+	if (tree_kind(plan.tree) == TransitTree::cell) {
 		transit_seeds(net, cell_center(net, cell_key(net, origin)), cell_radius(net.params), ws.seeds);
 	} else {
 		transit_seeds(net, origin, net.params.access_radius_m, ws.seeds);
@@ -610,7 +630,7 @@ bool TripPlanner::rebuild(RouteWorkspace &ws, const TripRequest &r, const TripPl
 Status TripPlanner::acquire_path(RouteWorkspace &ws, const TripRequest &request, const TripPlan &plan, PathCache &cache,
 		uint32_t &slot) const {
 	slot = kRouteNone;
-	if (plan.mode != TripMode::transit || plan.tree == TransitTree::reroute) {
+	if (plan.mode != TripMode::transit || tree_kind(plan.tree) == TransitTree::reroute) {
 		return Status::error(StatusCode::invalid_argument, "путь в кеше по запросу есть только у плана поездки транспортом");
 	}
 	const PathKey key = trip_path_key(*net_, request, plan);
@@ -623,6 +643,38 @@ Status TripPlanner::acquire_path(RouteWorkspace &ws, const TripRequest &request,
 		slot = cache.insert(key, path);
 	}
 	cache.pin(slot);
+	return Status::success();
+}
+
+Status TripPlanner::expand_car(RouteWorkspace &ws, const RoutePoint &from, const RoutePoint &to, uint32_t a, uint32_t b,
+		uint32_t extra_s, uint32_t time_s, TripGeometry &out) const {
+	const RouteNetwork &net = *net_;
+	if (ws.car.df.size() != net.node_count()) {
+		car_.prepare(ws.car);
+	}
+	std::vector<uint32_t> arcs;
+	const uint32_t ds = car_.query_path(ws.car, a, b, arcs);
+	uint64_t sum = 0;
+	for (uint32_t k : arcs) {
+		sum += net.car_ds[k];
+		out.car_arcs.push_back(net.car_source[k]);
+	}
+	if (ds == kCarUnreachable || sum != ds || car_seconds(ds) + extra_s != time_s) {
+		return Status::error(StatusCode::invalid_state, "путь машины не согласован с планом");
+	}
+	TripLeg leg;
+	leg.kind = LegKind::car;
+	leg.first = uint32_t(out.points.size());
+	leg.duration_s = time_s;
+	out.points.push_back(from);
+	out.points.push_back(net.node_pos[a]);
+	for (uint32_t k : arcs) {
+		out.points.push_back(net.node_pos[net.car_to[k]]);
+	}
+	out.points.push_back(to);
+	leg.count = uint32_t(out.points.size()) - leg.first;
+	out.legs.push_back(leg);
+	out.time_s += time_s;
 	return Status::success();
 }
 
@@ -647,6 +699,7 @@ Status TripPlanner::expand(RouteWorkspace &ws, const TripRequest &r, const TripP
 	};
 	switch (plan.mode) {
 		case TripMode::none:
+		case TripMode::cordon:
 			return Status::success();
 		case TripMode::walk:
 			leg(LegKind::walk, plan.time_s);
@@ -654,30 +707,12 @@ Status TripPlanner::expand(RouteWorkspace &ws, const TripRequest &r, const TripP
 			add(to);
 			break;
 		case TripMode::car: {
-			if (ws.car.df.size() != net.node_count()) {
-				car_.prepare(ws.car);
-			}
-			const uint32_t a = net.endpoint_depart[r.from];
-			const uint32_t b = net.endpoint_arrive[r.to];
-			std::vector<uint32_t> arcs;
-			const uint32_t ds = car_.query_path(ws.car, a, b, arcs);
-			uint64_t sum = 0;
-			for (uint32_t k : arcs) {
-				sum += net.car_ds[k];
-				out.car_arcs.push_back(net.car_source[k]);
-			}
 			const uint32_t parking = (net.endpoint_parking[r.from] ? net.params.parking_s : 0) +
 					(net.endpoint_parking[r.to] ? net.params.parking_s : 0);
-			if (ds == kCarUnreachable || sum != ds || car_seconds(ds) + parking != plan.time_s) {
-				return Status::error(StatusCode::invalid_state, "путь машины не согласован с планом");
+			const Status st = expand_car(ws, from, to, net.endpoint_depart[r.from], net.endpoint_arrive[r.to], parking, plan.time_s, out);
+			if (!st.ok()) {
+				return st;
 			}
-			leg(LegKind::car, plan.time_s);
-			add(from);
-			add(net.node_pos[a]);
-			for (uint32_t k : arcs) {
-				add(net.node_pos[net.car_to[k]]);
-			}
-			add(to);
 			break;
 		}
 		case TripMode::transit: {

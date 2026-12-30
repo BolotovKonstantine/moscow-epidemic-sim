@@ -136,6 +136,7 @@ const PERSON_COLORS := {
 	"home": Color("#7d8a99"), "place": Color("#6a4fb3"), "outside": Color("#9a948c"), "visit": Color("#c2508a"),
 	"walk": Color("#1f9e6e"), "car": Color("#e0791f"), "wait": Color("#d62f2f"), "ride": Color("#2a6fd6"),
 	"return": Color("#8c1a1a"), "hospital": Color("#00808a"),
+	"post": Color("#7a4a12"),
 }
 # Истинная стадия болезни (#119, отладочный показ): S — бледная, чтобы были видны остальные.
 const STAGE_COLORS := {

@@ -3,8 +3,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
+#include "mesim/cordon.h"
+#include "mesim/geometry.h"
 #include "mesim/mobility.h"
 #include "mesim/population.h"
 #include "mesim/presence.h"
@@ -13,6 +16,7 @@
 
 // Указы мэра (#141, docs/measures.md): подготовка, вступление и отмена, деньги, усталость и решение каждого
 // жителя соблюдать меру. Маски действуют в TransmissionSim::set_masks (#142), удалённая работа — в RemoteWork (#143).
+// Кордоны (#144, docs/cordon.md): здесь их указы, посты и деньги, пути — cordon.h, очереди — mobility.h.
 // Состояние меняется лишь на границах интервалов и не зависит от порций времени, снимков и числа потоков.
 // Эталон — game/sim/measures/measures_reference.gd.
 
@@ -20,8 +24,8 @@ namespace mesim {
 
 class WorkerPool;
 
-enum class Measure : uint8_t { masks, remote, count };
-constexpr int kMeasures = static_cast<int>(Measure::count);
+enum class Measure : uint8_t { masks, remote, cordon };
+constexpr int kMeasures = 2;  // меры, которые каждый решает соблюдать; кордонов бывает несколько
 
 // Где действуют маски: биты видов групп; дома (бит 0) масок нет.
 constexpr uint8_t kMaskCollective = 1 << int(PresenceKind::collective);  // работа и учёба
@@ -32,6 +36,12 @@ constexpr uint8_t kMaskPlaces = kMaskCollective | kMaskVisit | kMaskRide;
 // Команды: target — Measure; у введения масок value — виды мест, иначе 0. Виды 1 и 2 — mobility.h.
 constexpr uint32_t kCommandDecree = 3;
 constexpr uint32_t kCommandRepeal = 4;
+// Кордон: ввести зону (value — номер из propose_cordon), снять указ target, поставить пост (value — узлы улицы:
+// a << 32 | b), снять пост (value — его номер в указе).
+constexpr uint32_t kCommandCordon = 5;
+constexpr uint32_t kCommandCordonRepeal = 6;
+constexpr uint32_t kCommandCordonPost = 7;
+constexpr uint32_t kCommandCordonPostOff = 8;
 
 constexpr int32_t kFatigueFull = 10000;       // усталости нет
 constexpr double kMaxMoneyDays = 1.0e6;       // суммы — в суточных единицах
@@ -56,6 +66,41 @@ struct MeasureSettings {
 
 Status check_measure_settings(const MeasureSettings &settings);
 
+struct CordonSettings {
+	double pass = 0.0;                    // доля работников с пропуском
+	uint32_t service_s = 9;               // проверка одного человека
+	double patience_h = 2.0;              // сколько ждут едущие из дома
+	uint32_t prepare_h = 24;              // затем до полуночи
+	double post_prepare_h = 6.0;
+	double area_min_km2 = 0.25, area_max_km2 = 25.0;
+	uint32_t max_zones = kMaxCordonZones, max_posts = kMaxCordonPosts;
+	MeasureSettings::Price zone, post;    // введение и сутки: за зону и за каждый пост
+	double new_post = 0.0;
+};
+
+Status check_cordon_settings(const CordonSettings &settings);
+
+struct CordonPostDecree {
+	PostSite site;
+	uint32_t from = 0, to = UINT32_MAX;   // берёт новые поездки в [from, to)
+	uint32_t number = kRouteNone;         // номер в Cordons, когда зона вступила
+};
+
+struct CordonDecree {
+	enum class State : uint8_t { preparing, active, over };
+	uint32_t index = 0;  // порядковый номер изданных указов
+	uint32_t from = 0;   // полночь вступления
+	State state = State::preparing;
+	bool ending = false;
+	Polygon polygon;
+	std::vector<CordonPostDecree> posts;
+
+	// Работает ли пост в секунду t; у готовящейся зоны — откроется ли вместе с ней.
+	bool working(size_t post, uint32_t t) const {
+		return posts[post].from <= (t > from ? t : from) && t < posts[post].to;
+	}
+};
+
 struct Decree {
 	uint32_t index = 0;  // порядковый номер изданных указов
 	uint32_t from = 0;   // секунда вступления
@@ -69,6 +114,9 @@ enum class DecreeEvent : uint8_t {
 	in_force,
 	repealed,
 	no_money,   // отменён в полночь: не хватило на сутки
+	refused,    // кордон или пост поставить нельзя
+	post_added,
+	post_removed,
 };
 const char *decree_event_name(DecreeEvent event);  // как в эталоне
 
@@ -107,14 +155,30 @@ public:
 			uint32_t interval_s, WorkerPool &pool);
 	bool active() const { return pool_ != nullptr; }
 
-	static bool is_command(uint32_t kind) { return kind == kCommandDecree || kind == kCommandRepeal; }
-	static Status check_command(const Command &command);
+	// Включить кордоны: после init; net живёт дольше объекта.
+	Status init_cordons(const CordonSettings &settings, const RouteNetwork &net, const uint8_t *worker);
+	bool has_cordons() const { return net_ != nullptr; }
+	// Проверить зону и улицы её постов (пары узлов) и запомнить для kCommandCordon. Точки — любые, зона — их оболочка.
+	Status propose_cordon(const Polygon &points, const std::vector<std::pair<uint32_t, uint32_t>> &streets, uint32_t &index);
+
+	static bool is_command(uint32_t kind) { return kind >= kCommandDecree && kind <= kCommandCordonPostOff; }
+	Status check_command(const Command &command) const;
 	// Граница интервала: сначала её команды в порядке приёма, затем begin. begin вызывается для каждой границы.
 	void apply_command(const Command &command);
 	void begin(uint32_t t);
 	// Состав масок или их места изменились на последней границе.
 	bool masks_changed() const { return masks_changed_; }
 	uint8_t mask_places() const { return state_[int(Measure::masks)].places; }
+
+	// Зоны или посты изменились; sync_cordons переносит посты, отдаёт действующие зоны и снимает признак.
+	bool cordons_changed() const { return cordons_changed_; }
+	std::vector<CordonZone> sync_cordons(Cordons &cordons, uint32_t t);
+	void number_posts(Cordons &cordons);
+	// Ближайшая после t смена зон или постов, если мэр больше ничего не издаст: её время, зоны и открытые посты.
+	// UINT32_MAX — смен не будет.
+	uint32_t next_cordons(uint32_t t, std::vector<CordonZone> &zones, std::vector<uint32_t> &open) const;
+	const std::vector<CordonDecree> &cordons() const { return cordons_; }  // все изданные, по номеру
+	const std::vector<uint64_t> &pass_bits() const { return pass_; }       // пропуск на работу
 
 	const Decree *in_force(Measure m) const { return state_[int(m)].active ? &state_[int(m)].now : nullptr; }
 	const Decree *preparing(Measure m) const { return state_[int(m)].pending ? &state_[int(m)].next : nullptr; }
@@ -125,7 +189,7 @@ public:
 	bool can_work_remotely(uint32_t id) const { return bit(eligible_, id); }
 	int32_t fatigue(Measure m) const;  // множитель соблюдения, 1/10 000
 	int64_t money() const { return money_; }
-	int64_t daily_cost() const;        // действующих указов
+	int64_t daily_cost(uint32_t t) const;  // указов и постов, действующих в секунду t
 
 	const std::vector<DecreeRecord> &log() const { return log_; }
 	const std::vector<BudgetDay> &budget() const { return budget_; }
@@ -162,6 +226,11 @@ private:
 	std::array<std::array<uint64_t, kBehaviorLevels * kSocioLevels>, kMeasures> threshold_{};  // ⌊P·2³²⌋
 	State state_[kMeasures];
 	std::vector<uint64_t> eligible_;
+	const RouteNetwork *net_ = nullptr;
+	CordonSettings cordon_;
+	std::vector<CordonDecree> proposals_, cordons_;
+	std::vector<uint64_t> pass_;
+	bool cordons_changed_ = false;
 	std::vector<DecreeRecord> log_;
 	std::vector<BudgetDay> budget_;
 	std::vector<ComplianceEstimate> estimates_;
@@ -172,6 +241,9 @@ private:
 	}
 	int64_t cost(int m, const Decree &decree) const;
 	void note(uint32_t t, DecreeEvent event, uint32_t index, int m);
+	int64_t cost(const CordonDecree &decree, uint32_t t) const;
+	CordonDecree *cordon(uint32_t index);
+	void apply_cordon(const Command &command);
 	void midnight(uint32_t t);
 	void recompute(uint32_t t, int m);
 	void estimate(uint32_t t, int m);

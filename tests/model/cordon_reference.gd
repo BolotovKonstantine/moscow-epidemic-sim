@@ -9,6 +9,7 @@ extends SceneTree
 # Запуск: godot --headless --path game --script ../tests/model/cordon_reference.gd
 
 const Geometry := preload("res://sim/measures/cordon_planner.gd")
+const MobilityPlanner := preload("res://sim/mobility/mobility_planner.gd")
 const Measures := preload("res://sim/measures/measures_reference.gd")
 const Mobility := preload("res://sim/mobility/mobility_reference.gd")
 const MobilityScene := preload("res://sim/mobility/mobility_scene.gd")
@@ -63,6 +64,10 @@ func _test_geometry() -> void:
 	same(Geometry.clip(SQUARE, [-100.0, 0.0], [0.0, -100.0]), [], "мимо угла")
 	# Из (−100, 25) в (200, 25): снизу до углов (0, 0) и (100, 0) короче, чем сверху.
 	check(absf(Geometry.around(SQUARE, [-100.0, 25.0], [200.0, 25.0]) - (100.0 + 2.0 * sqrt(100.0 * 100.0 + 25.0 * 25.0))) < 1e-9, "обход")
+	# Две зоны 400 × 2000 м поперёк пути: общий обход идёт вдоль их верхних сторон.
+	var box := func(x: float) -> Array: return [[x - 200.0, -1000.0], [x + 200.0, -1000.0], [x + 200.0, 1000.0], [x - 200.0, 1000.0]]
+	var pair := Geometry.new(MobilityPlanner.new(_scene([])), [box.call(-1000.0), box.call(1000.0)], [], 9)
+	check(absf(pair.walk_m([-2000.0, 0.0], [2000.0, 0.0]) - (2400.0 + 2.0 * sqrt(800.0 * 800.0 + 1000.0 * 1000.0))) < 1e-6, "обход двух зон")
 	check(Measures._overlap(SQUARE, [[100.0, 0.0], [200.0, 0.0], [200.0, 50.0]]) and not Measures._overlap(SQUARE, [[101.0, 0.0], [200.0, 0.0], [200.0, 50.0]]), "касание зон — пересечение")
 
 

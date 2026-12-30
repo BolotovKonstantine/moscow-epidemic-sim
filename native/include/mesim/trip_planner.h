@@ -16,7 +16,9 @@
 
 namespace mesim {
 
-enum class TripMode : uint8_t { none, walk, car, transit };
+// cordon — через посты кордона (#144): участки — CordonTrip, их вид — любой из остальных.
+enum class TripMode : uint8_t { none, walk, car, transit, cordon };
+constexpr int kTripModes = 5;
 
 const char *trip_mode_name(TripMode mode);
 
@@ -76,7 +78,7 @@ struct PlanOptions {
 
 struct PlanStats {
 	uint64_t trips = 0;
-	uint64_t by_mode[4] = {};
+	uint64_t by_mode[kTripModes] = {};
 	uint64_t reasons[8] = {};  // число поездок с каждым флагом TripReason (по номеру бита)
 	uint64_t car_queries = 0;
 	uint64_t cell_trees = 0;
@@ -102,6 +104,8 @@ struct RouteWorkspace {
 	std::vector<uint8_t> memo_kept;  // путь уже передан в кеш
 	std::vector<uint32_t> memo_stops;
 	explicit RouteWorkspace(const RouteNetwork &net) : transit(net), memo_at(net.stop_count(), kRouteNone) {}
+	// Сети кордонов (#144) того же размера: буферы общие.
+	void bind(const RouteNetwork &net) { transit.bind(net); }
 };
 
 // Участок раскрытого пути: точки [first, first + count) в TripGeometry::points.
@@ -130,6 +134,9 @@ public:
 	Status build(const RouteNetwork &net);
 	const RouteNetwork &network() const { return *net_; }
 	const CarRouter &car() const { return car_; }
+	// Метка сети кордона (tag_tree) в планах и ключах путей; ставится сразу после build.
+	void set_tag(uint8_t tag) { tag_ = tag; }
+	uint8_t tag() const { return tag_; }
 
 	// Спланировать n поездок. Результат побитово не зависит от числа потоков и порядка запросов.
 	Status plan(const TripRequest *requests, size_t n, TripPlan *out, PathCache *cache, const PlanOptions &options,
@@ -174,6 +181,10 @@ public:
 	// пересадки и отход, пешком — по прямой. Время участков в сумме равно времени плана.
 	Status expand(RouteWorkspace &ws, const TripRequest &request, const TripPlan &plan, PathCache &cache,
 			TripGeometry &out) const;
+	// Путь машины между узлами a и b с концами в from и to; extra_s — время сверх дорог (парковки, половины улицы
+	// поста). invalid_state, если время не совпало с time_s.
+	Status expand_car(RouteWorkspace &ws, const RoutePoint &from, const RoutePoint &to, uint32_t a, uint32_t b, uint32_t extra_s,
+			uint32_t time_s, TripGeometry &out) const;
 	// Часть транспорта expand: подход от from к начальной остановке, поездки с пересадками и отход к
 	// to с данными временами подхода и отхода; ожидание каждой посадки — ⌊интервал периода / 2⌋.
 	// Дописывает участки в out (для нового пути после предела ожидания #44 — от остановки ожидания).
@@ -184,6 +195,7 @@ private:
 	const RouteNetwork *net_ = nullptr;
 	CarRouter car_;
 	std::vector<float> crowd_;  // [период × позиции] или пусто
+	uint8_t tag_ = 0;
 
 	const float *crowd_row(uint32_t period) const {
 		return crowd_.empty() ? nullptr : crowd_.data() + size_t(period) * net_->pos_count();

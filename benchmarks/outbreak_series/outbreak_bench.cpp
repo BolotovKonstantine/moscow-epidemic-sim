@@ -54,8 +54,44 @@ void print_quantiles(const char *name, std::vector<T> v) {
 }
 
 // «10:masks:cvr,20:remote,40:-masks»: в начале суток 10 ввести маски (c — коллективы, v — посещения, r — транспорт),
-// 20 — удалённую работу, 40 — отменить маски.
-bool parse_decrees(const std::string &text, std::vector<Command> &out) {
+// 20 — удалённую работу, 40 — отменить маски. «10:cordon:2500:8» — кордон-квадрат с половиной стороны 2500 м вокруг
+// участка 2 км с наибольшим числом домов жителей и восемью постами по кругу; «40:-cordon:0» — снять указ 0.
+bool parse_cordon(Session &session, const std::string &args, Command &c) {
+	if (c.kind == kCommandRepeal) {
+		c.kind = kCommandCordonRepeal;
+		c.target = uint32_t(std::strtoul(args.c_str(), nullptr, 10));
+		return !args.empty();
+	}
+	double half = 0.0;
+	unsigned posts = 0;
+	if (std::sscanf(args.c_str(), "%lf:%u", &half, &posts) != 2) {
+		return false;
+	}
+	Snapshot snap;
+	session.fill_snapshot(SnapshotRequest(), snap);  // в полночь начала почти все дома
+	const size_t best = size_t(std::max_element(snap.tile_present.begin(), snap.tile_present.end()) - snap.tile_present.begin());
+	const double x = (double(snap.tile_x0) + double(best % snap.tile_nx) + 0.5) * kSnapshotTileM;
+	const double y = (double(snap.tile_y0) + double(best / snap.tile_nx) + 0.5) * kSnapshotTileM;
+	const Polygon zone = { { x - half, y - half }, { x + half, y - half }, { x + half, y + half }, { x - half, y + half } };
+	std::vector<PostSite> sites = session.cordon_streets(zone);
+	std::sort(sites.begin(), sites.end(), [&](const PostSite &a, const PostSite &b) {
+		return std::atan2(a.pos.y - y, a.pos.x - x) < std::atan2(b.pos.y - y, b.pos.x - x);
+	});
+	std::vector<std::pair<uint32_t, uint32_t>> streets;
+	for (unsigned i = 0; i < posts && posts <= sites.size(); ++i) {
+		const PostSite &s = sites[i * sites.size() / posts];
+		streets.push_back({ s.inner, s.outer });
+	}
+	uint32_t index = 0;
+	const Status st = session.propose_cordon(zone, streets, index);
+	std::fprintf(stderr, "кордон вокруг (%.0f, %.0f): улиц через границу %zu, постов %zu. %s\n", x, y, sites.size(), streets.size(), st.message.c_str());
+	c.kind = kCommandCordon;
+	c.target = 0;
+	c.value = index;
+	return st.ok();
+}
+
+bool parse_decrees(Session &session, const std::string &text, std::vector<Command> &out) {
 	for (size_t at = 0; at < text.size();) {
 		const size_t end = std::min(text.find(',', at), text.size());
 		const std::string item = text.substr(at, end - at);
@@ -72,6 +108,13 @@ bool parse_decrees(const std::string &text, std::vector<Command> &out) {
 		const std::string name = rest;
 		const size_t colon = name.find(':');
 		const std::string measure = name.substr(0, colon);
+		if (measure == "cordon") {
+			if (colon == std::string::npos || !parse_cordon(session, name.substr(colon + 1), c)) {
+				return false;
+			}
+			out.push_back(c);
+			continue;
+		}
 		if (measure != "masks" && measure != "remote") {
 			return false;
 		}
@@ -83,7 +126,7 @@ bool parse_decrees(const std::string &text, std::vector<Command> &out) {
 			}
 			c.value |= place;
 		}
-		if (!MeasuresSim::check_command(c).ok()) {
+		if (!MeasuresSim().check_command(c).ok()) {
 			return false;
 		}
 		out.push_back(c);
@@ -130,10 +173,6 @@ int main(int argc, char **argv) {
 	}
 	std::vector<Command> decrees;
 	const std::string policy = argc > 9 && std::string(argv[9]) != "-" ? argv[9] : "";
-	if (!parse_decrees(policy, decrees)) {
-		std::fprintf(stderr, "указы: сутки:masks:cvr, сутки:remote, сутки:-masks через запятую\n");
-		return 2;
-	}
 	Session session;
 	SessionReport report;
 	auto t0 = std::chrono::steady_clock::now();
@@ -149,6 +188,10 @@ int main(int argc, char **argv) {
 			report.plans_from_store ? "true" : "false");
 	std::printf("  \"contact_rate_per_h\": [%g, %g, %g, %g],\n", rate[0], rate[1], rate[2], rate[3]);
 	std::printf("  \"decrees\": \"%s\",\n", policy.c_str());
+	if (!parse_decrees(session, policy, decrees)) {
+		std::fprintf(stderr, "указы через запятую: сутки:masks:cvr, сутки:remote, сутки:cordon:полсторона:постов, сутки:-masks, сутки:-cordon:номер\n");
+		return 2;
+	}
 	for (const Command &c : decrees) {
 		int64_t applied = 0;
 		st = session.submit(c, applied);
@@ -160,11 +203,16 @@ int main(int argc, char **argv) {
 	t0 = std::chrono::steady_clock::now();
 	for (uint32_t d = 1; d <= days; ++d) {
 		const auto day_start = std::chrono::steady_clock::now();
-		st = session.advance_to(int64_t(d) * kDay);
+		// Первый интервал суток отдельно: в полночь вступают указы.
+		st = session.advance_to(int64_t(d - 1) * kDay + session.interval_s());
+		const double midnight_s = seconds_since(day_start);
+		if (st.ok()) {
+			st = session.advance_to(int64_t(d) * kDay);
+		}
 		if (!st.ok()) {
 			return fail(st);
 		}
-		std::fprintf(stderr, "сутки %u: %.1f с, заражены %llu\n", d, seconds_since(day_start),
+		std::fprintf(stderr, "сутки %u: %.1f с (первые 5 мин — %.2f с), заражены %llu\n", d, seconds_since(day_start), midnight_s,
 				(unsigned long long)(session.persons() - session.disease().counts()[int(Stage::S)]));
 	}
 	const double run_s = seconds_since(t0);
@@ -173,10 +221,21 @@ int main(int argc, char **argv) {
 	for (size_t i = 0; i < measures.log().size(); ++i) {
 		const DecreeRecord &r = measures.log()[i];
 		std::printf("%s[%.2f, \"%s\", \"%s\", %.1f]", i ? ", " : "", double(r.time) / kDay, decree_event_name(r.event),
-				r.measure == Measure::masks ? "masks" : "remote", double(r.money) / 1000.0);
+				r.measure == Measure::masks ? "masks" : r.measure == Measure::remote ? "remote" : "cordon", double(r.money) / 1000.0);
 	}
 	std::printf("],\n  \"complying_now\": [%u, %u], \"skipped_trips\": %llu,\n", measures.complying(Measure::masks),
 			measures.complying(Measure::remote), (unsigned long long)session.mobility().stats().skipped);
+
+	const MobilityStats &moves = session.mobility().stats();
+	const Cordons::Stats &zones = session.cordons().stats();
+	std::printf("  \"cordon\": {\"network_s\": %.2f, \"networks\": %u, \"plan_s\": %.2f, \"change_s\": %.2f, \"prepared\": %u, \"crossing_plans\": %llu, \"no_pass_plans\": %llu, \"replanned\": %llu, "
+				"\"denied\": %llu, \"denied_work\": %llu, \"free_ways\": %llu, \"post_passed\": %llu, \"post_cancelled\": %llu, \"post_wait_min\": %.1f, "
+				"\"max_post_queue\": %llu, \"memory_mb\": %.1f, \"total_memory_mb\": %.1f},\n",
+			zones.network_s, zones.networks, zones.plan_s, zones.change_s, zones.prepared, (unsigned long long)zones.crossing, (unsigned long long)zones.denied,
+			(unsigned long long)zones.replanned, (unsigned long long)moves.denied, (unsigned long long)moves.denied_work,
+			(unsigned long long)moves.free_ways, (unsigned long long)moves.post_passed, (unsigned long long)moves.post_cancelled,
+			double(moves.post_wait_s) / 60.0 / double(std::max<uint64_t>(moves.post_passed, 1)), (unsigned long long)moves.max_post_queue,
+			double(session.memory_parts().cordons) / 1e6, double(session.memory_bytes()) / 1e6);
 
 	// Заражённые по времени: источник всегда записан раньше того, кого он заразил, или в ту же секунду.
 	const TransmissionSim &transmission = session.transmission();

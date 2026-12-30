@@ -31,7 +31,7 @@ const HEALTH := {"robust": "крепкое", "typical": "обычное", "chron
 const BEHAVIOR := {"careless": "беспечное", "average": "среднее", "careful": "осторожное", "strict": "строгое"}
 const TRIP_KINDS := {"outbound": "на место занятий", "back": "домой", "visit": "на посещение", "visit_back": "домой с посещения",
 	"clinic": "к врачу", "clinic_back": "домой от врача"}
-const TRIP_MODES := {"walk": "пешком", "car": "на машине", "transit": "транспортом", "none": "нет пути"}
+const TRIP_MODES := {"walk": "пешком", "car": "на машине", "transit": "транспортом", "cordon": "через пост кордона", "none": "нет пути"}
 const TRANSIT_MODES := {
 	"bus": "автобус", "share_taxi": "маршрутка", "trolleybus": "троллейбус", "tram": "трамвай", "light_rail": "лёгкое метро",
 	"monorail": "монорельс", "train": "электричка", "subway": "метро",
@@ -52,6 +52,7 @@ const BED_EVENTS := {
 	"discharge": "выписан домой", "death": "умер в больнице",
 }
 const CHAIN_SHOWN := 8         # звеньев цепочки заражения в карточке
+const MODES: Array[String] = ["none", "walk", "car", "transit", "cordon"]   # TripMode ядра
 const ARRIVED := {"home": "дома", "place": "на месте занятий", "outside": "вне региона", "visit": "на посещении", "hospital": "в больнице"}
 const PLACE_UNKNOWN := 0xFFFFFFFE   # kPlaceUnknown ядра: место нужно, но не назначено
 
@@ -301,6 +302,8 @@ static func _where(p: Dictionary, clock: Callable) -> String:
 			return "ждёт на остановке: %s" % mode
 		"ride":
 			return "едет: %s" % mode
+		"post":
+			return "ждёт проверки на посту кордона"
 		"return":
 			return "возвращается до %s" % clock.call(int(p.a))
 	return UNKNOWN
@@ -313,7 +316,7 @@ static func _trip(trip: Dictionary, clock: Callable) -> PackedStringArray:
 		return lines
 	var head := "[b]Поездка[/b]: " if trip.get("current", false) else "[b]Следующая поездка[/b]: %s, " % clock.call(int(trip.depart))
 	if trip.get("returning", false):
-		lines.append(head + "возвращается, не дождавшись транспорта")
+		lines.append(head + "возвращается, не дождавшись")
 	else:
 		lines.append(head + "%s, %s" % [TRIP_KINDS.get(trip.get("kind", ""), UNKNOWN), TRIP_MODES.get(mode, mode)])
 	if trip.get("rerouted", false):
@@ -353,7 +356,7 @@ static func _record(r: Dictionary, routes: Dictionary, clock: Callable) -> Strin
 	match r.event:
 		"depart":
 			text = "выход %s, %s" % [TRIP_KINDS.get(TRIP_KINDS.keys()[clampi(int(r.b), 0, 5)], ""),
-				TRIP_MODES.get(["none", "walk", "car", "transit"][clampi(int(r.a), 0, 3)], "")]
+				TRIP_MODES.get(MODES[clampi(int(r.a), 0, 4)], "")]
 		"queue":
 			text = "на остановке: %s" % route.call(int(r.a))
 		"board":
@@ -370,8 +373,18 @@ static func _record(r: Dictionary, routes: Dictionary, clock: Callable) -> Strin
 			text = "забрали в больницу"
 		"discharged":
 			text = "выписан из больницы домой"
+		"denied":
+			text = "не поехал: кордон, %s" % ("нет пропуска" if int(r.a) == 0 else "нет пути через посты")
+		"free_way":
+			text = "отпущен домой через границу кордона"
+		"post_queue":
+			text = "в очереди на посту кордона"
+		"post_pass":
+			text = "прошёл пост кордона"
+		"post_cancel":
+			text = "не дождался проверки на посту"
 		"reroute":
-			text = "новый путь: %s" % TRIP_MODES.get(["none", "walk", "car", "transit"][clampi(int(r.a), 0, 3)], "")
+			text = "новый путь: %s" % TRIP_MODES.get(MODES[clampi(int(r.a), 0, 4)], "")
 		_:
 			text = str(r.event)
 	return "%s · %s" % [time, text]

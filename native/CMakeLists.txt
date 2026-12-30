@@ -79,6 +79,10 @@ target_include_directories(mesim_measures_tests PRIVATE src/core)
 target_compile_options(mesim_measures_tests PRIVATE ${MESIM_FLAGS})
 target_link_libraries(mesim_measures_tests PRIVATE mesim_core)
 
+add_executable(mesim_cordon_tests tests/cordon_tests.cpp)
+target_compile_options(mesim_cordon_tests PRIVATE ${MESIM_FLAGS})
+target_link_libraries(mesim_cordon_tests PRIVATE mesim_core)
+
 add_executable(mesim_load_city ../benchmarks/city_load/load_city.cpp)
 target_compile_options(mesim_load_city PRIVATE ${MESIM_FLAGS})
 target_link_libraries(mesim_load_city PRIVATE mesim_core)
@@ -135,3 +139,4 @@ add_test(NAME disease_tests COMMAND mesim_disease_tests ${CMAKE_CURRENT_SOURCE_D
 add_test(NAME transmission_tests COMMAND mesim_transmission_tests ${CMAKE_CURRENT_SOURCE_DIR}/../tests/scenarios ${CMAKE_CURRENT_SOURCE_DIR}/../tests/fixtures/sim_mini)
 add_test(NAME measures_tests COMMAND mesim_measures_tests ${CMAKE_CURRENT_SOURCE_DIR}/../tests/scenarios)
 add_test(NAME population_tests COMMAND mesim_population_tests ${CMAKE_CURRENT_SOURCE_DIR}/../tests/fixtures/sim_mini)
+add_test(NAME cordon_tests COMMAND mesim_cordon_tests ${CMAKE_CURRENT_SOURCE_DIR}/../tests/fixtures/sim_mini)
