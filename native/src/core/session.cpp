@@ -63,7 +63,7 @@ Status parse_scenario(const std::string &text, ScenarioConfig &out) {
 		return scenario_error("ожидается объект");
 	}
 	static const char *const kKnown[] = { "format", "schema_version", "name", "package", "seed", "start_weekday",
-		"interval_s", "days", "journal_ids", "disease", "medicine" };
+		"interval_s", "days", "journal_ids", "disease", "medicine", "measures" };
 	for (const auto &member : root.members) {
 		if (std::find_if(std::begin(kKnown), std::end(kKnown), [&](const char *k) { return member.first == k; }) ==
 				std::end(kKnown)) {
@@ -170,7 +170,19 @@ Status parse_scenario(const std::string &text, ScenarioConfig &out) {
 		if (st.ok() && out.medicine.has_reports && schema->magnitude < 5) {
 			return scenario_error("medicine.report_delay_h — с версии схемы 5");
 		}
-		return st;
+		if (!st.ok()) {
+			return st;
+		}
+	}
+	if (const json::Value *measures = root.get("measures")) {
+		if (schema->magnitude < 6) {
+			return scenario_error("measures — с версии схемы 6");
+		}
+		if (!out.has_disease) {
+			return scenario_error("measures — только вместе с disease");
+		}
+		out.has_measures = true;
+		return parse_measures(*measures, out.measures);
 	}
 	return Status::success();
 }
@@ -251,6 +263,7 @@ struct Session::State {
 	IllnessTrips illness;
 	TransmissionSim transmission;
 	MedicineSim medicine;
+	MeasuresSim measures;
 	std::vector<uint32_t> clinics;  // здания поликлиник пакета, если медицина есть в сценарии
 	std::vector<HospitalSite> hospitals;
 	uint32_t patient = kNoSource;
@@ -331,6 +344,19 @@ struct Session::State {
 	Status choose_patient(uint32_t patients);
 	Status start_disease();
 	Status start_medicine();
+	Status start_measures();
+	// Модель для часов: решения мэра вступают на границе интервала раньше его поездок.
+	void apply_command(const Command &command) {
+		if (MeasuresSim::is_command(command.kind)) {
+			measures.apply_command(command);
+		} else {
+			sim.apply_command(command);
+		}
+	}
+	Status run_interval(int64_t begin, int64_t end) {
+		measures.begin(uint32_t(begin));
+		return sim.run_interval(begin, end);
+	}
 	bool has_medicine() const { return scenario.has_disease && scenario.has_medicine; }
 };
 
@@ -506,6 +532,16 @@ Status Session::State::start_medicine() {
 		sim.set_trip_gate(&medicine);
 	}
 	return st;
+}
+
+Status Session::State::start_measures() {
+	const size_t n = population.persons();
+	std::vector<uint8_t> worker(n);
+	for (size_t id = 0; id < n; ++id) {
+		worker[id] = Role(population.role[id]) == Role::worker && has_regular_trips(trips.pop, uint32_t(id));
+	}
+	return measures.init(scenario.measures, disease_seed, population.profile.data(), worker.data(), n, scenario.clock.interval_s,
+			sim.workers());
 }
 
 Session::Session() = default;
@@ -805,6 +841,9 @@ Status Session::create(const std::string &package_dir, const ScenarioConfig &sce
 	if (st.ok() && s->has_medicine()) {
 		st = s->start_medicine();
 	}
+	if (st.ok() && scenario.has_disease && scenario.has_measures) {
+		st = s->start_measures();
+	}
 	if (!st.ok()) {
 		return fail(st);
 	}
@@ -853,6 +892,13 @@ Status Session::submit(const Command &command, int64_t &applied_at) {
 	if (command.time >= end_time()) {
 		return Status::error(StatusCode::invalid_state, "Команда после конца сценария");
 	}
+	if (MeasuresSim::is_command(command.kind)) {
+		if (!s_->measures.active()) {
+			return Status::error(StatusCode::invalid_argument, "Указ: в сценарии нет мер");
+		}
+		const Status valid = MeasuresSim::check_command(command);
+		return valid.ok() ? s_->clock.submit(command, applied_at) : valid;
+	}
 	if ((command.kind != kCommandJournalOn && command.kind != kCommandJournalOff) || command.target >= persons()) {
 		return Status::error(StatusCode::invalid_argument, "Команда: неизвестный вид или житель");
 	}
@@ -874,7 +920,7 @@ Status Session::advance_to(int64_t time) {
 	if (time > end_time()) {
 		return Status::error(StatusCode::invalid_argument, "Сессия: время после конца сценария");
 	}
-	return s_->clock.advance_to(time, s_->sim);
+	return s_->clock.advance_to(time, *s_);
 }
 
 bool Session::conserved() const {
@@ -916,6 +962,11 @@ const MedicineSim &Session::medicine() const {
 	return s_ ? s_->medicine : empty;
 }
 
+const MeasuresSim &Session::measures() const {
+	static const MeasuresSim empty;
+	return s_ ? s_->measures : empty;
+}
+
 uint32_t Session::patient_zero() const {
 	return s_ ? s_->patient : kNoSource;
 }
@@ -932,6 +983,7 @@ uint64_t Session::state_hash() const {
 	if (s_->has_medicine()) {
 		h ^= s_->medicine.state_hash() * 0xA0761D6478BD642Full;
 	}
+	h ^= s_->measures.state_hash() * 0xE7037ED1A0B428DBull;
 	return h ^ (uint64_t(s_->clock.now()) * 0xC2B2AE3D27D4EB4Full);
 }
 
@@ -957,7 +1009,7 @@ SessionMemory Session::memory_parts() const {
 	m.path_cache = s.cache ? s.cache->allocated_bytes() : 0;
 	if (s.scenario.has_disease) {
 		m.disease = s.disease.memory_bytes() + s.transmission.memory_bytes() + s.illness.memory_bytes() +
-				s.medicine.memory_bytes();
+				s.medicine.memory_bytes() + s.measures.memory_bytes();
 	}
 	m.snapshot_index = (s.endpoint_xy.capacity() + s.stop_xy.capacity()) * sizeof(float) +
 			(s.endpoint_tile.capacity() + s.stop_tile.capacity()) * sizeof(uint32_t) +

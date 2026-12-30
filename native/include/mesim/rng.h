@@ -27,6 +27,8 @@ enum class RngStream : uint32_t {
 	behavior = 7,      // решение остаться дома при симптомах (#114)
 	patient_zero = 8,  // выбор нулевого пациента (#115)
 	medicine = 9,      // обращение к врачу, задержка записи, анализ, задержка результата (#116)
+	measures = 10,     // соблюдение мер, пригодность к удалённой работе (#141)
+	estimate = 11,     // выборка жителей для оценки соблюдения (#141)
 };
 
 // Состояние случайности сессии целиком: скрытого состояния у генератора нет, розыгрыш — функция
@@ -96,11 +98,11 @@ inline uint64_t probability_threshold(double p) {
 
 // Последовательные розыгрыши одной сущности: счётчик (id, номер розыгрыша, slot, sub).
 // Номер розыгрыша растёт с каждым вызовом, поэтому результат зависит только от сущности,
-// слотов и числа уже сделанных розыгрышей, а не от порядка обхода сущностей.
+// слотов и числа уже сделанных розыгрышей, а не от порядка обхода сущностей. first — номер первого.
 class RngDraws {
 public:
-	RngDraws(uint64_t key, uint32_t id, uint32_t slot, uint32_t sub) :
-			key_{ { uint32_t(key), uint32_t(key >> 32) } }, id_(id), slot_(slot), sub_(sub) {}
+	RngDraws(uint64_t key, uint32_t id, uint32_t slot, uint32_t sub, uint32_t first = 0) :
+			key_{ { uint32_t(key), uint32_t(key >> 32) } }, id_(id), n_(first), slot_(slot), sub_(sub) {}
 
 	// Старшие 32 бита розыгрыша, r в [0, 2³²).
 	uint32_t next_u32() {
@@ -137,7 +139,7 @@ public:
 private:
 	PhiloxKey key_;
 	uint32_t id_;
-	uint32_t n_ = 0;
+	uint32_t n_;
 	uint32_t slot_;
 	uint32_t sub_;
 };

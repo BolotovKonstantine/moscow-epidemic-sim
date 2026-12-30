@@ -69,7 +69,7 @@ void test_parse() {
 	CHECK(code(scenario_text("", "\"id\": \"x\", \"hash\": \"y\"")) == StatusCode::format_error);
 	CHECK(code(scenario_text("", "\"id\": \"\"")) == StatusCode::format_error);
 	CHECK(code("{\"format\": \"other\", \"schema_version\": 1}") == StatusCode::format_error);
-	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 6}") == StatusCode::version_mismatch);
+	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 7}") == StatusCode::version_mismatch);
 	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 1, \"package\": {\"id\": \"x\"}, \"seed\": -1, \"days\": 1}") ==
 			StatusCode::format_error);
 	CHECK(code("{\"format\": \"mesim-scenario\", \"schema_version\": 1, \"package\": {\"id\": \"x\"}, \"seed\": 1, \"days\": 0}") ==
@@ -1007,6 +1007,117 @@ void test_outbreak(const std::string &fixture, const std::string &tmp, const std
 			(unsigned long long)dead_detected);
 }
 
+const char *const kMeasuresJson = R"(,
+  "measures": {
+    "value_kind": "game_setting",
+    "compliance": {"careless": 0.3, "average": 0.6, "careful": 0.85, "strict": 0.95},
+    "fatigue": {"grace_days": 14, "per_day": 0.01, "floor": 0.5},
+    "masks": {"capability": {"low": 0.8, "middle": 0.9, "upper_middle": 1, "high": 1}, "source_factor": 0.5, "receiver_factor": 0.7, "prepare_h": 24},
+    "remote": {"eligible": {"low": 0.1, "middle": 0.3, "upper_middle": 0.5, "high": 0.6}, "prepare_h": 48},
+    "budget": {"start": 60, "income": 0.2, "masks": {"intro": 2, "daily": 0.3}, "remote": {"intro": 5, "daily": 0.5}},
+    "estimate_sample": 1000
+  }
+})";
+
+std::string measures_text(const std::string &scenarios, const std::string &from = "", const std::string &to = "") {
+	std::string text = epidemic_text(scenarios, "\"schema_version\": 5", "\"schema_version\": 6");
+	text.erase(text.rfind('}'));
+	text.erase(text.find_last_not_of(" \n") + 1);
+	text += kMeasuresJson;
+	const size_t at = text.rfind(from);
+	CHECK(at != std::string::npos);
+	return at == std::string::npos ? text : text.replace(at, from.size(), to);
+}
+
+void test_parse_measures(const std::string &scenarios) {
+	ScenarioConfig sc;
+	const Status st = parse_scenario(measures_text(scenarios), sc);
+	CHECK(st.ok() && sc.has_measures && sc.has_medicine);
+	if (!st.ok()) {
+		std::fprintf(stderr, "%s\n", st.message.c_str());
+		return;
+	}
+	const MeasureSettings &m = sc.measures;
+	CHECK(m.compliance[2] == 0.85 && m.mask_capability[0] == 0.8 && m.remote_eligible[3] == 0.6 && m.grace_days == 14);
+	CHECK(m.fatigue_per_day == 0.01 && m.fatigue_floor == 0.5 && m.mask_source == 0.5 && m.mask_receiver == 0.7);
+	CHECK(m.prepare_h[0] == 24 && m.prepare_h[1] == 48 && m.budget_start == 60.0 && m.budget_income == 0.2);
+	CHECK(m.price[0].intro == 2.0 && m.price[1].daily == 0.5 && m.estimate_sample == 1000);
+	struct Case {
+		const char *from, *to, *field;
+	};
+	const Case cases[] = {
+		{ "\"schema_version\": 6", "\"schema_version\": 5", "measures" },
+		{ "\"value_kind\": \"game_setting\"", "\"value_kind\": \"observed\"", "measures.value_kind" },
+		{ "\"careful\": 0.85", "\"careful\": 1.85", "measures.compliance.careful" },
+		{ "\"floor\": 0.5", "\"floor\": -1", "measures.fatigue.floor" },
+		{ "\"source_factor\": 0.5, ", "", "measures.masks.source_factor" },
+		{ "\"prepare_h\": 48", "\"prepare_h\": 0.5", "measures.remote.prepare_h" },
+		{ "\"income\": 0.2", "\"income\": -0.2", "measures.budget.income" },
+		{ "\"daily\": 0.5", "\"daily\": 0.5, \"hourly\": 1", "hourly" },
+		{ "\"estimate_sample\": 1000", "\"estimate_sample\": 0", "measures.estimate_sample" },
+	};
+	for (const Case &c : cases) {
+		const Status bad = parse_scenario(measures_text(scenarios, c.from, c.to), sc);
+		CHECK(bad.code == StatusCode::format_error && bad.message.find(c.field) != std::string::npos);
+	}
+}
+
+// Указы в сессии (#141): без указов партия прежняя до хеша; журнал и состав не зависят от потоков, порций и снимков.
+void test_measures(const std::string &fixture, const std::string &tmp, const std::string &scenarios) {
+	ScenarioConfig sc;
+	CHECK(parse_scenario(measures_text(scenarios, "\"moscow-2021\"", "\"synthetic-mini-city\""), sc).ok());
+	sc.days = 6;
+	ScenarioConfig plain = sc;
+	plain.has_measures = false;
+	SessionOptions one, many;
+	one.store_dir = many.store_dir = tmp + "/store";
+	one.threads = 1;
+	many.threads = 4;
+	Session quiet, without, a, b;
+	const Status st = quiet.create(fixture, sc, one);
+	CHECK(st.ok() && without.create(fixture, plain, one).ok() && a.create(fixture, sc, one).ok() && b.create(fixture, sc, many).ok());
+	if (!st.ok()) {
+		std::fprintf(stderr, "%s\n", st.message.c_str());
+		return;
+	}
+	const int64_t end = 6 * kDay;
+	int64_t applied = -1;
+	const Command masks{ 9 * 3600, kCommandDecree, uint32_t(Measure::masks), kMaskRide };
+	const Command remote{ 9 * 3600, kCommandDecree, uint32_t(Measure::remote), 0 };
+	const Command repeal{ 4 * kDay + 3600, kCommandRepeal, uint32_t(Measure::masks), 0 };
+	CHECK(without.submit(masks, applied).code == StatusCode::invalid_argument);
+	CHECK(a.submit({ 0, kCommandDecree, uint32_t(Measure::masks), 0 }, applied).code == StatusCode::invalid_argument);
+	CHECK(a.submit({ 1, kCommandDecree, uint32_t(Measure::remote), 0 }, applied).code == StatusCode::invalid_state);
+	CHECK(quiet.advance_to(end).ok() && without.advance_to(end).ok() && quiet.state_hash() == without.state_hash());
+	for (const Command &c : { masks, remote, repeal }) {
+		CHECK(a.submit(c, applied).ok() && applied == c.time && b.submit(c, applied).ok());
+	}
+	CHECK(a.advance_to(end).ok());
+	SnapshotRequest r;
+	r.with_disease = true;
+	Snapshot snap;
+	while (b.now() < end) {
+		CHECK(b.advance_to(std::min<int64_t>(end, b.now() + 7 * 300)).ok());
+		b.fill_snapshot(r, snap);
+		if (b.now() > 33 * 3600 && b.now() <= 4 * kDay) {
+			CHECK(b.measures().in_force(Measure::masks) != nullptr);
+		}
+	}
+	const MeasuresSim &ma = a.measures(), &mb = b.measures();
+	CHECK(a.state_hash() == b.state_hash() && a.state_hash() != quiet.state_hash());
+	CHECK(ma.log().size() == 5 && mb.log().size() == 5 && ma.log()[2].time == 33 * 3600 && ma.log()[3].time == 3 * kDay);
+	CHECK(ma.log()[4].event == DecreeEvent::repealed && ma.log()[4].time == 5 * kDay);
+	CHECK(ma.in_force(Measure::masks) == nullptr && ma.in_force(Measure::remote) != nullptr && ma.complying(Measure::masks) == 0);
+	bool same = true, workers = true;
+	for (uint32_t id = 0; id < a.persons(); ++id) {
+		same = same && ma.complies(Measure::remote, id) == mb.complies(Measure::remote, id);
+		workers = workers && (!ma.complies(Measure::remote, id) || a.person_role(id) == Role::worker);
+	}
+	CHECK(same && workers && ma.complying(Measure::remote) > 0 && a.conserved() && b.conserved());
+	std::printf("указы: жителей %llu, удалённо работают %u, остаток %lld\n", (unsigned long long)a.persons(),
+			ma.complying(Measure::remote), (long long)ma.money());
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1023,6 +1134,8 @@ int main(int argc, char **argv) {
 	test_medicine(argv[1], argv[2], argv[3]);
 	test_hospital(argv[1], argv[2], argv[3]);
 	test_outbreak(argv[1], argv[2], argv[3]);
+	test_parse_measures(argv[3]);
+	test_measures(argv[1], argv[2], argv[3]);
 	std::printf("session_tests: %d checks, %d failures\n", g_checks, g_failures);
 	return g_failures == 0 ? 0 : 1;
 }
