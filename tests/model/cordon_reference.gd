@@ -117,6 +117,9 @@ func _test_paths() -> void:
 	scene.cordon = _cordon({}, [])
 	sim = Mobility.new(scene)
 	same(sim.cordon.regime(0).plan("car", sim.planner.endpoint_building(0), sim.planner.endpoint_building(1), 0), {"mode": "none"}, "без постов")
+	regime = sim.cordon.regime(0)
+	check(regime.cell_usable([0.0, 0.0], [100.0, 0.0]) and regime.cell_usable([1000.0, 0.0], [1100.0, 0.0]), "дерево от центра ячейки")
+	check(not regime.cell_usable([800.0, 0.0], [1000.0, 0.0]) and not regime.cell_usable([800.0, 0.0], [2600.0, 0.0]), "зона между центром и точкой")
 
 
 # ---------- Посты ----------

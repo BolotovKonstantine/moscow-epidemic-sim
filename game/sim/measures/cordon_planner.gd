@@ -136,7 +136,7 @@ func walk_m(a: Array, b: Array) -> float:
 
 
 func cell_usable(center: Array, origin: Array) -> bool:
-	return side(center) == side(origin)
+	return side(center) == side(origin) and (side(origin) != NONE or not _crosses_any(center, origin))
 
 
 # ---------- Путь ----------
