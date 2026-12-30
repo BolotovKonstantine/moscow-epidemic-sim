@@ -632,6 +632,7 @@ void MobilitySim::reset() {
 	regime_.reset();
 	zones_.clear();
 	zones_changed_ = false;
+	cordon_changed_at_ = kNoEvent;
 	posts_.clear();
 	post_cluster_ = kRouteNone;
 	visit_backs_.clear();
@@ -1488,6 +1489,9 @@ void MobilitySim::begin_trip(Lane &lane, uint32_t id) {
 			return;
 		}
 	}
+	if (kind(id) == TripKind::visit) {
+		forget_visit_back(id);
+	}
 	bool free = false;
 	if (pop_.cordons != nullptr && !begin_cordon(lane, id, free)) {
 		return;
@@ -1702,7 +1706,14 @@ void MobilitySim::resident_event(Lane &lane, uint32_t id) {
 
 const MobilitySim::VisitBack *MobilitySim::visit_back(uint32_t id) const {
 	const auto it = std::lower_bound(visit_backs_.begin(), visit_backs_.end(), id, [](const VisitBack &v, uint32_t x) { return v.id < x; });
-	return it != visit_backs_.end() && it->id == id ? &*it : nullptr;
+	return it != visit_backs_.end() && it->id == id && !it->done ? &*it : nullptr;
+}
+
+// Каждый житель меняет только свою запись, поэтому потоки не мешают друг другу.
+void MobilitySim::forget_visit_back(uint32_t id) {
+	if (const VisitBack *v = visit_back(id)) {
+		visit_backs_[size_t(v - visit_backs_.data())].done = true;
+	}
 }
 
 uint32_t MobilitySim::walk_time(uint32_t id, const RoutePoint &a, const RoutePoint &b) const {
@@ -1933,6 +1944,7 @@ Status MobilitySim::run_cordon_change() {
 		return Status::success();
 	}
 	zones_changed_ = false;
+	cordon_changed_at_ = now_;
 	if (pop_.cordons == nullptr) {
 		return Status::error(StatusCode::invalid_state, "движение: кордонов в партии нет");
 	}
@@ -1995,6 +2007,14 @@ Status MobilitySim::run_cordon_change() {
 		settle_affected(before);
 	}
 	return st;
+}
+
+Status MobilitySim::prepare_cordons(const std::vector<CordonZone> &zones, const std::vector<uint32_t> &open, uint32_t steps) {
+	if (pop_.cordons == nullptr || zones_changed_) {
+		return Status::success();  // смена этой границы ещё не исполнена и возьмёт готовое
+	}
+	const std::vector<RouteWorkspace *> workspaces = lane_workspaces();
+	return pop_.cordons->prepare(zones, open, steps, { pool_.get(), &workspaces });
 }
 
 // Новое время выезда стоящим, чей план изменился.
@@ -2082,7 +2102,7 @@ Status MobilitySim::plan_visit_backs() {
 	const Cordons &cordons = *pop_.cordons;
 	std::vector<VisitBack> kept;
 	for (const VisitBack &v : visit_backs_) {
-		if (kind(v.id) == TripKind::visit_back && moving(v.id)) {
+		if (!v.done && kind(v.id) == TripKind::visit_back && moving(v.id)) {
 			kept.push_back(v);
 		}
 	}
@@ -2102,7 +2122,7 @@ Status MobilitySim::plan_visit_backs() {
 	std::vector<VisitBack> made;
 	for (const std::vector<uint32_t> &part : found) {
 		for (uint32_t id : part) {
-			made.push_back({ id, ref_[id], TripPlan() });
+			made.push_back({ id, ref_[id], TripPlan(), false });
 		}
 	}
 	std::sort(made.begin(), made.end(), [](const VisitBack &a, const VisitBack &b) { return a.id < b.id; });

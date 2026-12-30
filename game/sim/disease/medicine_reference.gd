@@ -22,7 +22,7 @@ const NEVER := 1 << 60
 # Номера розыгрышей: у жителя одно обращение за партию.
 enum Draw { SEEK, SEEK_DELAY, TEST, RESULT_DELAY, HOSPITAL_TEST, HOSPITAL_RESULT_DELAY }
 # Порядок внутри одной границы минуты; одинаковые — по (время, ID).
-enum Kind { CHANGE, RESULT, CHECK, BOOK, DEPART, NEED, FREE, ASSIGN, ADMIT, HOSPITAL_RESULT }
+enum Kind { CHANGE, RESULT, CHECK, BOOK, REPLAN, DEPART, NEED, FREE, ASSIGN, ADMIT, HOSPITAL_RESULT }
 enum State { WAITING, BOOKED, TRAVELLING, TESTED, CLOSED }
 # Порядок записей журнала одного жителя в одну секунду — коды MedicineEvent ядра.
 const EVENTS := ["miss", "visit", "negative", "positive", "cancel", "book", "no_path"]
@@ -223,6 +223,11 @@ static func run(m: Dictionary, mover, scene: Dictionary, seed: int, profiles: Ar
 				heap.push([after.call(x[0]), Kind.FREE, x[0], x[1]])
 				ended[x[1]] = x
 
+	# Кордон меняет пути записанных: движение вводит его раньше событий секунды, медицина видит на следующей границе.
+	if mover.cordon != null:
+		for t in mover.cordon.changes:
+			heap.push([t + 60, Kind.REPLAN, t, -1])
+
 	while not heap.is_empty() and heap.top()[0] <= scene.duration_s:
 		var item: Array = heap.pop()
 		var now: int = item[0]
@@ -230,6 +235,21 @@ static func run(m: Dictionary, mover, scene: Dictionary, seed: int, profiles: Ar
 		if item[1] >= Kind.NEED:
 			_hospital_step(m, scene, item, heap, hospital, free, queue, ended, records.get(id, {}),
 					_where(places[id], now), profiles[id], key, key_behavior)
+			continue
+		if item[1] == Kind.REPLAN:
+			for i in n:
+				if not records.has(i) or records[i].state != State.BOOKED or records[i].depart < now:
+					continue
+				var booked: Dictionary = records[i]
+				var there: Dictionary = mover.route(now, scene.residents[i].profile, planner.endpoint_building(scene.residents[i].home),
+						planner.endpoint_building(m.clinics[m.clinic_of[i]]), booked.periods[0])
+				if there.mode == "none":
+					continue
+				booked.there = there
+				var depart := maxi(now, booked.slot - m.early - there.time_s)
+				if depart != booked.depart:
+					booked.depart = depart
+					heap.push([depart / 60 * 60, Kind.DEPART, depart, i])
 			continue
 		var r: Dictionary = records[id]
 		var clinic: int = m.clinic_of[id]

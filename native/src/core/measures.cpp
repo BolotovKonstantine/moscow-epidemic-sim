@@ -360,8 +360,65 @@ void MeasuresSim::apply_cordon(const Command &c) {
 	note(t, DecreeEvent::post_removed, c.target, m);
 }
 
+// Пост получает номер, как только издан: пути через него считаются до ввода зоны.
+void MeasuresSim::number_posts(Cordons &cordons) {
+	for (CordonDecree &c : cordons_) {
+		for (CordonPostDecree &p : c.posts) {
+			if (p.number == kRouteNone && p.to == UINT32_MAX && c.state != CordonDecree::State::over) {
+				CordonPost post;
+				post.decree = c.index;
+				post.site = p.site;
+				p.number = cordons.add_post(post);
+			}
+		}
+	}
+}
+
+uint32_t MeasuresSim::next_cordons(uint32_t t, std::vector<CordonZone> &zones, std::vector<uint32_t> &open) const {
+	using State = CordonDecree::State;
+	const uint32_t midnight = (t / kSecondsPerDay + 1) * kSecondsPerDay;
+	uint32_t next = UINT32_MAX;
+	for (const CordonDecree &c : cordons_) {
+		if (c.state == State::over) {
+			continue;
+		}
+		if (c.state == State::preparing) {
+			next = std::min(next, std::max(c.from, t + 1));
+			continue;
+		}
+		if (c.ending) {
+			next = std::min(next, midnight);
+		}
+		for (const CordonPostDecree &p : c.posts) {
+			if (p.from > t && p.to == UINT32_MAX) {
+				next = std::min(next, p.from);
+			}
+		}
+	}
+	zones.clear();
+	open.clear();
+	if (next == UINT32_MAX) {
+		return next;
+	}
+	for (const CordonDecree &c : cordons_) {
+		const bool acts = (c.state == State::active && !(c.ending && midnight <= next)) || (c.state == State::preparing && c.from <= next);
+		if (!acts) {
+			continue;
+		}
+		zones.push_back({ c.index, c.polygon });
+		for (size_t i = 0; i < c.posts.size(); ++i) {
+			if (c.posts[i].number != kRouteNone && c.working(i, next)) {
+				open.push_back(c.posts[i].number);
+			}
+		}
+	}
+	std::sort(open.begin(), open.end());
+	return next;
+}
+
 std::vector<CordonZone> MeasuresSim::sync_cordons(Cordons &cordons, uint32_t t) {
 	cordons_changed_ = false;
+	number_posts(cordons);
 	std::vector<CordonZone> zones;
 	for (CordonDecree &c : cordons_) {
 		const bool active = c.state == CordonDecree::State::active;
@@ -370,12 +427,6 @@ std::vector<CordonZone> MeasuresSim::sync_cordons(Cordons &cordons, uint32_t t) 
 		}
 		for (size_t i = 0; i < c.posts.size(); ++i) {
 			CordonPostDecree &p = c.posts[i];
-			if (active && p.number == kRouteNone && p.to > t) {
-				CordonPost post;
-				post.decree = c.index;
-				post.site = p.site;
-				p.number = cordons.add_post(post);
-			}
 			if (p.number != kRouteNone) {
 				CordonPost &post = cordons.posts()[p.number];
 				post.standing = active;

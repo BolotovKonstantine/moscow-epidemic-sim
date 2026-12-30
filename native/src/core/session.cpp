@@ -383,6 +383,19 @@ struct Session::State {
 				endpoint_tile.push_back(tile_at(p.x, p.y));
 			}
 		}
+		if (cordons.ready()) {
+			// Ввод зоны на полном регионе считается долго, поэтому — частями в сутки её подготовки.
+			std::vector<CordonZone> zones;
+			std::vector<uint32_t> open;
+			measures.number_posts(cordons);
+			const uint32_t at = measures.next_cordons(uint32_t(begin), zones, open);
+			const uint32_t step = uint32_t(end - begin);
+			if (at == UINT32_MAX) {
+				zones.clear();
+			}
+			// Ошибка здесь не теряется: change посчитает всё заново и вернёт её.
+			sim.prepare_cordons(zones, open, at == UINT32_MAX ? 1 : (at - uint32_t(begin) + step - 1) / step);
+		}
 		return sim.run_interval(begin, end);
 	}
 	bool has_medicine() const { return scenario.has_disease && scenario.has_medicine; }

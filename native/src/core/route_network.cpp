@@ -66,15 +66,60 @@ double route_walk_m(const RouteNetwork &net, const RoutePoint &a, const RoutePoi
 	if (side != net.side(b)) {
 		return std::numeric_limits<double>::infinity();
 	}
-	double total = straight;
-	if (side == kRouteNone) {
-		for (const WalkZone &z : net.zones) {
-			if (z.crosses(a, b)) {
-				total += polygon_around(z.polygon, a, b) - straight;
+	if (side != kRouteNone || !route_crosses(net, a, b)) {
+		return straight;
+	}
+	if (net.zones.size() == 1) {
+		return polygon_around(net.zones[0].polygon, a, b);
+	}
+	// Зон несколько: кратчайший путь идёт по их вершинам.
+	const size_t n = net.corners.size();
+	std::vector<double> last(n, std::numeric_limits<double>::infinity());
+	for (size_t j = 0; j < n; ++j) {
+		if (!route_crosses(net, net.corners[j], b)) {
+			last[j] = route_distance(net.corners[j], b);
+		}
+	}
+	double best = std::numeric_limits<double>::infinity();
+	for (size_t i = 0; i < n; ++i) {
+		if (route_crosses(net, a, net.corners[i])) {
+			continue;
+		}
+		const double first = route_distance(a, net.corners[i]);
+		for (size_t j = 0; j < n; ++j) {
+			best = std::min(best, first + net.corner_m[i * n + j] + last[j]);
+		}
+	}
+	return best;
+}
+
+void route_set_zones(RouteNetwork &net, std::vector<WalkZone> zones) {
+	net.zones = std::move(zones);
+	net.corners.clear();
+	net.corner_m.clear();
+	if (net.zones.size() < 2) {
+		return;
+	}
+	for (const WalkZone &z : net.zones) {
+		net.corners.insert(net.corners.end(), z.polygon.begin(), z.polygon.end());
+	}
+	const size_t n = net.corners.size();
+	std::vector<double> &d = net.corner_m;
+	d.assign(n * n, std::numeric_limits<double>::infinity());
+	for (size_t i = 0; i < n; ++i) {
+		for (size_t j = 0; j < n; ++j) {
+			if (!route_crosses(net, net.corners[i], net.corners[j])) {
+				d[i * n + j] = route_distance(net.corners[i], net.corners[j]);
 			}
 		}
 	}
-	return total;
+	for (size_t k = 0; k < n; ++k) {
+		for (size_t i = 0; i < n; ++i) {
+			for (size_t j = 0; j < n; ++j) {
+				d[i * n + j] = std::min(d[i * n + j], d[i * n + k] + d[k * n + j]);
+			}
+		}
+	}
 }
 
 uint32_t route_walk_time(const RouteNetwork &net, const RoutePoint &a, const RoutePoint &b) {

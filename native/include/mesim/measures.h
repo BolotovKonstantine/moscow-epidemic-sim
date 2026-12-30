@@ -173,6 +173,10 @@ public:
 	// Зоны или посты изменились; sync_cordons переносит посты, отдаёт действующие зоны и снимает признак.
 	bool cordons_changed() const { return cordons_changed_; }
 	std::vector<CordonZone> sync_cordons(Cordons &cordons, uint32_t t);
+	void number_posts(Cordons &cordons);
+	// Ближайшая после t смена зон или постов, если мэр больше ничего не издаст: её время, зоны и открытые посты.
+	// UINT32_MAX — смен не будет.
+	uint32_t next_cordons(uint32_t t, std::vector<CordonZone> &zones, std::vector<uint32_t> &open) const;
 	const std::vector<CordonDecree> &cordons() const { return cordons_; }  // все изданные, по номеру
 	const std::vector<uint64_t> &pass_bits() const { return pass_; }       // пропуск на работу
 

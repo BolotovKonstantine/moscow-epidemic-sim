@@ -135,7 +135,7 @@ public:
 
 private:
 	// Порядок видов — порядок внутри одной границы минуты.
-	enum class Step : uint8_t { change, result, check, book, depart };
+	enum class Step : uint8_t { change, result, check, book, replan, depart };
 	struct Event {
 		uint32_t boundary = 0;
 		Step step = Step::change;
@@ -174,6 +174,7 @@ private:
 	struct TripPair {
 		TripPlan there, back;
 	};
+	uint32_t cordon_seen_ = kNoEvent;  // смена кордона, после которой выезды уже пересчитаны
 	std::unordered_map<uint32_t, TripPair> plans_;  // запись → пути назначенного приёма до выезда
 	std::vector<StageRecord> changed_;  // переходы с прошлой границы минуты
 	std::vector<CareEvent> log_;
@@ -189,6 +190,7 @@ private:
 	void take_changes(uint32_t now);
 	void check_visit(uint32_t now, uint32_t index);
 	Status book(uint32_t now, const std::vector<Event> &batch);
+	Status replan(uint32_t now);
 	Status depart(const std::vector<Event> &batch);
 	void report(uint32_t now);
 	Status step(uint32_t now);

@@ -62,11 +62,15 @@ public:
 		uint32_t patience_s = 7200;
 		// С этого числа поездок на машине расстояния до постов считаются сразу от всех узлов, а не запросами CH.
 		uint32_t batch_cars = 1000;
+		// При смене одних постов брать прежние планы, которых она не касается; false — считать всё (сверка в тестах).
+		bool reuse = true;
 	};
 	struct Stats {
 		uint32_t networks = 0;       // построено сетей
 		double network_s = 0.0;      // время их построения
-		double plan_s = 0.0;         // время пересчёта регулярных поездок
+		double plan_s = 0.0;         // время пересчёта регулярных поездок, вместе с подготовкой заранее
+		uint32_t prepared = 0;       // смен, к которым всё было посчитано заранее
+		double change_s = 0.0;       // самая долгая смена зон или постов
 		uint64_t crossing = 0;       // регулярных поездок через границу с путём или без него
 		uint64_t denied = 0;         // поездок на работу и учёбу без права пройти
 		uint64_t replanned = 0;      // поездок на своей стороне, чей путь задел зону
@@ -96,8 +100,10 @@ public:
 	// Действуют эти зоны и посты с accepting. where — место жителя (Whereabouts): путь назад без пропуска нужен
 	// лишь тому, кто не дома. used[r] = 0 — по режиму r никто не едет, его можно убрать.
 	Status change(const std::vector<CordonZone> &zones, const uint8_t *where, const std::vector<uint8_t> &used, const Workers &workers);
-	// Построить сеть заранее, не вводя зон.
-	Status prepare(const std::vector<CordonZone> &zones);
+	// Посчитать часть будущей смены заранее: через steps вызовов, считая этот, будут действовать zones и открытые посты
+	// open. Действующие пути не меняются, а change с теми же зонами и постами берёт готовое; другие начинают
+	// подготовку заново. Результат change от подготовки не зависит.
+	Status prepare(const std::vector<CordonZone> &zones, const std::vector<uint32_t> &open, uint32_t steps, const Workers &workers);
 
 	// Режим — сочетание зон и открытых постов; 0 — кордонов нет.
 	uint8_t current() const { return current_; }
@@ -129,6 +135,8 @@ private:
 	struct Network;
 	struct Regime;
 	struct Distances;
+	struct Item;
+	struct Build;
 
 	const TripPlanner *base_ = nullptr;
 	PathCache *cache_ = nullptr;
@@ -144,11 +152,24 @@ private:
 	bool ever_ = false;
 	Stats stats_;
 
-	Status network(const std::vector<CordonZone> &zones, std::shared_ptr<Network> &out);
+	std::unique_ptr<Build> ahead_;  // подготовка следующей смены
+
+	static bool same_zones(const std::vector<CordonZone> &a, const std::vector<CordonZone> &b);
+	std::vector<uint32_t> open_posts() const;
+	std::shared_ptr<Network> find_network(const std::vector<CordonZone> &zones) const;
+	Status make_network(const std::vector<CordonZone> &zones, std::shared_ptr<Network> &out) const;
+	Status add_network(const std::shared_ptr<Network> &made);
 	void fit_posts(Network &n) const;
 	void drop_networks();
-	Status plan_regular(Regime &r, const uint8_t *where, const Workers &workers);
-	Status through_posts(Regime &r, const std::vector<TripRequest> &requests, TripPlan *out, const Workers &workers);
+	std::unique_ptr<Build> start(const std::vector<CordonZone> &zones, const std::vector<uint32_t> &open, bool background);
+	Status advance(Build &b, const Workers &workers);
+	void classify(Build &b, const Workers &workers);
+	Status plan_part(Build &b, const Workers &workers);
+	Status finish(Build &b, const uint8_t *where, const Workers &workers);
+	TripPlan denied_plan(uint32_t k) const;
+	void closed_distances(const Network &n, std::vector<uint32_t> &to_closed, std::vector<uint32_t> &from_closed) const;
+	void post_distances(const Regime &regime, std::vector<Distances> &d, const Workers &workers) const;
+	Status through_posts(Regime &regime, const std::vector<TripRequest> &requests, TripPlan *out, std::vector<Distances> &d, const Workers &workers);
 };
 
 } // namespace mesim

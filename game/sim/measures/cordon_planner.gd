@@ -11,6 +11,8 @@ var zones: Array      # выпуклые многоугольники проти
 var open_posts: Array # {id, zone — номер в zones, pos, out, inner, outer, edge_s}
 var service_s: int
 var node_side: PackedInt32Array
+var corners: Array = []     # вершины всех зон, если зон несколько
+var corner_m: Array = []    # кратчайшие пути между ними в обход всех зон
 
 
 func _init(base_value: Base, zones_value: Array, posts_value: Array, service_value: int) -> void:
@@ -18,6 +20,7 @@ func _init(base_value: Base, zones_value: Array, posts_value: Array, service_val
 	zones = zones_value
 	open_posts = posts_value
 	service_s = service_value
+	_join_corners()
 	var closed: Dictionary = base.scene.duplicate()
 	closed.stops = base.scene.stops.map(func(s):
 		var copy: Dictionary = s.duplicate()
@@ -127,12 +130,32 @@ func walk_m(a: Array, b: Array) -> float:
 	if side(a) != side(b):
 		return INF
 	var straight := distance(a, b)
-	var total := straight
-	if side(a) == NONE:
-		for z in zones:
-			if not clip(z, a, b).is_empty():
-				total += around(z, a, b) - straight
-	return total
+	if side(a) != NONE or not _crosses_any(a, b):
+		return straight
+	if zones.size() == 1:
+		return around(zones[0], a, b)
+	var best := INF
+	for i in corners.size():
+		if _crosses_any(a, corners[i]):
+			continue
+		for j in corners.size():
+			if not _crosses_any(corners[j], b):
+				best = minf(best, distance(a, corners[i]) + corner_m[i][j] + distance(corners[j], b))
+	return best
+
+
+# Пути между вершинами зон: прямая, если она не задевает ни одной зоны, иначе через другие вершины.
+func _join_corners() -> void:
+	if zones.size() < 2:
+		return
+	for z in zones:
+		corners.append_array(z)
+	for u in corners:
+		corner_m.append(corners.map(func(v): return INF if _crosses_any(u, v) else distance(u, v)))
+	for k in corners.size():
+		for i in corners.size():
+			for j in corners.size():
+				corner_m[i][j] = minf(corner_m[i][j], corner_m[i][k] + corner_m[k][j])
 
 
 func cell_usable(center: Array, origin: Array) -> bool:

@@ -127,6 +127,9 @@ struct RouteNetwork {
 	// Кордон (#144): зоны, вокруг которых идут пешком; пусто — все пути по прямой. Такую сеть делает
 	// CordonNetwork из обычной: остановки зон закрыты, дуги и пересадки через границу убраны.
 	std::vector<WalkZone> zones;
+	// Если зон несколько: их вершины и кратчайшие пути между ними в обход всех зон (вершины × вершины).
+	std::vector<RoutePoint> corners;
+	std::vector<double> corner_m;
 	uint32_t side(const RoutePoint &p) const {  // номер зоны точки или kRouteNone
 		for (uint32_t z = 0; z < zones.size(); ++z) {
 			if (zones[z].contains(p)) {
@@ -166,6 +169,8 @@ const char *transit_mode_name(uint8_t mode);
 // Период суток для времени t (секунды от начала сценария).
 uint32_t route_period_at(const RouteNetwork &net, uint64_t t);
 
+// Задать зоны и посчитать пути между их вершинами.
+void route_set_zones(RouteNetwork &net, std::vector<WalkZone> zones);
 // Округление участка до секунды, половина — вверх (floor(x + 0,5)), как в эталоне.
 uint32_t route_round_s(double x);
 // Пешком по прямой: round(d × walk_detour / walk_speed).

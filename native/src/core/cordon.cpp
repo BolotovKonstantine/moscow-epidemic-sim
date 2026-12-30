@@ -10,6 +10,7 @@
 #include <map>
 #include <queue>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 
@@ -28,6 +29,8 @@ namespace {
 constexpr double kNodeGridM = 500.0;
 constexpr size_t kPersonChunk = 4096;
 constexpr size_t kMaxRegimes = 255;
+// На сколько частей делится каждый шаг подготовки заранее: одна часть полного региона — десятки миллисекунд.
+constexpr size_t kClassifyParts = 24, kReplanParts = 96, kCrossParts = 72;
 
 // Кратчайшее время (дс) от источников до каждого узла; reverse — от каждого узла до источников.
 struct ReverseArcs {
@@ -141,11 +144,17 @@ struct Cordons::Network {
 	TripPlanner planner;
 	ReverseArcs back;
 	std::vector<uint32_t> closed;  // убранные дуги обычной сети
+	double build_s = 0.0;
 
 	bool same(const std::vector<CordonZone> &other) const {
 		return zones.size() == other.size() && std::equal(zones.begin(), zones.end(), other.begin(),
 				[](const CordonZone &a, const CordonZone &b) { return a.decree == b.decree; });
 	}
+};
+
+struct Cordons::Item {
+	uint32_t k = 0;  // номер в pop.plans
+	TripRequest request;
 };
 
 struct Cordons::Regime {
@@ -156,6 +165,9 @@ struct Cordons::Regime {
 	std::vector<uint64_t> bits;
 	std::vector<uint32_t> before;
 	std::vector<TripPlan> plans;
+	// Чтобы смена одних постов не считала остальное заново: поездки через границу и планы возвращения без пропуска.
+	std::vector<Item> cross;
+	std::vector<uint32_t> away;  // по возрастанию
 
 	uint32_t find(uint32_t k) const {
 		const size_t w = k >> 6;
@@ -173,6 +185,43 @@ struct Cordons::Regime {
 // Расстояния до постов и от них сразу для всех узлов; пустые — по запросу CH.
 struct Cordons::Distances {
 	std::vector<uint32_t> to_inner, from_outer, to_outer, from_inner;
+};
+
+// Незаконченный режим. Шаги идут по порядку, каждый — частями; результат от деления не зависит.
+struct Cordons::Build {
+	enum class Step : uint8_t { network, classify, replan, cross, done };
+	std::vector<CordonZone> zones;
+	std::unique_ptr<Regime> regime{ new Regime() };
+	Step step = Step::network;
+	// Сеть строится отдельным потоком: обычную сеть он только читает.
+	std::shared_ptr<Network> made;
+	Status made_status;
+	std::atomic<bool> ready{ false };
+	std::thread thread;
+	std::vector<uint32_t> to_closed, from_closed;
+	size_t persons_done = 0, replan_done = 0, cross_done = 0;
+	std::vector<Item> replan, cross;
+	std::vector<uint32_t> denied;
+	std::vector<Distances> distance;  // до открытых постов; пустые — запросами CH
+	std::vector<std::pair<uint32_t, TripPlan>> changed;
+
+	~Build() {
+		if (thread.joinable()) {
+			thread.join();
+		}
+	}
+	size_t parts_left(size_t persons) const {
+		const auto left = [](size_t done, size_t all, size_t parts) {
+			return all == 0 ? size_t(0) : ((all - done) * parts + all - 1) / all;
+		};
+		switch (step) {
+			case Step::network: return kClassifyParts + kReplanParts + kCrossParts;
+			case Step::classify: return left(persons_done, persons, kClassifyParts) + kReplanParts + kCrossParts;
+			case Step::replan: return left(replan_done, replan.size(), kReplanParts) + kCrossParts;
+			case Step::cross: return left(cross_done, cross.size(), kCrossParts);
+			default: return 0;
+		}
+	}
 };
 
 Cordons::Cordons() = default;
@@ -194,6 +243,7 @@ Status Cordons::init(const TripPlanner &planner, PathCache &cache, const Mobilit
 	regimes_.clear();
 	regimes_.emplace_back(new Regime());
 	networks_.clear();
+	ahead_.reset();
 	current_ = 0;
 	ever_ = false;
 	stats_ = Stats();
@@ -263,15 +313,17 @@ uint32_t Cordons::time(uint32_t k) const {
 	return p.mode == TripMode::none ? pop_->plans[k].time_s : p.time_s;
 }
 
-// Обычная сеть без остановок зон, дуг и пересадок через границу. Номера остановок, маршрутов, позиций и узлов прежние.
-Status Cordons::network(const std::vector<CordonZone> &zones, std::shared_ptr<Network> &out) {
+std::shared_ptr<Cordons::Network> Cordons::find_network(const std::vector<CordonZone> &zones) const {
 	for (const std::shared_ptr<Network> &n : networks_) {
 		if (n->same(zones)) {
-			out = n;
-			return Status::success();
+			return n;
 		}
 	}
-	const auto start = std::chrono::steady_clock::now();
+	return nullptr;
+}
+
+// Готовая сеть получает метку и точки постов.
+Status Cordons::add_network(const std::shared_ptr<Network> &made) {
 	uint8_t tag = 1;
 	for (const std::shared_ptr<Network> &n : networks_) {
 		tag = uint8_t(tag + (n->planner.tag() == tag ? 1 : 0));
@@ -279,14 +331,29 @@ Status Cordons::network(const std::vector<CordonZone> &zones, std::shared_ptr<Ne
 	if (tag > kMaxNetworkTag) {
 		return Status::error(StatusCode::limit_exceeded, "Кордон: слишком много сочетаний зон сразу");
 	}
+	fit_posts(*made);
+	made->planner.set_tag(tag);
+	networks_.push_back(made);
+	std::sort(networks_.begin(), networks_.end(), [](const auto &a, const auto &b) { return a->planner.tag() < b->planner.tag(); });
+	++stats_.networks;
+	stats_.network_s += made->build_s;
+	return Status::success();
+}
+
+// Обычная сеть без остановок зон, дуг и пересадок через границу. Номера остановок, маршрутов, позиций и узлов прежние.
+// Изменяемого состояния не читает: может идти в своём потоке, пока считается движение.
+Status Cordons::make_network(const std::vector<CordonZone> &zones, std::shared_ptr<Network> &out) const {
+	const auto start = std::chrono::steady_clock::now();
 	const RouteNetwork &base = base_->network();
 	std::shared_ptr<Network> made = std::make_shared<Network>();
 	made->zones = zones;
 	made->net = base;
 	RouteNetwork &net = made->net;
+	std::vector<WalkZone> walls;
 	for (const CordonZone &z : zones) {
-		net.zones.push_back(WalkZone(z.polygon));
+		walls.push_back(WalkZone(z.polygon));
 	}
+	route_set_zones(net, std::move(walls));
 	for (uint32_t s = 0; s < net.stop_count(); ++s) {
 		if (net.side(net.stop_pos[s]) != kRouteNone) {
 			net.stop_inside[s] = net.stop_board[s] = net.stop_alight[s] = 0;
@@ -367,7 +434,6 @@ Status Cordons::network(const std::vector<CordonZone> &zones, std::shared_ptr<Ne
 			net.endpoint_arrive[e] = pick(arrive_ok);
 		}
 	}
-	fit_posts(*made);
 	Status st = made->planner.build(net);
 	if (st.ok()) {
 		st = made->planner.set_crowding(base_->crowding());
@@ -375,19 +441,56 @@ Status Cordons::network(const std::vector<CordonZone> &zones, std::shared_ptr<Ne
 	if (!st.ok()) {
 		return st;
 	}
-	made->planner.set_tag(tag);
 	made->back = reverse_arcs(net);
-	networks_.push_back(made);
-	std::sort(networks_.begin(), networks_.end(), [](const auto &a, const auto &b) { return a->planner.tag() < b->planner.tag(); });
-	++stats_.networks;
-	stats_.network_s += seconds_since(start);
+	made->build_s = seconds_since(start);
 	out = std::move(made);
 	return Status::success();
 }
 
-Status Cordons::prepare(const std::vector<CordonZone> &zones) {
-	std::shared_ptr<Network> made;
-	return zones.empty() ? Status::success() : network(zones, made);
+bool Cordons::same_zones(const std::vector<CordonZone> &a, const std::vector<CordonZone> &b) {
+	return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(),
+			[](const CordonZone &x, const CordonZone &y) { return x.decree == y.decree; });
+}
+
+std::vector<uint32_t> Cordons::open_posts() const {
+	std::vector<uint32_t> open;
+	for (uint32_t g = 0; g < posts_.size(); ++g) {
+		if (posts_[g].accepting) {
+			open.push_back(g);
+		}
+	}
+	return open;
+}
+
+Status Cordons::prepare(const std::vector<CordonZone> &zones, const std::vector<uint32_t> &open, uint32_t steps, const Workers &workers) {
+	const Regime *now = current_ == 0 ? nullptr : regimes_[current_].get();
+	if (zones.empty() || (now != nullptr && now->open == open && same_zones(zones_, zones))) {
+		if (ahead_ != nullptr) {
+			ahead_.reset();
+			drop_networks();
+		}
+		return Status::success();
+	}
+	if (ahead_ == nullptr || !same_zones(ahead_->zones, zones) || ahead_->regime->open != open) {
+		ahead_.reset();
+		drop_networks();
+		ahead_ = start(zones, open, true);
+	}
+	Build &b = *ahead_;
+	steps = std::max(steps, 1u);
+	// Сеть ещё строится — подождать её, только если иначе не успеть спокойно.
+	if (b.step == Build::Step::network && b.thread.joinable() && !b.ready.load(std::memory_order_acquire) && steps > kReplanParts) {
+		return Status::success();
+	}
+	Status st;
+	for (size_t n = (b.parts_left(pop_->persons) + steps - 1) / steps; n > 0 && st.ok() && b.step != Build::Step::done; --n) {
+		st = advance(b, workers);
+	}
+	if (!st.ok()) {
+		ahead_.reset();
+		drop_networks();
+	}
+	return st;
 }
 
 // Сети, по которым никто не едет.
@@ -409,6 +512,7 @@ void Cordons::drop_networks() {
 
 Status Cordons::change(const std::vector<CordonZone> &zones, const uint8_t *where, const std::vector<uint8_t> &used, const Workers &workers) {
 	zones_ = zones;
+	const auto began = std::chrono::steady_clock::now();
 	// Прежний режим остаётся до следующей смены: по нему движение сравнивает планы и доезжают начатые поездки.
 	for (size_t r = 1; r < regimes_.size(); ++r) {
 		if (r != current_ && (r >= used.size() || !used[r])) {
@@ -416,25 +520,26 @@ Status Cordons::change(const std::vector<CordonZone> &zones, const uint8_t *wher
 		}
 	}
 	if (zones.empty()) {
+		ahead_.reset();
 		current_ = 0;
 		drop_networks();
 		return Status::success();
 	}
-	std::unique_ptr<Regime> made(new Regime());
-	Status st = network(zones, made->network);
+	const std::vector<uint32_t> open = open_posts();
+	std::unique_ptr<Build> build = std::move(ahead_);
+	if (build == nullptr || !same_zones(build->zones, zones) || build->regime->open != open) {
+		build.reset();
+		drop_networks();
+		build = start(zones, open, false);
+	}
+	stats_.prepared += build->step == Build::Step::done;
+	Status st = finish(*build, where, workers);
 	if (!st.ok()) {
 		return st;
 	}
+	std::unique_ptr<Regime> made = std::move(build->regime);
+	build.reset();
 	drop_networks();
-	for (uint32_t g = 0; g < posts_.size(); ++g) {
-		if (posts_[g].accepting) {
-			made->open.push_back(g);
-		}
-	}
-	st = plan_regular(*made, where, workers);
-	if (!st.ok()) {
-		return st;
-	}
 	size_t slot = 1;
 	while (slot < regimes_.size() && regimes_[slot] != nullptr) {
 		++slot;
@@ -448,6 +553,7 @@ Status Cordons::change(const std::vector<CordonZone> &zones, const uint8_t *wher
 	regimes_[slot] = std::move(made);
 	current_ = uint8_t(slot);
 	ever_ = true;
+	stats_.change_s = std::max(stats_.change_s, seconds_since(began));
 	return Status::success();
 }
 
@@ -557,6 +663,7 @@ Status Cordons::route(const std::vector<TripRequest> &requests, TripPlan *out, c
 	for (PathCacheDelta &d : delta) {
 		cache_->merge(d);
 	}
+	std::vector<Distances> distance;
 	for (Fate kind : { Fate::replan, Fate::cross }) {
 		std::vector<TripRequest> list;
 		std::vector<size_t> index;
@@ -567,7 +674,7 @@ Status Cordons::route(const std::vector<TripRequest> &requests, TripPlan *out, c
 			}
 		}
 		std::vector<TripPlan> plans(list.size());
-		st = kind == Fate::cross ? through_posts(regime, list, plans.data(), workers)
+		st = kind == Fate::cross ? through_posts(regime, list, plans.data(), distance, workers)
 								 : regime.network->planner.plan(list.data(), list.size(), plans.data(), cache_, options, stats);
 		if (!st.ok()) {
 			return st;
@@ -579,55 +686,158 @@ Status Cordons::route(const std::vector<TripRequest> &requests, TripPlan *out, c
 	return Status::success();
 }
 
-// Новые планы регулярных поездок, которые задевают зону или пересекают границу.
-Status Cordons::plan_regular(Regime &regime, const uint8_t *where, const Workers &workers) {
-	const auto start = std::chrono::steady_clock::now();
-	const MobilityPopulation &pop = *pop_;
-	const RouteNetwork &plain = base_->network();
-	Network &n = *regime.network;
-	const RouteNetwork &net = n.net;
-	std::vector<uint32_t> to_closed, from_closed;
-	{
-		const ReverseArcs back = reverse_arcs(plain);
-		std::vector<std::pair<uint32_t, uint32_t>> tails, heads;
-		std::vector<uint32_t> tail(plain.car_to.size());
-		for (uint32_t u = 0; u < plain.node_count(); ++u) {
-			std::fill(tail.begin() + plain.car_first[u], tail.begin() + plain.car_first[u + 1], u);
-		}
-		for (uint32_t k : n.closed) {
-			tails.push_back({ tail[k], plain.car_ds[k] });
-			heads.push_back({ plain.car_to[k], 0 });
-		}
-		workers.pool->run(2, 1, [&](size_t a, size_t b, unsigned) {
-			for (size_t i = a; i < b; ++i) {
-				if (i == 0) {
-					distances(back.first, back.from, back.ds, tails, to_closed);
-				} else {
-					distances(plain.car_first, plain.car_to, plain.car_ds, heads, from_closed);
+// Начать режим. Если меняются только посты, планы на своей стороне зоны остаются от действующего режима.
+std::unique_ptr<Cordons::Build> Cordons::start(const std::vector<CordonZone> &zones, const std::vector<uint32_t> &open, bool background) {
+	std::unique_ptr<Build> b(new Build());
+	b->zones = zones;
+	b->regime->open = open;
+	b->regime->network = find_network(zones);
+	const Regime *old = current_ == 0 ? nullptr : regimes_[current_].get();
+	if (!rules_.reuse || old == nullptr || old->network != b->regime->network) {
+		if (b->regime->network == nullptr && background) {
+			Build *raw = b.get();
+			b->thread = std::thread([this, raw]() {
+				raw->made_status = make_network(raw->zones, raw->made);
+				if (raw->made_status.ok()) {
+					closed_distances(*raw->made, raw->to_closed, raw->from_closed);
 				}
-			}
-		});
+				raw->ready.store(true, std::memory_order_release);
+			});
+		}
+		return b;
 	}
+	b->step = Build::Step::cross;
+	// Когда посты только закрываются, путь через оставшийся пост по-прежнему лучший.
+	const bool fewer = std::includes(old->open.begin(), old->open.end(), open.begin(), open.end());
+	std::vector<uint32_t> again;
+	for (const Item &x : old->cross) {
+		const TripPlan &plan = old->plans[old->find(x.k)];
+		bool keep = fewer;
+		if (keep && plan.mode == TripMode::cordon) {
+			for (uint32_t g : old->trips[plan.end_stop].post) {
+				keep = keep && (g == kRouteNone || std::binary_search(open.begin(), open.end(), g));
+			}
+		}
+		if (!keep) {
+			b->cross.push_back(x);
+			again.push_back(x.k);
+		}
+	}
+	b->regime->cross = old->cross;
+	std::sort(again.begin(), again.end());
+	size_t at = 0;
+	for (size_t w = 0; w < old->bits.size(); ++w) {
+		for (uint64_t x = old->bits[w]; x != 0; x &= x - 1) {
+			uint32_t bit = 0;
+			while (((x >> bit) & 1) == 0) {
+				++bit;
+			}
+			const uint32_t k = uint32_t(w * 64 + bit);
+			TripPlan plan = old->plans[at++];
+			if (std::binary_search(again.begin(), again.end(), k)) {
+				continue;
+			}
+			if (std::binary_search(old->away.begin(), old->away.end(), k)) {
+				plan = denied_plan(k);
+			}
+			if (no_pass(plan)) {
+				b->denied.push_back(k);
+			}
+			if (plan.mode == TripMode::cordon) {
+				b->regime->trips.push_back(old->trips[plan.end_stop]);
+				plan.end_stop = uint32_t(b->regime->trips.size() - 1);
+			}
+			b->changed.push_back({ k, plan });
+		}
+	}
+	return b;
+}
+
+TripPlan Cordons::denied_plan(uint32_t k) const {
+	TripPlan none;
+	none.reasons = kNoPass;
+	none.period = pop_->plans[k].period;
+	return none;
+}
+
+// Время (дс) до закрытых дуг вместе с ними и от них в обычной сети.
+void Cordons::closed_distances(const Network &n, std::vector<uint32_t> &to_closed, std::vector<uint32_t> &from_closed) const {
+	const RouteNetwork &plain = base_->network();
+	const ReverseArcs back = reverse_arcs(plain);
+	std::vector<std::pair<uint32_t, uint32_t>> tails, heads;
+	std::vector<uint32_t> tail(plain.car_to.size());
+	for (uint32_t u = 0; u < plain.node_count(); ++u) {
+		std::fill(tail.begin() + plain.car_first[u], tail.begin() + plain.car_first[u + 1], u);
+	}
+	for (uint32_t k : n.closed) {
+		tails.push_back({ tail[k], plain.car_ds[k] });
+		heads.push_back({ plain.car_to[k], 0 });
+	}
+	std::thread other([&]() { distances(back.first, back.from, back.ds, tails, to_closed); });
+	distances(plain.car_first, plain.car_to, plain.car_ds, heads, from_closed);
+	other.join();
+}
+
+// Одна часть текущего шага.
+Status Cordons::advance(Build &b, const Workers &workers) {
+	const auto start = std::chrono::steady_clock::now();
+	Status st;
+	switch (b.step) {
+		case Build::Step::network:
+			if (b.thread.joinable()) {
+				b.thread.join();
+				st = b.made_status;
+			} else if (b.regime->network == nullptr) {
+				st = make_network(b.zones, b.made);
+			}
+			if (st.ok() && b.regime->network == nullptr) {
+				b.regime->network = b.made;
+				st = add_network(b.made);
+				b.made.reset();
+			}
+			if (!st.ok()) {
+				return st;
+			}
+			if (b.to_closed.empty()) {
+				closed_distances(*b.regime->network, b.to_closed, b.from_closed);
+			}
+			b.step = Build::Step::classify;
+			break;
+		case Build::Step::classify:
+			classify(b, workers);
+			break;
+		case Build::Step::replan:
+		case Build::Step::cross:
+			st = plan_part(b, workers);
+			break;
+		default:
+			break;
+	}
+	stats_.plan_s += seconds_since(start);
+	return st;
+}
+
+// Чьи регулярные поездки задевают зону или пересекают границу.
+void Cordons::classify(Build &b, const Workers &workers) {
+	const MobilityPopulation &pop = *pop_;
+	Network &n = *b.regime->network;
+	const RouteNetwork &net = n.net;
 	Classifier classify;
 	classify.base = base_;
 	classify.planner = &n.planner;
 	classify.cache = cache_;
-	classify.to_closed = &to_closed;
-	classify.from_closed = &from_closed;
-
-	struct Item {
-		uint32_t k;
-		TripRequest request;
-	};
+	classify.to_closed = &b.to_closed;
+	classify.from_closed = &b.from_closed;
 	struct Found {
 		std::vector<Item> replan, cross;
 		std::vector<uint32_t> denied;
 		PathCacheDelta delta;
 	};
+	const size_t first = b.persons_done, last = std::min(pop.persons, first + pop.persons / kClassifyParts + 1);
 	std::vector<Found> found(workers.pool->size());
-	workers.pool->run(pop.persons, kPersonChunk, [&](size_t begin, size_t end, unsigned w) {
+	workers.pool->run(last - first, kPersonChunk, [&](size_t begin, size_t end, unsigned w) {
 		Found &f = found[w];
-		for (size_t i = begin; i < end; ++i) {
+		for (size_t i = first + begin; i < first + end; ++i) {
 			const uint32_t id = uint32_t(i);
 			if (!has_regular_trips(pop, id)) {
 				continue;
@@ -640,8 +850,7 @@ Status Cordons::plan_regular(Regime &regime, const uint8_t *where, const Workers
 				const TripPlan &old = pop.plans[k + back];
 				const TripRequest r{ back ? place : home, back ? home : place, pop.car[id], old.period };
 				if (cross) {
-					// Обратный путь без пропуска нужен лишь тому, кого кордон застал не дома.
-					if (pass || (back && where != nullptr && where[id] != uint8_t(Whereabouts::home))) {
+					if (pass) {
 						f.cross.push_back({ k + back, r });
 					} else {
 						f.denied.push_back(k + back);
@@ -652,51 +861,135 @@ Status Cordons::plan_regular(Regime &regime, const uint8_t *where, const Workers
 			}
 		}
 	});
-	std::vector<std::pair<uint32_t, TripPlan>> changed;
 	for (Found &f : found) {
 		cache_->merge(f.delta);
-		TripPlan none;
-		none.reasons = kNoPass;
-		for (uint32_t k : f.denied) {
-			none.period = pop.plans[k].period;
-			changed.push_back({ k, none });
-		}
-		stats_.denied += f.denied.size();
+		b.replan.insert(b.replan.end(), f.replan.begin(), f.replan.end());
+		b.cross.insert(b.cross.end(), f.cross.begin(), f.cross.end());
+		b.denied.insert(b.denied.end(), f.denied.begin(), f.denied.end());
 	}
-	for (bool cross : { false, true }) {
-		std::vector<Item> items;
-		for (Found &f : found) {
-			std::vector<Item> &part = cross ? f.cross : f.replan;
-			items.insert(items.end(), part.begin(), part.end());
-			std::vector<Item>().swap(part);
+	b.persons_done = last;
+	if (last < pop.persons) {
+		return;
+	}
+	std::sort(b.denied.begin(), b.denied.end());
+	for (uint32_t k : b.denied) {
+		b.changed.push_back({ k, denied_plan(k) });
+	}
+	// Поездки одного дерева (период и ячейка начала) — рядом, чтобы части не строили его заново.
+	for (std::vector<Item> *items : { &b.replan, &b.cross }) {
+		std::vector<std::pair<std::tuple<uint8_t, uint64_t, uint32_t>, uint32_t>> order(items->size());
+		for (uint32_t i = 0; i < items->size(); ++i) {
+			const Item &x = (*items)[i];
+			order[i] = { { x.request.period, cell_key(net, net.endpoint_pos[x.request.from]), x.k }, i };
 		}
-		std::sort(items.begin(), items.end(), [](const Item &a, const Item &b) { return a.k < b.k; });
-		std::vector<TripRequest> requests;
-		for (const Item &x : items) {
-			requests.push_back(x.request);
+		std::sort(order.begin(), order.end());
+		std::vector<Item> sorted;
+		sorted.reserve(items->size());
+		for (const auto &o : order) {
+			sorted.push_back((*items)[o.second]);
 		}
-		std::vector<TripPlan> plans(items.size());
+		*items = std::move(sorted);
+	}
+	b.regime->cross = b.cross;
+	stats_.denied += b.denied.size();
+	stats_.crossing += b.cross.size();
+	stats_.replanned += b.replan.size();
+	std::vector<uint32_t>().swap(b.to_closed);
+	std::vector<uint32_t>().swap(b.from_closed);
+	b.step = Build::Step::replan;
+}
+
+Status Cordons::plan_part(Build &b, const Workers &workers) {
+	const bool cross = b.step == Build::Step::cross;
+	const std::vector<Item> &items = cross ? b.cross : b.replan;
+	size_t &done = cross ? b.cross_done : b.replan_done;
+	const size_t last = std::min(items.size(), done + items.size() / (cross ? kCrossParts : kReplanParts) + 1);
+	std::vector<TripRequest> requests;
+	for (size_t i = done; i < last; ++i) {
+		requests.push_back(items[i].request);
+	}
+	std::vector<TripPlan> plans(requests.size());
+	Status st;
+	if (cross) {
+		if (done == 0) {
+			size_t cars = 0;
+			for (const Item &x : items) {
+				cars += x.request.car;
+			}
+			if (cars >= rules_.batch_cars) {
+				post_distances(*b.regime, b.distance, workers);
+			}
+		}
+		st = through_posts(*b.regime, requests, plans.data(), b.distance, workers);
+	} else {
 		PlanStats stats;
-		const Status st = cross ? through_posts(regime, requests, plans.data(), workers)
-								: n.planner.plan(requests.data(), requests.size(), plans.data(), cache_, plan_options(workers), stats);
-		if (!st.ok()) {
-			return st;
-		}
-		for (size_t i = 0; i < items.size(); ++i) {
-			changed.push_back({ items[i].k, plans[i] });
-		}
-		(cross ? stats_.crossing : stats_.replanned) += items.size();
+		st = b.regime->network->planner.plan(requests.data(), requests.size(), plans.data(), cache_, plan_options(workers), stats);
 	}
-	std::sort(changed.begin(), changed.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+	if (!st.ok()) {
+		return st;
+	}
+	for (size_t i = 0; i < plans.size(); ++i) {
+		b.changed.push_back({ items[done + i].k, plans[i] });
+	}
+	done = last;
+	if (done == items.size()) {
+		b.step = cross ? Build::Step::done : Build::Step::cross;
+	}
+	return Status::success();
+}
+
+// Досчитать оставшееся и добавить возвращение тех без пропуска, кого кордон застал не дома.
+Status Cordons::finish(Build &b, const uint8_t *where, const Workers &workers) {
+	Status st;
+	while (st.ok() && b.step != Build::Step::done) {
+		st = advance(b, workers);
+	}
+	if (!st.ok()) {
+		return st;
+	}
+	const auto start = std::chrono::steady_clock::now();
+	const MobilityPopulation &pop = *pop_;
+	Regime &regime = *b.regime;
+	std::vector<Item> away;
+	if (where != nullptr) {
+		std::sort(b.denied.begin(), b.denied.end());
+		std::vector<std::vector<Item>> found(workers.pool->size());
+		workers.pool->run(pop.persons, kPersonChunk, [&](size_t first, size_t last, unsigned w) {
+			for (size_t id = first; id < last; ++id) {
+				const uint32_t k = pop.plan_index[id];
+				if (where[id] != uint8_t(Whereabouts::home) && k != kRouteNone && std::binary_search(b.denied.begin(), b.denied.end(), k + 1)) {
+					found[w].push_back({ k + 1, { pop.place[id], pop.home[id], pop.car[id], pop.plans[k + 1].period } });
+				}
+			}
+		});
+		for (const std::vector<Item> &part : found) {
+			away.insert(away.end(), part.begin(), part.end());
+		}
+		std::sort(away.begin(), away.end(), [](const Item &x, const Item &y) { return x.k < y.k; });
+	}
+	std::vector<TripRequest> requests;
+	for (const Item &x : away) {
+		requests.push_back(x.request);
+		regime.away.push_back(x.k);
+	}
+	std::vector<TripPlan> plans(requests.size());
+	st = through_posts(regime, requests, plans.data(), b.distance, workers);
+	if (!st.ok()) {
+		return st;
+	}
+	std::sort(b.changed.begin(), b.changed.end(), [](const auto &x, const auto &y) { return x.first < y.first; });
 	regime.bits.assign(pop.plan_count / 64 + 1, 0);
 	regime.before.assign(regime.bits.size(), 0);
-	regime.plans.reserve(changed.size());
-	for (const auto &[k, plan] : changed) {
+	regime.plans.reserve(b.changed.size());
+	size_t next = 0;
+	for (const auto &[k, plan] : b.changed) {
 		regime.bits[k >> 6] |= uint64_t(1) << (k & 63);
 		if ((k >> 6) + 1 < regime.before.size()) {
 			++regime.before[(k >> 6) + 1];
 		}
-		regime.plans.push_back(plan);
+		const bool replaced = next < away.size() && away[next].k == k;
+		regime.plans.push_back(replaced ? plans[next] : plan);
+		next += replaced;
 	}
 	for (size_t w = 1; w < regime.before.size(); ++w) {
 		regime.before[w] += regime.before[w - 1];
@@ -705,9 +998,29 @@ Status Cordons::plan_regular(Regime &regime, const uint8_t *where, const Workers
 	return Status::success();
 }
 
+// Расстояния на машине до каждого открытого поста и от него — от всех узлов сразу.
+void Cordons::post_distances(const Regime &regime, std::vector<Distances> &d, const Workers &workers) const {
+	const Network &n = *regime.network;
+	const RouteNetwork &net = n.net;
+	d.assign(regime.open.size(), Distances());
+	workers.pool->run(d.size() * 4, 1, [&](size_t a, size_t b, unsigned) {
+		for (size_t j = a; j < b; ++j) {
+			Distances &x = d[j / 4];
+			const PostSite &s = posts_[regime.open[j / 4]].site;
+			const uint32_t node = j % 2 == 0 ? s.inner : s.outer;
+			if (j % 4 < 2) {
+				distances(n.back.first, n.back.from, n.back.ds, { { node, 0 } }, j % 2 == 0 ? x.to_inner : x.to_outer);
+			} else {
+				distances(net.car_first, net.car_to, net.car_ds, { { node, 0 } }, j % 2 == 0 ? x.from_inner : x.from_outer);
+			}
+		}
+	});
+}
+
 // Через пост зоны начала и пост зоны цели: машина, если доедет, иначе пешком в зоне и любым видом снаружи.
 // Наименьшая сумма времён, при равенстве — меньшие номера постов.
-Status Cordons::through_posts(Regime &regime, const std::vector<TripRequest> &requests, TripPlan *out, const Workers &workers) {
+Status Cordons::through_posts(Regime &regime, const std::vector<TripRequest> &requests, TripPlan *out,
+		std::vector<Distances> &d, const Workers &workers) {
 	if (requests.empty()) {
 		return Status::success();
 	}
@@ -740,22 +1053,10 @@ Status Cordons::through_posts(Regime &regime, const std::vector<TripRequest> &re
 	for (const TripRequest &r : requests) {
 		cars += r.car;
 	}
-	std::vector<Distances> d(open);
-	const bool batch = cars >= rules_.batch_cars;
-	if (batch) {
-		workers.pool->run(open * 4, 1, [&](size_t a, size_t b, unsigned) {
-			for (size_t j = a; j < b; ++j) {
-				Distances &x = d[j / 4];
-				const PostSite &s = site(uint32_t(j / 4));
-				const uint32_t node = j % 2 == 0 ? s.inner : s.outer;
-				if (j % 4 < 2) {
-					distances(n.back.first, n.back.from, n.back.ds, { { node, 0 } }, j % 2 == 0 ? x.to_inner : x.to_outer);
-				} else {
-					distances(net.car_first, net.car_to, net.car_ds, { { node, 0 } }, j % 2 == 0 ? x.from_inner : x.from_outer);
-				}
-			}
-		});
+	if (d.empty() && cars >= rules_.batch_cars) {
+		post_distances(regime, d, workers);
 	}
+	const bool batch = !d.empty();
 	// Участки машины: ребро поста проезжается половинами — до поста и после него.
 	std::vector<CordonTrip> best(requests.size());
 	std::vector<uint32_t> best_time(requests.size(), kRouteNone);
@@ -946,7 +1247,15 @@ uint64_t Cordons::memory_bytes() const {
 	for (const std::unique_ptr<Regime> &r : regimes_) {
 		if (r != nullptr) {
 			b += r->trips.capacity() * sizeof(CordonTrip) + r->bits.capacity() * sizeof(uint64_t) + r->before.capacity() * sizeof(uint32_t) +
-					r->plans.capacity() * sizeof(TripPlan);
+					r->plans.capacity() * sizeof(TripPlan) + r->cross.capacity() * sizeof(Item) + r->away.capacity() * sizeof(uint32_t);
+		}
+	}
+	if (ahead_ != nullptr) {
+		const Build &a = *ahead_;
+		b += a.changed.capacity() * sizeof(a.changed[0]) + (a.replan.capacity() + a.cross.capacity()) * sizeof(Item) +
+				a.denied.capacity() * sizeof(uint32_t) + a.regime->trips.capacity() * sizeof(CordonTrip);
+		for (const Distances &x : a.distance) {
+			b += 4 * x.to_inner.capacity() * sizeof(uint32_t);
 		}
 	}
 	return b;

@@ -228,10 +228,10 @@ int main(int argc, char **argv) {
 
 	const MobilityStats &moves = session.mobility().stats();
 	const Cordons::Stats &zones = session.cordons().stats();
-	std::printf("  \"cordon\": {\"network_s\": %.2f, \"networks\": %u, \"plan_s\": %.2f, \"crossing_plans\": %llu, \"no_pass_plans\": %llu, \"replanned\": %llu, "
+	std::printf("  \"cordon\": {\"network_s\": %.2f, \"networks\": %u, \"plan_s\": %.2f, \"change_s\": %.2f, \"prepared\": %u, \"crossing_plans\": %llu, \"no_pass_plans\": %llu, \"replanned\": %llu, "
 				"\"denied\": %llu, \"denied_work\": %llu, \"free_ways\": %llu, \"post_passed\": %llu, \"post_cancelled\": %llu, \"post_wait_min\": %.1f, "
 				"\"max_post_queue\": %llu, \"memory_mb\": %.1f, \"total_memory_mb\": %.1f},\n",
-			zones.network_s, zones.networks, zones.plan_s, (unsigned long long)zones.crossing, (unsigned long long)zones.denied,
+			zones.network_s, zones.networks, zones.plan_s, zones.change_s, zones.prepared, (unsigned long long)zones.crossing, (unsigned long long)zones.denied,
 			(unsigned long long)zones.replanned, (unsigned long long)moves.denied, (unsigned long long)moves.denied_work,
 			(unsigned long long)moves.free_ways, (unsigned long long)moves.post_passed, (unsigned long long)moves.post_cancelled,
 			double(moves.post_wait_s) / 60.0 / double(std::max<uint64_t>(moves.post_passed, 1)), (unsigned long long)moves.max_post_queue,

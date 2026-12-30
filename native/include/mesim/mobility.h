@@ -403,6 +403,9 @@ public:
 		zones_ = std::move(zones);
 		zones_changed_ = true;
 	}
+	// Подготовить между интервалами часть будущей смены: Cordons::prepare потоками движения.
+	Status prepare_cordons(const std::vector<CordonZone> &zones, const std::vector<uint32_t> &open, uint32_t steps);
+	uint32_t cordon_changed_at() const { return cordon_changed_at_; }  // последняя смена зон или постов; kNoEvent — не было
 	PostStatus post_status(uint32_t post) const;
 	const RoutePoint &point(uint32_t code) const;  // точка конца поездки или поста
 	// Спланировать разовые поездки между окнами потоками и буферами движения; пути — в общий кеш.
@@ -547,12 +550,14 @@ private:
 	// Кордоны (#144, #145).
 	std::vector<CordonZone> zones_;
 	bool zones_changed_ = false;
+	uint32_t cordon_changed_at_ = kNoEvent;
 	Buffer<uint8_t> regime_;           // режим кордонов начатой поездки; 0 — обычные пути
 	std::vector<PostQueue> posts_;     // по номеру поста
 	uint32_t post_cluster_ = kRouteNone;
 	struct VisitBack {  // возвращение с посещения, которое отрезал кордон
 		uint32_t id = 0, building = 0;
 		TripPlan plan;
+		bool done = false;  // житель начал следующее посещение: запись больше не действует
 	};
 	std::vector<VisitBack> visit_backs_;  // по возрастанию ID
 
@@ -638,6 +643,7 @@ private:
 	void whole_plan(uint32_t id, TripPlan &plan, TripRequest &request) const;  // поездка целиком, вид бывает cordon
 	const CordonTrip *cordon_trip(uint32_t id) const;                          // nullptr — путь не через посты
 	const VisitBack *visit_back(uint32_t id) const;
+	void forget_visit_back(uint32_t id);
 	bool begin_cordon(Lane &lane, uint32_t id, bool &free);
 	bool acquire_path(Lane &lane, uint32_t id, const TripPlan &plan, const TripRequest &request);
 	void resume(Lane &lane, uint32_t id);
