@@ -69,8 +69,18 @@ void TransmissionSim::touch(Group &g, uint32_t group, uint32_t t) const {
 }
 
 // Доля риска группы жителю, 2⁻²⁶; концы присутствия округляются отдельно.
-uint64_t TransmissionSim::gain(uint32_t id, uint64_t risk) const {
-	return risk * params_.health[disease_->health(id)].susceptibility >> 16;
+uint64_t TransmissionSim::gain(uint32_t id, uint32_t group, uint64_t risk) const {
+	return risk * susceptibility(id, group) >> 16;
+}
+
+uint32_t TransmissionSim::susceptibility(uint32_t id, uint32_t group) const {
+	const uint32_t s = params_.health[disease_->health(id)].susceptibility;
+	return masked(id, group) ? s * mask_receiver_ >> 10 : s;
+}
+
+// Вклад жителя с такой заразностью в сумму группы.
+uint32_t TransmissionSim::source_of(uint32_t id, uint32_t group, uint32_t infectiousness) const {
+	return infectiousness != 0 && masked(id, group) ? infectiousness * mask_source_ >> 10 : infectiousness;
 }
 
 void TransmissionSim::remember(Shard &s, Group &g, const Change &c) const {
@@ -85,7 +95,7 @@ void TransmissionSim::apply(Shard &s, Group &g, const Change &c) const {
 		return;
 	}
 	// Смена стадии (present == 0) оставляет в списке того, кто и теперь заразен.
-	if (c.present > 0 || (c.present == 0 && disease_->infectiousness(c.id) > 0)) {
+	if (c.present > 0 || (c.present == 0 && source_of(c.id, c.group, disease_->infectiousness(c.id)) > 0)) {
 		s.visitors.insert({ c.group, c.id });
 	} else {
 		s.visitors.erase({ c.group, c.id });
@@ -112,6 +122,13 @@ Status TransmissionSim::init(const PresenceView &view, DiseaseSim &disease, cons
 	if (params.health_count == 0 || params.duration_s[int(CourseDuration::latent)][0] < options.sweep_s) {
 		return bad("латентный период короче периода проверки");
 	}
+	if (!(options.mask_source >= 0.0 && options.mask_source <= 1.0 && options.mask_receiver >= 0.0 && options.mask_receiver <= 1.0)) {
+		return bad("множитель маски вне [0, 1]");
+	}
+	mask_source_ = uint32_t(std::floor(options.mask_source * kDiseaseUnit + 0.5));
+	mask_receiver_ = uint32_t(std::floor(options.mask_receiver * kDiseaseUnit + 0.5));
+	mask_kinds_ = 0;
+	masks_.clear();
 	double fastest = 0.0;
 	for (int k = 0; k < kPresenceKinds; ++k) {
 		const double rate = options.rate_per_h[k];
@@ -201,8 +218,8 @@ Status TransmissionSim::infect(uint32_t id, bool without_latent) {
 		return status;
 	}
 	const uint32_t group = view_->present_group(id);
-	const uint32_t q = disease_->infectiousness(id);
-	if (group != kNoGroup && q > 0) {
+	const uint32_t q = group != kNoGroup ? source_of(id, group, disease_->infectiousness(id)) : 0;
+	if (q > 0) {
 		Shard &s = shards_[shard_of(group)];
 		Group &g = groups_[group];
 		const Change c{ id, group, now_, int16_t(q), 0, 0 };
@@ -212,6 +229,84 @@ Status TransmissionSim::infect(uint32_t id, bool without_latent) {
 	}
 	++stats_.seeds;
 	record({ now_, id, kNoSource, PresencePlace() });
+	return Status::success();
+}
+
+Status TransmissionSim::set_masks(uint8_t kinds, const std::vector<uint64_t> &who) {
+	if (view_ == nullptr || disease_->now() != now_ || (kinds & 1) != 0 || kinds >> kPresenceKinds != 0 ||
+			who.size() < (persons_ + 63) / 64) {
+		return Status::error(StatusCode::invalid_argument, "Заражение: маски не подходят этому расчёту");
+	}
+	if (kinds == mask_kinds_ && who == masks_) {
+		return Status::success();
+	}
+	// После проверки порог никто не перешёл и история пуста: дальше нужен только риск с этой секунды.
+	const Status status = sweep();
+	if (!status.ok()) {
+		return status;
+	}
+	const uint8_t old_kinds = mask_kinds_;
+	masks_.resize(who.size(), 0);
+	auto each = [&](uint32_t id, uint32_t group, Lane &lane) {
+		const uint32_t bit = 1u << int(layout_.kind(group));
+		const bool before = (old_kinds & bit) != 0 && (masks_[id >> 6] >> (id & 63) & 1) != 0;
+		const bool after = (kinds & bit) != 0 && (who[id >> 6] >> (id & 63) & 1) != 0;
+		if (before == after) {
+			return;
+		}
+		const Stage stage = disease_->stage(id);
+		if (stage == Stage::S) {
+			// Набранное по прежнему множителю остаётся, доля входа переводится на новый.
+			const uint64_t risk = risk_at(groups_[group], group, now_);
+			if (risk != 0) {
+				const uint32_t s = params_.health[disease_->health(id)].susceptibility, m = s * mask_receiver_ >> 10;
+				const uint64_t was = risk * (before ? m : s) >> 16, is = risk * (after ? m : s) >> 16;
+				left_[id].fetch_add(uint32_t(is) - uint32_t(was), std::memory_order_relaxed);
+			}
+			return;
+		}
+		const uint32_t q = params_.infectiousness[int(stage)];
+		if (q != 0 && stage != Stage::D) {
+			const int delta = int(q) - int(q * mask_source_ >> 10);
+			if (delta != 0) {
+				lane.bins[shard_of(group)].push_back({ id, group, now_, int16_t(after ? -delta : delta), 0, 0 });
+			}
+		}
+	};
+	pool_->run(persons_, 65536, [&](size_t a, size_t b, unsigned w) {
+		Lane &lane = lanes_[w];
+		lane.buffer.resize(b - a);
+		view_->standing_groups(uint32_t(a), uint32_t(b - a), lane.buffer.data());
+		for (size_t i = 0; i < b - a; ++i) {
+			if (lane.buffer[i] != kNoGroup) {
+				each(uint32_t(a + i), lane.buffer[i], lane);
+			}
+		}
+	});
+	pool_->run(view_->carriers(), 64, [&](size_t a, size_t b, unsigned w) {
+		Lane &lane = lanes_[w];
+		for (size_t c = a; c < b; ++c) {
+			view_->riders(c, lane.riders);
+			for (const PresentRider &r : lane.riders) {
+				each(r.id, r.group, lane);
+			}
+		}
+	});
+	mask_kinds_ = kinds;
+	masks_ = who;
+	// Суммы заразности меняются после всех чтений риска; порядок внутри группы не важен: секунда одна.
+	pool_->run(kShards, 1, [&](size_t a, size_t b, unsigned) {
+		for (size_t s = a; s < b; ++s) {
+			for (Lane &from : lanes_) {
+				for (const Change &c : from.bins[s]) {
+					Group &g = groups_[c.group];
+					touch(g, c.group, now_);
+					apply(shards_[s], g, c);
+				}
+				from.bins[s].clear();
+			}
+		}
+	});
 	return Status::success();
 }
 
@@ -302,6 +397,7 @@ void TransmissionSim::bin(Lane &lane, const PresenceEvent &e, uint32_t q, bool s
 		return;  // умерший выбыл из группы при переходе (docs/infection.md)
 	}
 	const int sign = e.enter() ? 1 : -1;
+	q = source_of(e.id, e.group(), q);
 	lane.bins[shard_of(e.group())].push_back({ e.id, e.group(), e.time, int16_t(sign * int(q)), int8_t(sign), susceptible });
 }
 
@@ -360,7 +456,8 @@ void TransmissionSim::split_marked(std::vector<StageRecord> &changes) {
 				}
 			}
 			if (group != kNoGroup) {
-				const int from = params_.infectiousness[int(changes[c].from)], to = params_.infectiousness[int(changes[c].to)];
+				const int from = int(source_of(id, group, params_.infectiousness[int(changes[c].from)]));
+				const int to = int(source_of(id, group, params_.infectiousness[int(changes[c].to)]));
 				lane.bins[shard_of(group)].push_back({ id, group, changes[c].time, int16_t(to - from),
 						int8_t(changes[c].to == Stage::D ? -1 : 0), 0 });
 			}
@@ -391,7 +488,7 @@ void TransmissionSim::run_shard(Lane &lane, uint32_t index, uint32_t begin) {
 		if (!c.susceptible) {
 			return;
 		}
-		const uint64_t d = gain(c.id, g.risk);
+		const uint64_t d = gain(c.id, c.group, g.risk);
 		if (d != 0) {
 			left_[c.id].fetch_add(c.present > 0 ? uint32_t(d) : 0u - uint32_t(d), std::memory_order_relaxed);
 		}
@@ -444,7 +541,7 @@ void TransmissionSim::run_shard(Lane &lane, uint32_t index, uint32_t begin) {
 
 // Остаток порога жителя сейчас, с риском текущей группы.
 int32_t TransmissionSim::left_now(uint32_t id, uint32_t group, uint64_t &gained) const {
-	gained = group != kNoGroup ? gain(id, risk_at(groups_[group], group, now_)) : 0;
+	gained = group != kNoGroup ? gain(id, group, risk_at(groups_[group], group, now_)) : 0;
 	return int32_t(left_[id].load(std::memory_order_relaxed) - uint32_t(gained));
 }
 
@@ -533,7 +630,7 @@ void TransmissionSim::resolve(Found &f, std::vector<uint32_t> &members) const {
 	}
 	const Shard &s = shards_[shard_of(f.group)];
 	Group g = groups_[f.group];
-	const uint32_t factor = params_.health[disease_->health(f.id)].susceptibility;
+	const uint32_t factor = susceptibility(f.id, f.group);
 	const uint64_t need = ((f.need << 16) + factor - 1) / factor;  // наименьший риск группы с такой долей
 	uint64_t risk = risk_at(g, f.group, now_);
 	uint32_t end = now_;
@@ -576,7 +673,7 @@ void TransmissionSim::resolve(Found &f, std::vector<uint32_t> &members) const {
 		}
 	}
 	for (uint32_t id : members) {
-		const uint32_t q = disease_->infectiousness(id);
+		const uint32_t q = source_of(id, f.group, disease_->infectiousness(id));
 		if (q > 0) {
 			parts.push_back({ id, int32_t(q) });
 		}
@@ -741,7 +838,8 @@ bool TransmissionSim::origin(uint32_t id, InfectionRecord &out) const {
 }
 
 uint64_t TransmissionSim::memory_bytes() const {
-	uint64_t bytes = groups_.capacity() * sizeof(Group) + persons_ * sizeof(uint32_t) + marks_.capacity() * sizeof(uint64_t) +
+	uint64_t bytes = groups_.capacity() * sizeof(Group) + persons_ * sizeof(uint32_t) +
+			(marks_.capacity() + masks_.capacity()) * sizeof(uint64_t) +
 			origin_of_.bytes() + origins_.size() * sizeof(Origin);
 	for (const Shard &s : shards_) {
 		bytes += s.history.capacity() * sizeof(Past) + s.visitors.size() * kVisitorNode + s.passages.capacity() * sizeof(Passage);
@@ -761,7 +859,7 @@ bool TransmissionSim::groups_consistent() const {
 		const uint32_t group = view_->present_group(id);
 		if (group != kNoGroup && disease_->stage(id) != Stage::D) {
 			++present[group];
-			sources[group] += disease_->infectiousness(id);
+			sources[group] += source_of(id, group, disease_->infectiousness(id));
 		}
 	}
 	for (size_t g = 0; g < groups_.size(); ++g) {

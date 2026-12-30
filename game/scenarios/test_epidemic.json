@@ -1,6 +1,6 @@
 {
   "format": "mesim-scenario",
-  "schema_version": 5,
+  "schema_version": 6,
   "name": "Тестовая вспышка",
   "package": {"id": "moscow-2021"},
   "seed": 20261013,
@@ -54,5 +54,24 @@
     "transfer_h": 2,
     "hospital_death_factor": 0.4,
     "report_delay_h": 24
+  },
+  "measures": {
+    "value_kind": "game_setting",
+    "compliance": {"careless": 0.3, "average": 0.6, "careful": 0.85, "strict": 0.95},
+    "fatigue": {"grace_days": 14, "per_day": 0.01, "floor": 0.5},
+    "masks": {
+      "capability": {"low": 0.8, "middle": 0.9, "upper_middle": 1, "high": 1},
+      "source_factor": 0.5,
+      "receiver_factor": 0.7,
+      "prepare_h": 24
+    },
+    "remote": {"eligible": {"low": 0.1, "middle": 0.3, "upper_middle": 0.5, "high": 0.6}, "prepare_h": 48},
+    "budget": {
+      "start": 60,
+      "income": 0.2,
+      "masks": {"intro": 2, "daily": 0.3},
+      "remote": {"intro": 5, "daily": 0.5}
+    },
+    "estimate_sample": 1000
   }
 }

@@ -322,4 +322,17 @@ bool TemplateSchedule::after_arrival(uint32_t id, TripKind arrived, uint32_t now
 	return false;
 }
 
+bool TemplateSchedule::after_remote(uint32_t id, uint32_t t, ScheduledTrip &out) const {
+	const PersonalTimes p = personal(id);
+	// Выезд на смену суток d бывает и накануне (долгая дорога), и позже полуночи.
+	for (uint32_t d = t / kDay > 0 ? t / kDay - 1 : 0; d <= t / kDay + 1; ++d) {
+		int64_t out_time = 0, back_time = 0;
+		if (work_day(id, p, d, out_time, back_time) && out_time == int64_t(t)) {
+			// Дороги домой нет: конец смены — то же, что возвращение.
+			return back_time > int64_t(t) && after_arrival(id, TripKind::back, uint32_t(back_time), kRouteNone, out);
+		}
+	}
+	return false;
+}
+
 } // namespace mesim

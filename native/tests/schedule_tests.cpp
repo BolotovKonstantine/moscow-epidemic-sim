@@ -484,6 +484,60 @@ void test_placement(World &w) {
 	CHECK(check.by_where[size_t(Whereabouts::ride)] > 0 && check.by_where[size_t(Whereabouts::walk)] > 0);
 }
 
+// Работа из дома (#143): посещение после смены остаётся. Все работники не выезжают на работу.
+struct RemoteGate : TripGate {
+	const Population *population = nullptr;
+	TripDecision answer = TripDecision::remote;
+	TripDecision decide(uint32_t id, TripKind kind, uint32_t) const override {
+		return kind == TripKind::outbound && Role(population->role[id]) == Role::worker ? answer : TripDecision::go;
+	}
+};
+
+void test_remote(World &w) {
+	uint64_t shifts = 0, expected = 0;
+	const uint32_t horizon = 9 * kDay;
+	for (uint32_t id = 0; id < w.population.persons(); ++id) {
+		if (Role(w.population.role[id]) != Role::worker) {
+			continue;
+		}
+		const PersonalTimes p = w.schedule.personal(id);
+		for (uint32_t d = 0; d < 9; ++d) {
+			int64_t out = 0, back = 0;
+			ScheduledTrip a, b;
+			if (!w.schedule.work_day(id, p, d, out, back) || out < 0 || out >= int64_t(horizon)) {
+				continue;
+			}
+			++shifts;
+			const bool visit = w.schedule.after_arrival(id, TripKind::back, uint32_t(back), kRouteNone, a);
+			CHECK(w.schedule.after_remote(id, uint32_t(out), b) == visit);
+			if (visit) {
+				CHECK(a.time == b.time && a.kind == b.kind && a.target == b.target && b.kind == TripKind::visit);
+				expected += b.time < horizon;
+			}
+		}
+	}
+	CHECK(shifts > 0 && expected > 0);
+	uint64_t started[2] = {};
+	for (int k = 0; k < 2; ++k) {
+		PathCache cache;
+		RemoteGate gate;
+		gate.population = &w.population;
+		gate.answer = k == 0 ? TripDecision::remote : TripDecision::skip;
+		MobilityOptions options;
+		options.horizon = horizon;
+		MobilitySim sim;
+		CHECK(sim.init(w.planner, cache, w.fleet, kSeed, w.trips.pop, w.schedule, options).ok());
+		sim.set_trip_gate(&gate);
+		CHECK(sim.advance_to(horizon).ok());
+		CHECK(sim.conserved() && sim.violation_count() == 0 && sim.stats().skipped == shifts);
+		started[k] = sim.stats().trips;
+	}
+	// Каждое посещение после смены — не больше двух поездок (обратная может не успеть до конца).
+	CHECK(started[0] > started[1] + expected && started[0] <= started[1] + 2 * expected);
+	std::printf("работа из дома: смен %llu, посещений после них %llu, поездок %llu против %llu без них\n",
+			(unsigned long long)shifts, (unsigned long long)expected, (unsigned long long)started[0], (unsigned long long)started[1]);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -504,6 +558,7 @@ int main(int argc, char **argv) {
 		test_week(w);
 		test_wagon_choice(w);
 		test_placement(w);
+		test_remote(w);
 	}
 	std::printf("%s: %d проверок, %d ошибок\n", g_failures ? "FAIL" : "OK", g_checks, g_failures);
 	return g_failures ? 1 : 0;

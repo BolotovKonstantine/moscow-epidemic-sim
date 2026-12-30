@@ -264,6 +264,7 @@ struct Session::State {
 	TransmissionSim transmission;
 	MedicineSim medicine;
 	MeasuresSim measures;
+	RemoteWork remote;
 	std::vector<uint32_t> clinics;  // здания поликлиник пакета, если медицина есть в сценарии
 	std::vector<HospitalSite> hospitals;
 	uint32_t patient = kNoSource;
@@ -355,6 +356,12 @@ struct Session::State {
 	}
 	Status run_interval(int64_t begin, int64_t end) {
 		measures.begin(uint32_t(begin));
+		if (measures.masks_changed()) {
+			const Status st = transmission.set_masks(measures.mask_places(), measures.complying_bits(Measure::masks));
+			if (!st.ok()) {
+				return st;
+			}
+		}
 		return sim.run_interval(begin, end);
 	}
 	bool has_medicine() const { return scenario.has_disease && scenario.has_medicine; }
@@ -488,6 +495,10 @@ Status Session::State::start_disease() {
 	TransmissionOptions transmission_options;
 	transmission_options.rate_per_h = d.contact_rate_per_h;
 	transmission_options.watch = patient;
+	if (scenario.has_measures) {
+		transmission_options.mask_source = scenario.measures.mask_source;
+		transmission_options.mask_receiver = scenario.measures.mask_receiver;
+	}
 	transmission_options.keep_origins = true;
 	DiseaseParams params;
 	Status st = make_disease_params(d.settings, transmission_options.sweep_s, params);
@@ -540,8 +551,13 @@ Status Session::State::start_measures() {
 	for (size_t id = 0; id < n; ++id) {
 		worker[id] = Role(population.role[id]) == Role::worker && has_regular_trips(trips.pop, uint32_t(id));
 	}
-	return measures.init(scenario.measures, disease_seed, population.profile.data(), worker.data(), n, scenario.clock.interval_s,
-			sim.workers());
+	const Status st = measures.init(scenario.measures, disease_seed, population.profile.data(), worker.data(), n,
+			scenario.clock.interval_s, sim.workers());
+	if (st.ok()) {
+		remote.init(measures, has_medicine() ? static_cast<const TripGate &>(medicine) : illness);
+		sim.set_trip_gate(&remote);
+	}
+	return st;
 }
 
 Session::Session() = default;

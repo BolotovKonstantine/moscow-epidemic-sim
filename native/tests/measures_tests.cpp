@@ -10,12 +10,16 @@
 #include <vector>
 
 #include "mesim/measures.h"
+#include "measures_scene.h"
 #include "scene_loader.h"
 #include "worker_pool.h"
 
 using namespace mesim;
-using scene_test::dnum;
 using scene_test::inum;
+using scene_test::decree;
+using scene_test::measure_of;
+using scene_test::places_of;
+using scene_test::scene_measures;
 
 namespace {
 
@@ -55,52 +59,6 @@ struct Model {
 	}
 };
 
-Command command(uint32_t t, uint32_t kind, Measure m, uint8_t places = 0) {
-	return { int64_t(t), kind, uint32_t(m), int64_t(places) };
-}
-
-Measure measure_of(const std::string &name) {
-	return name == "masks" ? Measure::masks : Measure::remote;
-}
-
-uint8_t places_of(const json::Value *names) {
-	uint8_t places = 0;
-	for (size_t i = 0; names != nullptr && i < names->items.size(); ++i) {
-		const std::string &n = names->items[i].string;
-		places |= n == "collective" ? kMaskCollective : n == "visit" ? kMaskVisit : kMaskRide;
-	}
-	return places;
-}
-
-template <size_t N>
-void fill(const json::Value *v, std::array<double, N> &out) {
-	CHECK(v != nullptr && v->items.size() == N);
-	for (size_t i = 0; v != nullptr && i < std::min(N, v->items.size()); ++i) {
-		out[i] = dnum(&v->items[i]);
-	}
-}
-
-MeasureSettings scene_measures(const json::Value &v) {
-	MeasureSettings s;
-	fill(v.get("compliance"), s.compliance);
-	fill(v.get("masks")->get("capability"), s.mask_capability);
-	fill(v.get("remote")->get("eligible"), s.remote_eligible);
-	s.grace_days = uint32_t(inum(v.get("fatigue")->get("grace_days")));
-	s.fatigue_per_day = dnum(v.get("fatigue")->get("per_day"));
-	s.fatigue_floor = dnum(v.get("fatigue")->get("floor"));
-	s.mask_source = dnum(v.get("masks")->get("source_factor"));
-	s.mask_receiver = dnum(v.get("masks")->get("receiver_factor"));
-	s.budget_start = dnum(v.get("budget")->get("start"));
-	s.budget_income = dnum(v.get("budget")->get("income"));
-	for (const char *name : { "masks", "remote" }) {
-		const size_t m = size_t(measure_of(name));
-		s.prepare_h[m] = uint32_t(inum(v.get(name)->get("prepare_h")));
-		s.price[m] = { dnum(&v.get("budget")->get(name)->items[0]), dnum(&v.get("budget")->get(name)->items[1]) };
-	}
-	s.estimate_sample = uint32_t(inum(v.get("estimate_sample")));
-	return s;
-}
-
 void test_scene(const std::string &root, const std::string &name, unsigned threads, uint32_t portion) {
 	json::Value scene, expected;
 	CHECK(scene_test::read_json(root + "/" + name + "/scene.json", scene));
@@ -116,19 +74,14 @@ void test_scene(const std::string &root, const std::string &name, unsigned threa
 		codes.socio = uint8_t(inum(&scene.get("resources")->items[id]));
 		profile.push_back(encode_profile(codes));
 	}
-	std::vector<uint8_t> worker(profile.size(), 0);
-	for (const json::Value &id : m.get("remote")->get("workers")->items) {
-		worker[size_t(inum(&id))] = 1;
-	}
+	const std::vector<uint8_t> worker = scene_test::scene_workers(m, profile.size());
 	WorkerPool pool(threads);
 	MeasuresSim sim;
 	CHECK(sim.init(scene_measures(m), uint64_t(inum(scene.get("seed"))), profile.data(), worker.data(), profile.size(),
 			kDefaultIntervalS, pool).ok());
 	SimClock clock;
 	CHECK(clock.init(ClockConfig(), 0).ok());
-	for (const json::Value &d : m.get("decrees")->items) {
-		const Command c = command(uint32_t(inum(d.get("time_s"))), d.get("action")->string == "issue" ? kCommandDecree : kCommandRepeal,
-				measure_of(d.get("measure")->string), places_of(d.get("places")));
+	for (const Command &c : scene_test::scene_decrees(m)) {
 		int64_t applied = 0;
 		CHECK(MeasuresSim::check_command(c).ok() && clock.submit(c, applied).ok() && applied == c.time);
 	}
@@ -225,8 +178,8 @@ void test_shares() {
 		std::vector<uint64_t> last;
 		for (uint32_t t = 300; t <= 90 * kDay; t += 300) {
 			if (t == 9 * kHour) {
-				sim.apply_command(command(t, kCommandDecree, Measure::masks, kMaskPlaces));
-				sim.apply_command(command(t, kCommandDecree, Measure::remote));
+				sim.apply_command(decree(t, kCommandDecree, Measure::masks, kMaskPlaces));
+				sim.apply_command(decree(t, kCommandDecree, Measure::remote));
 			}
 			sim.begin(t);
 			if (t == 33 * kHour - 300) {
@@ -284,19 +237,20 @@ void test_rejects() {
 	CHECK(code([](MeasureSettings &s) { s.price[1].daily = 1.0e9; }) == StatusCode::invalid_argument);
 	CHECK(code([](MeasureSettings &s) { s.prepare_h[0] = 721; }) == StatusCode::invalid_argument);
 	CHECK(sim.init(settings(), 1, town.profile.data(), town.worker.data(), 100, 7000, pool).code == StatusCode::invalid_argument);
-	CHECK(MeasuresSim::check_command(command(0, kCommandDecree, Measure::masks, kMaskRide)).ok());
-	CHECK(MeasuresSim::check_command(command(0, kCommandDecree, Measure::remote)).ok());
-	CHECK(MeasuresSim::check_command(command(0, kCommandRepeal, Measure::masks)).ok());
-	CHECK(!MeasuresSim::check_command(command(0, kCommandDecree, Measure::masks)).ok());
-	CHECK(!MeasuresSim::check_command(command(0, kCommandDecree, Measure::masks, 8)).ok());
-	CHECK(!MeasuresSim::check_command(command(0, kCommandDecree, Measure::remote, 1)).ok());
-	CHECK(!MeasuresSim::check_command(command(0, kCommandDecree, Measure::count)).ok());
-	CHECK(!MeasuresSim::check_command(command(0, 77, Measure::masks)).ok());
+	CHECK(MeasuresSim::check_command(decree(0, kCommandDecree, Measure::masks, kMaskRide)).ok());
+	CHECK(MeasuresSim::check_command(decree(0, kCommandDecree, Measure::remote)).ok());
+	CHECK(MeasuresSim::check_command(decree(0, kCommandRepeal, Measure::masks)).ok());
+	CHECK(!MeasuresSim::check_command(decree(0, kCommandDecree, Measure::masks)).ok());
+	CHECK(!MeasuresSim::check_command(decree(0, kCommandDecree, Measure::masks, kMaskRide | 16)).ok());
+	CHECK(!MeasuresSim::check_command(decree(0, kCommandDecree, Measure::masks, 1)).ok());
+	CHECK(!MeasuresSim::check_command(decree(0, kCommandDecree, Measure::remote, kMaskRide)).ok());
+	CHECK(!MeasuresSim::check_command(decree(0, kCommandDecree, Measure::count)).ok());
+	CHECK(!MeasuresSim::check_command(decree(0, 77, Measure::masks)).ok());
 	// При интервале 45 минут час подготовки не попадает на границу: указ вступает на следующей.
 	MeasureSettings s = settings();
 	s.prepare_h[0] = 1;
 	CHECK(sim.init(s, 1, town.profile.data(), town.worker.data(), 100, 2700, pool).ok());
-	sim.apply_command(command(2700, kCommandDecree, Measure::masks, kMaskRide));
+	sim.apply_command(decree(2700, kCommandDecree, Measure::masks, kMaskRide));
 	CHECK(sim.preparing(Measure::masks)->from == 8100);
 }
 
