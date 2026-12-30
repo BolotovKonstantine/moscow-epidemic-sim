@@ -249,7 +249,8 @@ bool TemplateSchedule::work_day(uint32_t id, const PersonalTimes &p, uint32_t da
 }
 
 uint32_t TemplateSchedule::shift_length(uint32_t id, const PersonalTimes &p, uint32_t day) const {
-	return uint32_t(int32_t(p.leave_s - p.arrive_s) + jitter(id, day, leave_jitter) - jitter(id, day, arrive_jitter));
+	// Разбросы начала и конца независимы: у смены короче 2·daily_jitter_s конец может оказаться раньше начала.
+	return uint32_t(std::max<int32_t>(0, int32_t(p.leave_s - p.arrive_s) + jitter(id, day, leave_jitter) - jitter(id, day, arrive_jitter)));
 }
 
 bool TemplateSchedule::last_shift(uint32_t id, uint32_t t, Shift &out) const {

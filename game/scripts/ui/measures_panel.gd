@@ -199,7 +199,7 @@ func sync() -> void:
 	if _cordon_box.visible:
 		_sync_cordon(measures)
 	_error.text = String(_client.status.get("decree_error", ""))
-	if _client.waiting and _client.speed_index == 0:
+	if _client.waiting and _client.speed_index == 0 and not _client.over():
 		_error.text = "Указ вступит в очередь, когда пойдёт время"
 	_error.visible = not _error.text.is_empty()
 	_fit()
@@ -209,7 +209,7 @@ func sync() -> void:
 func _offer(measure: String, verb: String, price: int, measures: Dictionary, possible := true) -> void:
 	var button: Button = _issue[measure]
 	button.text = "%s за %s" % [verb, SessionPanel.number(price)]
-	button.disabled = _client.waiting or not possible or price > int(measures.money)
+	button.disabled = _client.closed() or not possible or price > int(measures.money)
 	button.tooltip_text = "Не хватает денег" if price > int(measures.money) else ""
 
 
@@ -260,9 +260,9 @@ func _sync_rows(decrees: Array) -> void:
 			_rows[index] = _make_row(index, d.measure)
 		var row: Dictionary = _rows[index]
 		row.text.text = decree_text(d)
-		row.repeal.disabled = _client.waiting or d.ending
+		row.repeal.disabled = _client.closed() or d.ending
 		if row.has("posts"):
-			row.posts.disabled = _client.waiting or d.ending or draft != null
+			row.posts.disabled = _client.closed() or d.ending or draft != null
 	for index: int in _rows.keys():
 		if not seen.has(index):
 			_rows[index].box.queue_free()
@@ -290,7 +290,7 @@ func _sync_cordon(measures: Dictionary) -> void:
 	_issue.cordon.visible = draft == null
 	_price.cordon.visible = false
 	_issue.cordon.text = "Новая зона"
-	_issue.cordon.disabled = _client.waiting or zones >= int(prices.max_zones)
+	_issue.cordon.disabled = _client.closed() or zones >= int(prices.max_zones)
 	_editor.visible = draft != null
 	if draft == null:
 		return
@@ -313,7 +313,7 @@ func _sync_cordon(measures: Dictionary) -> void:
 	_editor_text.text = "\n".join(lines)
 	var price: int = prices.intro + prices.post_intro * draft.posts.size()
 	_apply.text = "Ввести за %s" % SessionPanel.number(price)
-	_apply.disabled = _client.waiting or p.is_empty() or not p.ok or draft.posts.is_empty() or price > int(measures.money)
+	_apply.disabled = _client.closed() or p.is_empty() or not p.ok or draft.posts.is_empty() or price > int(measures.money)
 	_apply.tooltip_text = "Не хватает денег" if price > int(measures.money) else ""
 
 
@@ -334,7 +334,7 @@ func _sync_posts(measures: Dictionary, prices: Dictionary) -> void:
 		lines.append("Оставьте хотя бы один работающий пост, пока новые готовятся")
 	_editor_text.text = "\n".join(lines)
 	_apply.text = "Применить" if added == 0 else "Применить за %s" % SessionPanel.number(price)
-	_apply.disabled = _client.waiting or added + removed == 0 or not draft.keeps_working() or price > int(measures.money)
+	_apply.disabled = _client.closed() or added + removed == 0 or not draft.keeps_working() or price > int(measures.money)
 	_apply.tooltip_text = "Не хватает денег" if price > int(measures.money) else ""
 
 

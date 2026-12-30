@@ -172,6 +172,15 @@ func issue_cordon(points: PackedVector2Array, streets: PackedInt32Array) -> void
 		_wait_command()
 
 
+func over() -> bool:
+	return status.get("state", "") == "finished"
+
+
+## Указы сейчас не принимаются: прежний ещё не дошёл до ядра или партия закончилась.
+func closed() -> bool:
+	return waiting or over()
+
+
 func add_cordon_post(index: int, inner: int, outer: int) -> void:
 	if session != null:
 		session.add_cordon_post(index, inner, outer)

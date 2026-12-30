@@ -186,6 +186,29 @@ void test_last_shift(World &w) {
 	CHECK(shifts > 100);
 }
 
+// Часовая смена с разбросом в час: длина не бывает отрицательной.
+void test_short_shift(World &w) {
+	ScheduleParams params = w.params;
+	RoleTemplate &work = params.role[size_t(Role::worker)];
+	work.duration_min_s = work.duration_max_s = 3600;
+	params.shift = params.night = work;
+	params.daily_jitter_s = 3600;
+	TemplateSchedule schedule;
+	CHECK(schedule.init(w.population, w.trips.pop, w.visits, params, kSeed, 0, 9 * kDay).ok());
+	uint64_t found = 0, empty = 0;
+	for (uint32_t id = 0; id < w.population.persons(); ++id) {
+		for (uint32_t day = 1; day < 9; ++day) {
+			Shift shift;
+			if (schedule.last_shift(id, day * kDay - 1, shift)) {
+				CHECK(shift.length_s <= 3 * 3600);
+				++found;
+				empty += shift.length_s == 0;
+			}
+		}
+	}
+	CHECK(found > 100 && empty > 0);
+}
+
 // ---------- Учёт загрузки и хранилище ----------
 
 void test_crowding_and_store(World &w, const std::string &tmp) {
@@ -588,7 +611,8 @@ int main(int argc, char **argv) {
 		CHECK(plan_world(w, cache, report, 0, 9 * kDay));
 		test_personal(w);
 		test_next_trip(w);
-	test_last_shift(w);
+		test_last_shift(w);
+		test_short_shift(w);
 		test_empty_population(w);
 		test_crowding_and_store(w, argv[2]);
 		test_week(w);

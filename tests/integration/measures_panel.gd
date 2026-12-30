@@ -248,6 +248,11 @@ func _play(with_panel: bool) -> String:
 	if with_panel:
 		check(panel._rows.is_empty() and map.cordons.decrees.is_empty(), "строк и зон не осталось")
 		print("OK: указы щелчками: ", events)
+	if with_panel:
+		client.status.state = "finished"
+		panel.sync()
+		for measure in ["masks", "remote", "cordon"]:
+			check(panel._issue[measure].disabled, "после конца партии нельзя ввести: %s" % measure)
 	snap = await fresh(client, 6 * DAY)
 	client.request_snapshot(PackedInt32Array(), 0, PackedInt32Array(), true)
 	snap = await fresh(client, 6 * DAY)
