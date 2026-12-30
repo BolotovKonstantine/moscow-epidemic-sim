@@ -187,7 +187,7 @@ public:
 	}
 	TripDecision decide(uint32_t id, TripKind kind, uint32_t t) const override {
 		const TripDecision d = inner_->decide(id, kind, t);
-		return d == TripDecision::go && kind == TripKind::outbound && measures_->complies(Measure::remote, id) ? TripDecision::skip : d;
+		return d == TripDecision::go && kind == TripKind::outbound && measures_->complies(Measure::remote, id) ? TripDecision::remote : d;
 	}
 
 private:

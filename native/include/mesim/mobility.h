@@ -85,11 +85,20 @@ public:
 		(void)out;
 		return false;
 	}
+	// Поездка из дома после работы на дому (#143) вместо смены с выездом в t: то же посещение, что назначило
+	// бы возвращение домой. false — обычное расписание (next_trip).
+	virtual bool after_remote(uint32_t id, uint32_t t, ScheduledTrip &out) const {
+		(void)id;
+		(void)t;
+		(void)out;
+		return false;
+	}
 };
 
 // Начинать ли поездку в момент выезда (#114): go — да; skip — эта пропускается, следующая — по расписанию;
-// never — житель больше не ездит. Уже начатая поездка идёт до конца.
-enum class TripDecision : uint8_t { go, skip, never };
+// never — житель больше не ездит; remote — смена проходит дома (#143), потом посещение, как после возвращения.
+// Уже начатая поездка идёт до конца.
+enum class TripDecision : uint8_t { go, skip, never, remote };
 
 class TripGate {
 public:

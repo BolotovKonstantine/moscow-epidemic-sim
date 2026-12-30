@@ -1330,7 +1330,14 @@ void MobilitySim::begin_trip(Lane &lane, uint32_t id) {
 		const TripDecision decision = gate_->decide(id, kind(id), lane.now);
 		if (decision != TripDecision::go) {
 			++lane.stats.skipped;
-			if (decision == TripDecision::skip) {
+			ScheduledTrip trip;
+			if (decision == TripDecision::remote && schedule_->after_remote(id, lane.now, trip) && trip.time > lane.now) {
+				if (trip.time < options_.horizon) {
+					kind_[id] = uint8_t(trip.kind);
+					ref_[id] = trip.target;
+					schedule_resident(lane, id, trip.time);
+				}
+			} else if (decision != TripDecision::never) {
 				settle(lane, id, lane.now + 1);
 			} else if (kind(id) == TripKind::clinic) {
 				finish_errand(id);
