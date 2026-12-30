@@ -5,12 +5,14 @@
 #include <cstdint>
 #include <vector>
 
+#include "mesim/mobility.h"
 #include "mesim/population.h"
+#include "mesim/presence.h"
 #include "mesim/sim_clock.h"
 #include "mesim/status.h"
 
 // Указы мэра (#141, docs/measures.md): подготовка, вступление и отмена, деньги, усталость и решение каждого
-// жителя соблюдать меру. Здесь только кто и когда соблюдает; действие масок — #142, удалённой работы — #143.
+// жителя соблюдать меру. Маски действуют в TransmissionSim::set_masks (#142), удалённая работа — в RemoteWork (#143).
 // Состояние меняется лишь на границах интервалов и не зависит от порций времени, снимков и числа потоков.
 // Эталон — game/sim/measures/measures_reference.gd.
 
@@ -21,10 +23,10 @@ class WorkerPool;
 enum class Measure : uint8_t { masks, remote, count };
 constexpr int kMeasures = static_cast<int>(Measure::count);
 
-// Где действуют маски: маска видов мест указа.
-constexpr uint8_t kMaskCollective = 1;  // работа и учёба
-constexpr uint8_t kMaskVisit = 2;
-constexpr uint8_t kMaskRide = 4;
+// Где действуют маски: биты видов групп; дома (бит 0) масок нет.
+constexpr uint8_t kMaskCollective = 1 << int(PresenceKind::collective);  // работа и учёба
+constexpr uint8_t kMaskVisit = 1 << int(PresenceKind::visit);
+constexpr uint8_t kMaskRide = 1 << int(PresenceKind::ride);
 constexpr uint8_t kMaskPlaces = kMaskCollective | kMaskVisit | kMaskRide;
 
 // Команды: target — Measure; у введения масок value — виды мест, иначе 0. Виды 1 и 2 — mobility.h.
@@ -110,11 +112,15 @@ public:
 	// Граница интервала: сначала её команды в порядке приёма, затем begin. begin вызывается для каждой границы.
 	void apply_command(const Command &command);
 	void begin(uint32_t t);
+	// Состав масок или их места изменились на последней границе.
+	bool masks_changed() const { return masks_changed_; }
+	uint8_t mask_places() const { return state_[int(Measure::masks)].places; }
 
 	const Decree *in_force(Measure m) const { return state_[int(m)].active ? &state_[int(m)].now : nullptr; }
 	const Decree *preparing(Measure m) const { return state_[int(m)].pending ? &state_[int(m)].next : nullptr; }
 	bool ending(Measure m) const { return state_[int(m)].ending; }  // отмена в ближайшую полночь
 	bool complies(Measure m, uint32_t id) const { return bit(state_[int(m)].who, id); }
+	const std::vector<uint64_t> &complying_bits(Measure m) const { return state_[int(m)].who; }
 	uint32_t complying(Measure m) const { return state_[int(m)].count; }
 	bool can_work_remotely(uint32_t id) const { return bit(eligible_, id); }
 	int32_t fatigue(Measure m) const;  // множитель соблюдения, 1/10 000
@@ -152,6 +158,7 @@ private:
 	int64_t intro_[kMeasures] = {}, daily_[kMeasures] = {};
 	int64_t income_ = 0, money_ = 0;
 	uint32_t issued_ = 0;
+	bool masks_changed_ = false;
 	std::array<std::array<uint64_t, kBehaviorLevels * kSocioLevels>, kMeasures> threshold_{};  // ⌊P·2³²⌋
 	State state_[kMeasures];
 	std::vector<uint64_t> eligible_;
@@ -168,6 +175,24 @@ private:
 	void midnight(uint32_t t);
 	void recompute(uint32_t t, int m);
 	void estimate(uint32_t t, int m);
+};
+
+// Удалённая работа (#143): соблюдающий не едет на работу и не входит в коллектив, посещения остаются. Кого указ
+// застал на работе, возвращается в обычное время. Решения о болезни и медицине — раньше.
+class RemoteWork : public TripGate {
+public:
+	void init(const MeasuresSim &measures, const TripGate &inner) {
+		measures_ = &measures;
+		inner_ = &inner;
+	}
+	TripDecision decide(uint32_t id, TripKind kind, uint32_t t) const override {
+		const TripDecision d = inner_->decide(id, kind, t);
+		return d == TripDecision::go && kind == TripKind::outbound && measures_->complies(Measure::remote, id) ? TripDecision::skip : d;
+	}
+
+private:
+	const MeasuresSim *measures_ = nullptr;
+	const TripGate *inner_ = nullptr;
 };
 
 } // namespace mesim

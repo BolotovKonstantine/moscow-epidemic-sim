@@ -5,7 +5,7 @@
 // Выводит JSON: заражения по суткам и время удвоения, долю затухших, размер вспышек, вклад семьи, работы,
 // учёбы, посещений и транспорта, число заражённых одним больным, время до первого выявленного.
 // Запуск: mesim_outbreak_bench <пакет> <сценарий.json> <хранилище> <потоки> <суток> <пациентов> <seed болезни>
-//         [частоты контактов 1/ч: семья,коллектив,посещение,рейс]
+//         [частоты контактов 1/ч: семья,коллектив,посещение,рейс | -] [указы: сутки:мера[:места],… | -]
 
 #include <algorithm>
 #include <array>
@@ -53,6 +53,44 @@ void print_quantiles(const char *name, std::vector<T> v) {
 			at(0.5), at(0.9), at(1.0));
 }
 
+// «10:masks:cvr,20:remote,40:-masks»: в начале суток 10 ввести маски (c — коллективы, v — посещения, r — транспорт),
+// 20 — удалённую работу, 40 — отменить маски.
+bool parse_decrees(const std::string &text, std::vector<Command> &out) {
+	for (size_t at = 0; at < text.size();) {
+		const size_t end = std::min(text.find(',', at), text.size());
+		const std::string item = text.substr(at, end - at);
+		at = end + 1;
+		char *rest = nullptr;
+		Command c;
+		c.time = int64_t(std::strtoul(item.c_str(), &rest, 10)) * kDay;
+		if (rest == item.c_str() || *rest != ':') {
+			return false;
+		}
+		++rest;
+		c.kind = *rest == '-' ? kCommandRepeal : kCommandDecree;
+		rest += *rest == '-';
+		const std::string name = rest;
+		const size_t colon = name.find(':');
+		const std::string measure = name.substr(0, colon);
+		if (measure != "masks" && measure != "remote") {
+			return false;
+		}
+		c.target = uint32_t(measure == "masks" ? Measure::masks : Measure::remote);
+		for (size_t i = colon; colon != std::string::npos && ++i < name.size();) {
+			const int64_t place = name[i] == 'c' ? kMaskCollective : name[i] == 'v' ? kMaskVisit : name[i] == 'r' ? kMaskRide : 0;
+			if (place == 0) {
+				return false;
+			}
+			c.value |= place;
+		}
+		if (!MeasuresSim::check_command(c).ok()) {
+			return false;
+		}
+		out.push_back(c);
+	}
+	return true;
+}
+
 struct Outbreak {
 	uint32_t infected = 0;  // без нулевого пациента
 	uint32_t active = 0;    // ещё болеют или в латентном периоде
@@ -64,7 +102,7 @@ struct Outbreak {
 int main(int argc, char **argv) {
 	if (argc < 8) {
 		std::fprintf(stderr, "использование: mesim_outbreak_bench <пакет> <сценарий.json> <хранилище> <потоки> <суток> "
-							 "<пациентов> <seed болезни> [семья,коллектив,посещение,рейс]\n");
+							 "<пациентов> <seed болезни> [семья,коллектив,посещение,рейс | -] [сутки:мера[:места],…]\n");
 		return 2;
 	}
 	std::setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -86,8 +124,14 @@ int main(int argc, char **argv) {
 	options.own_disease_seed = true;
 	options.disease_seed = std::strtoull(argv[7], nullptr, 10);
 	auto &rate = scenario.disease.contact_rate_per_h;
-	if (argc > 8 && std::sscanf(argv[8], "%lf,%lf,%lf,%lf", &rate[0], &rate[1], &rate[2], &rate[3]) != 4) {
+	if (argc > 8 && std::string(argv[8]) != "-" && std::sscanf(argv[8], "%lf,%lf,%lf,%lf", &rate[0], &rate[1], &rate[2], &rate[3]) != 4) {
 		std::fprintf(stderr, "частоты контактов: четыре числа через запятую\n");
+		return 2;
+	}
+	std::vector<Command> decrees;
+	const std::string policy = argc > 9 && std::string(argv[9]) != "-" ? argv[9] : "";
+	if (!parse_decrees(policy, decrees)) {
+		std::fprintf(stderr, "указы: сутки:masks:cvr, сутки:remote, сутки:-masks через запятую\n");
 		return 2;
 	}
 	Session session;
@@ -104,6 +148,14 @@ int main(int argc, char **argv) {
 			(unsigned long long)session.persons(), options.patients, days, options.threads, seconds_since(t0),
 			report.plans_from_store ? "true" : "false");
 	std::printf("  \"contact_rate_per_h\": [%g, %g, %g, %g],\n", rate[0], rate[1], rate[2], rate[3]);
+	std::printf("  \"decrees\": \"%s\",\n", policy.c_str());
+	for (const Command &c : decrees) {
+		int64_t applied = 0;
+		st = session.submit(c, applied);
+		if (!st.ok()) {
+			return fail(st);
+		}
+	}
 
 	t0 = std::chrono::steady_clock::now();
 	for (uint32_t d = 1; d <= days; ++d) {
@@ -116,6 +168,15 @@ int main(int argc, char **argv) {
 				(unsigned long long)(session.persons() - session.disease().counts()[int(Stage::S)]));
 	}
 	const double run_s = seconds_since(t0);
+	const MeasuresSim &measures = session.measures();
+	std::printf("  \"decree_log\": [");
+	for (size_t i = 0; i < measures.log().size(); ++i) {
+		const DecreeRecord &r = measures.log()[i];
+		std::printf("%s[%.2f, \"%s\", \"%s\", %.1f]", i ? ", " : "", double(r.time) / kDay, decree_event_name(r.event),
+				r.measure == Measure::masks ? "masks" : "remote", double(r.money) / 1000.0);
+	}
+	std::printf("],\n  \"complying_now\": [%u, %u], \"skipped_trips\": %llu,\n", measures.complying(Measure::masks),
+			measures.complying(Measure::remote), (unsigned long long)session.mobility().stats().skipped);
 
 	// Заражённые по времени: источник всегда записан раньше того, кого он заразил, или в ту же секунду.
 	const TransmissionSim &transmission = session.transmission();

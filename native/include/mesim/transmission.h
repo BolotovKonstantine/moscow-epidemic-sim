@@ -34,6 +34,8 @@ struct TransmissionOptions {
 	bool log_all = false;               // все заражения (малые сцены)
 	uint32_t watch = kNoSource;         // в журнал — заражение этого жителя и все, где источник он
 	bool keep_origins = false;          // для каждого заражённого — когда, кем и где (origin())
+	// Множители маски, 0–1 (docs/measures.md#маски): вклад заразного и риск восприимчивого в маске.
+	double mask_source = 1.0, mask_receiver = 1.0;
 };
 
 struct InfectionRecord {
@@ -67,6 +69,10 @@ public:
 
 	// Нулевой пациент на текущее время (между окнами).
 	Status infect(uint32_t id, bool without_latent);
+
+	// Кто в масках (бит на жителя) и в каких видах групп (биты PresenceKind) с текущего времени: прежний
+	// риск засчитывается по прежним множителям. Дома масок нет. Между окнами, раньше событий этой секунды.
+	Status set_masks(uint8_t kinds, const std::vector<uint64_t> &who);
 
 	// Продвигает и болезнь до end.
 	Status on_window(uint32_t begin, uint32_t end, const std::vector<const std::vector<PresenceEvent> *> &events) override;
@@ -142,6 +148,9 @@ private:
 	PresenceLayout layout_;
 	std::array<uint32_t, kPresenceKinds> rate_{};  // 2⁻³² в секунду
 	uint64_t key_ = 0;
+	uint8_t mask_kinds_ = 0;
+	std::vector<uint64_t> masks_;
+	uint32_t mask_source_ = kDiseaseUnit, mask_receiver_ = kDiseaseUnit;  // 1/1024
 	uint32_t now_ = 0;
 	uint32_t next_sweep_ = 0;
 	uint32_t sweep_every_ = 0;
@@ -159,7 +168,12 @@ private:
 	static uint32_t shard_of(uint32_t group);
 	uint32_t slope(const Group &g, uint32_t group) const;
 	void touch(Group &g, uint32_t group, uint32_t t) const;
-	uint64_t gain(uint32_t id, uint64_t risk) const;
+	uint64_t gain(uint32_t id, uint32_t group, uint64_t risk) const;
+	bool masked(uint32_t id, uint32_t group) const {
+		return mask_kinds_ != 0 && (masks_[id >> 6] >> (id & 63) & 1) != 0 && (mask_kinds_ >> int(layout_.kind(group)) & 1) != 0;
+	}
+	uint32_t susceptibility(uint32_t id, uint32_t group) const;
+	uint32_t source_of(uint32_t id, uint32_t group, uint32_t infectiousness) const;
 	uint64_t risk_at(const Group &g, uint32_t group, uint32_t t) const;
 	bool has_history(const Group &g, const Shard &s) const { return g.last >= s.base; }
 	void remember(Shard &s, Group &g, const Change &c) const;

@@ -262,6 +262,7 @@ func _test_disease() -> void:
 	var file := FileAccess.open(scenario, FileAccess.WRITE)
 	var config: Dictionary = JSON.parse_string(FileAccess.get_file_as_string("res://scenarios/test_epidemic.json"))
 	config["package"] = {"id": "synthetic-mini-city"}
+	config.erase("measures")   # карточке не нужны, а целые после разбора JSON стали бы дробными
 	for key in ["schema_version", "seed", "start_weekday", "interval_s", "days"]:
 		config[key] = int(config[key])
 	for kind: String in config.disease.contact_rate_per_h:

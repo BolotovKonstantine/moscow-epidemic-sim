@@ -29,16 +29,16 @@ uint32_t draw(uint64_t key, uint32_t id, uint32_t n) {
 	return RngDraws(key, id, 0, 0, n).next_u32();
 }
 
-int parts(const Decree &decree) {
-	return std::max(1, (decree.places & 1) + (decree.places >> 1 & 1) + (decree.places >> 2 & 1));
-}
-
 uint32_t bits_set(uint64_t x) {
 	uint32_t n = 0;
 	for (; x != 0; x &= x - 1) {
 		++n;
 	}
 	return n;
+}
+
+int parts(const Decree &decree) {
+	return std::max(1, int(bits_set(decree.places)));
 }
 
 } // namespace
@@ -142,7 +142,7 @@ Status MeasuresSim::init(const MeasureSettings &s, uint64_t seed, const uint16_t
 
 Status MeasuresSim::check_command(const Command &c) {
 	const bool places = c.kind == kCommandDecree && c.target == uint32_t(Measure::masks);
-	if (!is_command(c.kind) || c.target >= uint32_t(kMeasures) || (places ? c.value < 1 || c.value > kMaskPlaces : c.value != 0)) {
+	if (!is_command(c.kind) || c.target >= uint32_t(kMeasures) || (places ? c.value < 1 || (c.value & ~int64_t(kMaskPlaces)) != 0 : c.value != 0)) {
 		return Status::error(StatusCode::invalid_argument, "Указ: неизвестная мера или места");
 	}
 	return Status::success();
@@ -255,6 +255,7 @@ void MeasuresSim::begin(uint32_t t) {
 	if (pool_ == nullptr) {
 		return;
 	}
+	masks_changed_ = false;
 	const bool is_midnight = t > 0 && t % kSecondsPerDay == 0;
 	if (is_midnight) {
 		midnight(t);
@@ -318,6 +319,7 @@ void MeasuresSim::recompute(uint32_t t, int m) {
 	}
 	if (changed.load() || places != s.places) {
 		s.places = places;
+		masks_changed_ = masks_changed_ || Measure(m) == Measure::masks;
 		changes_.push_back({ t, Measure(m), places, s.count });
 	}
 }

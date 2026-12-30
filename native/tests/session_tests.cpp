@@ -393,11 +393,27 @@ void test_interval_portions(const std::string &fixture, const std::string &tmp) 
 
 // ---------- Болезнь (#115) ----------
 
-std::string epidemic_text(const std::string &scenarios, const std::string &from = "", const std::string &to = "") {
-	std::ifstream in(scenarios + "/test_epidemic.json");
-	std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-	const size_t at = text.find(from);
+std::string replaced(std::string text, const std::string &from, const std::string &to) {
+	const size_t at = text.rfind(from);
 	CHECK(!text.empty() && at != std::string::npos);
+	return at == std::string::npos ? text : text.replace(at, from.size(), to);
+}
+
+// Сценарий вспышки как есть, с мерами.
+std::string measures_text(const std::string &scenarios, const std::string &from = "", const std::string &to = "") {
+	std::ifstream in(scenarios + "/test_epidemic.json");
+	const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+	return replaced(text, from, to);
+}
+
+// Он же без мер — сценарий версии 5.
+std::string epidemic_text(const std::string &scenarios, const std::string &from = "", const std::string &to = "") {
+	std::string text = measures_text(scenarios, "\"schema_version\": 6", "\"schema_version\": 5");
+	const size_t cut = text.find(",\n  \"measures\"");
+	CHECK(cut != std::string::npos);
+	text = text.substr(0, cut) + "\n}\n";
+	const size_t at = text.find(from);
+	CHECK(at != std::string::npos);
 	return at == std::string::npos ? text : text.replace(at, from.size(), to);
 }
 
@@ -1007,28 +1023,6 @@ void test_outbreak(const std::string &fixture, const std::string &tmp, const std
 			(unsigned long long)dead_detected);
 }
 
-const char *const kMeasuresJson = R"(,
-  "measures": {
-    "value_kind": "game_setting",
-    "compliance": {"careless": 0.3, "average": 0.6, "careful": 0.85, "strict": 0.95},
-    "fatigue": {"grace_days": 14, "per_day": 0.01, "floor": 0.5},
-    "masks": {"capability": {"low": 0.8, "middle": 0.9, "upper_middle": 1, "high": 1}, "source_factor": 0.5, "receiver_factor": 0.7, "prepare_h": 24},
-    "remote": {"eligible": {"low": 0.1, "middle": 0.3, "upper_middle": 0.5, "high": 0.6}, "prepare_h": 48},
-    "budget": {"start": 60, "income": 0.2, "masks": {"intro": 2, "daily": 0.3}, "remote": {"intro": 5, "daily": 0.5}},
-    "estimate_sample": 1000
-  }
-})";
-
-std::string measures_text(const std::string &scenarios, const std::string &from = "", const std::string &to = "") {
-	std::string text = epidemic_text(scenarios, "\"schema_version\": 5", "\"schema_version\": 6");
-	text.erase(text.rfind('}'));
-	text.erase(text.find_last_not_of(" \n") + 1);
-	text += kMeasuresJson;
-	const size_t at = text.rfind(from);
-	CHECK(at != std::string::npos);
-	return at == std::string::npos ? text : text.replace(at, from.size(), to);
-}
-
 void test_parse_measures(const std::string &scenarios) {
 	ScenarioConfig sc;
 	const Status st = parse_scenario(measures_text(scenarios), sc);
@@ -1048,9 +1042,9 @@ void test_parse_measures(const std::string &scenarios) {
 	const Case cases[] = {
 		{ "\"schema_version\": 6", "\"schema_version\": 5", "measures" },
 		{ "\"value_kind\": \"game_setting\"", "\"value_kind\": \"observed\"", "measures.value_kind" },
-		{ "\"careful\": 0.85", "\"careful\": 1.85", "measures.compliance.careful" },
+		{ "\"average\": 0.6, \"careful\": 0.85, \"strict\": 0.95}", "\"average\": 0.6, \"careful\": 1.85, \"strict\": 0.95}", "measures.compliance.careful" },
 		{ "\"floor\": 0.5", "\"floor\": -1", "measures.fatigue.floor" },
-		{ "\"source_factor\": 0.5, ", "", "measures.masks.source_factor" },
+		{ "\"source_factor\": 0.5,", "", "measures.masks.source_factor" },
 		{ "\"prepare_h\": 48", "\"prepare_h\": 0.5", "measures.remote.prepare_h" },
 		{ "\"income\": 0.2", "\"income\": -0.2", "measures.budget.income" },
 		{ "\"daily\": 0.5", "\"daily\": 0.5, \"hourly\": 1", "hourly" },

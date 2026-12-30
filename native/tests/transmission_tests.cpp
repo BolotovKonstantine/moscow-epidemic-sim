@@ -22,11 +22,13 @@
 #include "disease_scene.h"
 #include "mesim/disease.h"
 #include "mesim/illness_trips.h"
+#include "mesim/measures.h"
 #include "mesim/medicine.h"
 #include "mesim/mobility.h"
 #include "mesim/rng.h"
 #include "mesim/session_trips.h"
 #include "mesim/transmission.h"
+#include "measures_scene.h"
 #include "mini_world.h"
 #include "scene_loader.h"
 #include "worker_pool.h"
@@ -120,8 +122,19 @@ struct Town : PresenceView {
 	PresencePlace describe(uint32_t group) const override { return { layout.kind(group), group, 0, 0 }; }
 };
 
+struct MaskChange {  // с секунды time в этих видах групп в масках эти жители
+	uint32_t time = 0;
+	uint8_t kinds = 0;
+	std::vector<uint64_t> who;
+	bool on(uint32_t id, PresenceKind kind) const {
+		return (kinds >> int(kind) & 1) != 0 && (who[id >> 6] >> (id & 63) & 1) != 0;
+	}
+};
+
 struct Case {
 	Town town;
+	std::vector<MaskChange> masks;
+	double mask_source = 1.0, mask_receiver = 1.0;
 	DiseaseParams params;
 	std::vector<uint8_t> health;
 	std::array<double, kPresenceKinds> rate{};
@@ -199,6 +212,18 @@ Outcome brute(const Case &c) {
 		size_t at = 0;  // номер текущего или следующего присутствия
 	};
 	std::vector<Person> people(n);
+	const uint32_t source_f = uint32_t(c.mask_source * 1024 + 0.5), receiver_f = uint32_t(c.mask_receiver * 1024 + 0.5);
+	const MaskChange *masks = nullptr;
+	size_t next_mask = 0;
+	auto in_mask = [&](uint32_t id) { return masks != nullptr && masks->on(id, l.kind(people[id].group)); };
+	auto source = [&](uint32_t id, Stage stage) {
+		const uint32_t q = c.params.infectiousness[int(stage)];
+		return in_mask(id) ? q * source_f >> 10 : q;
+	};
+	auto taker = [&](uint32_t id) -> uint64_t {
+		const uint32_t s = c.params.health[c.health[id]].susceptibility;
+		return people[id].group != kNoGroup && in_mask(id) ? s * receiver_f >> 10 : s;
+	};
 	std::vector<uint64_t> risk(size_t(l.total()), 0);
 	std::vector<std::map<uint32_t, uint32_t>> present(size_t(l.total()));  // группа → житель → заразность
 	auto rate = [&](uint32_t g) { return uint64_t(c.rate[int(l.kind(g))] / 3600.0 * 4294967296.0 + 0.5); };
@@ -211,7 +236,7 @@ Outcome brute(const Case &c) {
 			if (to == Stage::D) {
 				present[p.group].erase(id);
 			} else {
-				present[p.group][id] = c.params.infectiousness[int(to)];
+				present[p.group][id] = source(id, to);
 			}
 		}
 	};
@@ -238,7 +263,7 @@ Outcome brute(const Case &c) {
 		std::vector<uint32_t> ill;
 		for (uint32_t id = 0; id < n; ++id) {
 			Person &p = people[id];
-			const uint64_t s = c.params.health[c.health[id]].susceptibility;
+			const uint64_t s = taker(id);
 			if (p.stage == Stage::S && p.group != kNoGroup && p.taken + (risk[p.group] * s >> 16) - p.entered >= p.limit) {
 				uint64_t total = 0;
 				for (const auto &x : present[p.group]) {
@@ -247,20 +272,35 @@ Outcome brute(const Case &c) {
 				RngDraws draws(key, id, 0, 0);
 				draws.next_u32();
 				int64_t r = draws.below(total);
-				uint32_t source = kNoSource;
+				uint32_t from = kNoSource;
 				for (const auto &x : present[p.group]) {
 					r -= x.second;
 					if (r < 0) {
-						source = x.first;
+						from = x.first;
 						break;
 					}
 				}
-				out.infections.emplace_back(t, id, source, int(l.kind(p.group)), p.group, 0, 0);
+				out.infections.emplace_back(t, id, from, int(l.kind(p.group)), p.group, 0, 0);
 				ill.push_back(id);
 			}
 		}
 		for (uint32_t id : ill) {
 			enter_stage(id, Stage::E, t);
+		}
+		if (next_mask < c.masks.size() && c.masks[next_mask].time == t) {
+			for (Person &p : people) {
+				p.taken += p.group != kNoGroup ? (risk[p.group] * taker(uint32_t(&p - people.data())) >> 16) - p.entered : 0;
+			}
+			masks = &c.masks[next_mask++];
+			for (uint32_t id = 0; id < n; ++id) {
+				Person &p = people[id];
+				if (p.group != kNoGroup) {
+					p.entered = risk[p.group] * taker(id) >> 16;
+					if (p.stage != Stage::D) {
+						present[p.group][id] = source(id, p.stage);
+					}
+				}
+			}
 		}
 		if (t % kDay == 0) {
 			std::fill_n(risk.begin() + l.first_ride(t / kDay), l.rides, 0);
@@ -270,21 +310,20 @@ Outcome brute(const Case &c) {
 			while (p.next == t) {
 				enter_stage(id, next_stage(c.params, course, id, c.health[id], p.stage), t);
 			}
-			const uint64_t s = c.params.health[c.health[id]].susceptibility;
 			const std::vector<Stay> &stays = c.town.stays[id];
 			while (p.at < stays.size()) {
 				const Stay &stay = stays[p.at];
 				if (p.group == kNoGroup && stay.from == t) {
 					p.group = stay.group;
-					p.entered = risk[p.group] * s >> 16;
+					p.entered = risk[p.group] * taker(id) >> 16;
 					if (p.stage != Stage::D) {
-						present[p.group][id] = c.params.infectiousness[int(p.stage)];
+						present[p.group][id] = source(id, p.stage);
 					}
 				}
 				if (p.group == kNoGroup || stay.to != t) {
 					break;
 				}
-				p.taken += (risk[p.group] * s >> 16) - p.entered;
+				p.taken += (risk[p.group] * taker(id) >> 16) - p.entered;
 				present[p.group].erase(id);
 				p.group = kNoGroup;
 				++p.at;
@@ -316,6 +355,9 @@ Outcome run_case(Case &c, const Mode &mode) {
 	options.sweep_s = mode.sweep_s;
 	options.history_limit = mode.history_limit;
 	options.log_all = true;
+	options.mask_source = c.mask_source;
+	options.mask_receiver = c.mask_receiver;
+	size_t next_mask = 0;
 	TransmissionSim sim;
 	c.town.now = 0;
 	CHECK(sim.init(c.town, disease, c.params, c.seed, pool, options).ok());
@@ -333,6 +375,11 @@ Outcome run_case(Case &c, const Mode &mode) {
 	}
 	bool consistent = true;
 	for (uint32_t t = 0; t < c.end;) {
+		if (next_mask < c.masks.size() && c.masks[next_mask].time == t) {
+			CHECK(sim.set_masks(c.masks[next_mask].kinds, c.masks[next_mask].who).ok());
+			CHECK(sim.groups_consistent());
+			++next_mask;
+		}
 		const uint32_t to = std::min((t / 60 + 1) * 60, t + mode.step);
 		// Два списка, как от двух потоков движения, порядок событий перемешан.
 		std::vector<PresenceEvent> lists[2];
@@ -364,9 +411,28 @@ Outcome run_case(Case &c, const Mode &mode) {
 	return out;
 }
 
-void test_random(uint32_t seed) {
+// Частая смена состава и мест: половина жителей в масках, иногда маска передаёт или пропускает ноль.
+void add_masks(uint32_t seed, Case &c) {
+	std::mt19937 rng(seed + 100);
+	c.mask_source = seed % 3 == 0 ? 0.0 : 0.5;
+	c.mask_receiver = seed % 3 == 1 ? 0.0 : 0.7;
+	for (uint32_t t = 3600; t < c.end; t += 300 * uint32_t(1 + rng() % 60)) {
+		MaskChange m;
+		m.time = t;
+		m.kinds = uint8_t(rng() % 8 << 1);
+		for (size_t w = 0; w < c.town.stays.size() / 64 + 1; ++w) {
+			m.who.push_back(uint64_t(rng()) << 32 | rng());
+		}
+		c.masks.push_back(m);
+	}
+}
+
+void test_random(uint32_t seed, bool masks) {
 	Case c;
 	make_case(seed, 120, 3, c);
+	if (masks) {
+		add_masks(seed, c);
+	}
 	const Outcome want = brute(c);
 	const Outcome got = run_case(c, Mode());
 	uint32_t kinds[kPresenceKinds] = {};
@@ -375,7 +441,7 @@ void test_random(uint32_t seed) {
 	}
 	std::printf("случайный город %u: заражений дома %u, в коллективе %u, на посещении %u, в рейсе %u\n", seed, kinds[0],
 			kinds[1], kinds[2], kinds[3]);
-	CHECK(kinds[0] > 3 && kinds[1] > 3 && kinds[2] > 3 && kinds[3] > 3);
+	CHECK(kinds[0] > 3 && (masks || (kinds[1] > 3 && kinds[2] > 3 && kinds[3] > 3)));
 	CHECK(got.infections == want.infections);
 	CHECK(got.transitions == want.transitions);
 	for (const Mode &mode : { Mode{ 4, 60, 3600 }, Mode{ 3, 7, 300 }, Mode{ 2, 60, 60 }, Mode{ 1, 60, 3600, 5 } }) {
@@ -552,6 +618,10 @@ void test_scene(const std::string &dir, const std::string &name, unsigned thread
 	TransmissionOptions transmission_options;
 	transmission_options.sweep_s = uint32_t(inum(data.get("sweep_s")));
 	transmission_options.log_all = true;
+	const json::Value *decrees = data.get("measures");
+	const MeasureSettings measure_settings = decrees != nullptr ? scene_test::scene_measures(*decrees) : MeasureSettings();
+	transmission_options.mask_source = measure_settings.mask_source;
+	transmission_options.mask_receiver = measure_settings.mask_receiver;
 	for (int k = 0; k < kPresenceKinds; ++k) {
 		transmission_options.rate_per_h[size_t(k)] = dnum(data.get("contexts")->get(presence_kind_name(PresenceKind(k))));
 	}
@@ -596,12 +666,35 @@ void test_scene(const std::string &dir, const std::string &name, unsigned thread
 		gate.trips = &medicine;
 	}
 	mobility.set_trip_gate(&gate);
+	MeasuresSim measures;
+	RemoteWork remote;
+	std::vector<Command> commands;
+	if (decrees != nullptr) {
+		CHECK(measures.init(measure_settings, seed, profile.data(), scene_test::scene_workers(*decrees, n).data(), n,
+				kDefaultIntervalS, mobility.workers()).ok());
+		remote.init(measures, *gate.trips);
+		gate.trips = &remote;
+		commands = scene_test::scene_decrees(*decrees);
+	}
+	size_t next_command = 0;
 	for (const json::Value &p : data.get("initial")->items) {
 		CHECK(sim.infect(uint32_t(inum(p.get("person"))), p.get("stage")->string == "Ip").ok());
 	}
 	auto advance = [&](uint32_t t) {
 		while (mobility.now() < t) {
-			const Status st = mobility.advance_to(std::min(t, mobility.now() + step));
+			uint32_t to = std::min(t, mobility.now() + step);
+			if (decrees != nullptr) {  // границы интервалов — как у сессии
+				const uint32_t now = mobility.now();
+				to = std::min(to, (now / kDefaultIntervalS + 1) * kDefaultIntervalS);
+				if (now % kDefaultIntervalS == 0) {
+					for (; next_command < commands.size() && commands[next_command].time == now; ++next_command) {
+						measures.apply_command(commands[next_command]);
+					}
+					measures.begin(now);
+					CHECK(!measures.masks_changed() || sim.set_masks(measures.mask_places(), measures.complying_bits(Measure::masks)).ok());
+				}
+			}
+			const Status st = mobility.advance_to(to);
 			CHECK(st.ok());
 			if (!st.ok()) {
 				std::fprintf(stderr, "%s\n", st.message.c_str());
@@ -1152,9 +1245,11 @@ int main(int argc, char **argv) {
 	test_rejects();
 	test_stay_home_share();
 	for (uint32_t seed : { 1u, 2u, 3u }) {
-		test_random(seed);
+		test_random(seed, false);
+		test_random(seed, true);
 	}
-	for (const char *name : { "epidemic_mini", "epidemic_long", "clinic_mini", "clinic_early", "hospital_mini", "hospital_early" }) {
+	for (const char *name : { "epidemic_mini", "epidemic_long", "clinic_mini", "clinic_early", "hospital_mini", "hospital_early", "measures_mini",
+				 "measures_clinic" }) {
 		test_scene(argv[1], name, 1, kDay, 128);
 		test_scene(argv[1], name, 4, 1801, 1);
 		test_scene(argv[1], name, 8, 37, 1);
