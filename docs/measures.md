@@ -2,7 +2,7 @@
 
 Как мэр вводит меры, кто их соблюдает и чего они стоят. Общая модель — [model.md](model.md#меры-и-соблюдение), игровой цикл — [vision.md](vision.md#игра-за-мэра).
 
-**Статус.** Правила указов, масок, удалённой работы и бюджета предложены в [#138](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/138); автор принимает их слиянием PR с этим документом. Код — #141–#143 и #146. Кордон описывается отдельно ([#139](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/139)). Все числа ниже — предлагаемые `game_setting`, их подбирает #148.
+**Статус.** Правила указов, масок, удалённой работы и бюджета приняты автором ([#138](https://github.com/BolotovKonstantine/moscow-epidemic-sim/issues/138)). Код — #141–#143 и #146. Кордон — в [cordon.md](cordon.md). Все числа ниже — `game_setting`, их подбирает #148.
 
 ## Указ
 
