@@ -1,48 +1,34 @@
 class_name MapLayerPanel
 extends PanelContainer
 
-# Переключатель слоёв карты с легендой (#16): у каждого включённого слоя — обозначения, источник
-# данных и пометка оценок и модельных значений. Цвета берутся из MapTheme, тексты — здесь.
+# Переключатель слоёв карты с легендой (#16): у каждого включённого слоя — только обозначения. Источники
+# данных и сведения об оценках — в окне «Об игре» (AboutPanel). Цвета берутся из MapTheme, тексты — здесь.
 # Слой без данных в наборе участков (пакеты до 0.4.0) недоступен. Заголовок «Слои» сворачивает панель,
-# чтобы она не закрывала край карты. Слой «Жители сейчас» (#46) — не данные пакета, а снимок городской
-# сессии: доступен, пока она идёт; в легенде — время снимка, число точек и предел.
+# чтобы она не закрывала край карты. Слой «Жители сейчас» (#46) — снимок городской сессии: доступен, пока она идёт.
 
 const WIDTH := 290.0
 const MARGIN := 8.0
-const TOP := 64.0              # под строкой состояния
+const TOP := 8.0
 const BOTTOM_RESERVE := 110.0   # над отладочным оверлеем (F3)
-const ESTIMATED := Color("#7a6f63")
 
 const TITLES := {
-	"functions": "Функции зданий", "population": "Ночное население", "roads": "Дороги по классам",
-	"transit": "Транспорт: маршруты и остановки", "facilities": "Учреждения", "zones": "Зоны 1 км",
-	"boundary": "Граница региона и Москвы", "people": "Жители сейчас (сессия)",
-}
-# Источник данных слоя и пометка: observed — данные OSM, estimated — оценка пакета, model — разбивка для модели,
-# setting — игровая настройка.
-const SOURCES := {
-	"functions": ["Теги зданий OSM; функция без тега самого здания — оценка пайплайна (светлее)", "estimated"],
-	"population": ["сетка GHS-POP 2020 (JRC), распределённая по зданиям OSM; на общем и среднем виде — плотность зон 1 км, вблизи — жители здания", "estimated"],
-	"roads": ["OSM, классы highway", "observed"],
-	"transit": ["OSM; остановки и последовательности маршрутов собраны пайплайном (объединение платформ и точек остановки — оценка, transit_stops и transit_segments пакета); линии, кроме метро, — пути маршрутов OSM; метро — схема между станциями, а не трасса", "estimated"],
-	"facilities": ["OSM (amenity, healthcare); дубли точки, корпуса и территории объединены пайплайном, точка учреждения — оценка (facilities пакета)", "estimated"],
-	"zones": ["Сетка пакета: квадраты 1 км в EPSG:32637 — разбивка для модели, не данные", "model"],
-	"boundary": ["контур Москвы — OSM; граница региона — Москва и 30 км от внешнего края МКАД (решение автора, boundary.geojson пакета)", "setting"],
-	"people": ["снимок городской сессии ядра: синтетические жители, места и поездки модели (не наблюдения); в пути — точка на прямой между концами участка пути", "model"],
+	"functions": "Функции зданий", "population": "Население", "roads": "Дороги",
+	"transit": "Транспорт", "facilities": "Учреждения", "zones": "Зоны 1 км",
+	"boundary": "Границы", "people": "Жители сейчас",
 }
 const ROAD_NAMES := {"motorway": "магистраль", "trunk": "скоростная дорога", "primary": "главная", "secondary": "второстепенная",
 	"tertiary": "районная", "residential": "местная", "pedestrian": "пешеходная", "service": "проезд"}
-const TRANSIT_NAMES := {"subway": "метро (схема)", "train": "электричка", "tram": "трамвай и монорельс",
+const TRANSIT_NAMES := {"subway": "метро", "train": "электричка", "tram": "трамвай и монорельс",
 	"trolleybus": "троллейбус", "bus": "автобус и маршрутка"}
 const FACILITY_NAMES := {"medical": "медицина", "education": "образование", "police": "полиция"}
 const PERSON_NAMES := {"home": "дома", "place": "на работе или учёбе", "visit": "в гостях и магазинах",
 	"outside": "вне региона", "walk": "пешком", "car": "на машине", "wait": "ждут транспорт", "ride": "в транспорте",
-	"return": "возвращаются после отмены", "hospital": "в больнице"}
+	"return": "возвращаются", "hospital": "в больнице"}
 
 var _map: MapView
 var _boxes := {}     # слой → CheckBox
 var _legends := {}   # слой → VBoxContainer
-var _people_status := Label.new()   # время снимка, точки и предел слоя «Жители сейчас»
+var _people_status := Label.new()   # «показаны не все» слоя «Жители сейчас»
 var _people_moving := CheckBox.new()
 var _disease_box := VBoxContainer.new()   # болезнь (#119): виден, если она есть в сценарии
 var _disease := CheckBox.new()
@@ -138,31 +124,20 @@ func sync() -> void:
 func _set_available(box: CheckBox, layer: String) -> void:
 	var available := _map.layer_available(layer)
 	box.disabled = not available
-	box.tooltip_text = "" if available else ("Запустите город: слой показывает снимок идущей сессии" if layer == "people"
-		else "Нет данных в наборе участков (пакеты до 0.4.0)")
+	box.tooltip_text = "" if available else ("Сначала запустите город" if layer == "people"
+		else "Нет данных")
 
 
-## Доступность и строка состояния слоя «Жители сейчас»: время снимка, вблизи — точки и предел.
+## Доступность слоя «Жители сейчас» и предупреждение о пределе точек.
 func _sync_people() -> void:
 	if not _boxes.has("people"):
 		return
 	_set_available(_boxes.people, "people")
 	var people := _map.people
-	var text := ""
-	if not people.available():
-		text = "Город не запущен."
-	elif people.snapshot_time < 0:
-		text = "Ждём снимок ядра…"
-	else:
-		text = "Снимок: %s." % SimSessionClient.format_time(people.snapshot_time, people.snapshot_weekday)
-		if people.points_mode:
-			text += " Точки: %s из %s в окне" % [_number(people.shown_points), _number(people.window_points)]
-			if people.window_points > people.shown_points:
-				text += " — предел %s точек, приблизьте" % _number(MapTheme.PEOPLE_MAX_POINTS)
-			text += "."
-		else:
-			text += " Общий вид — участки 2 км; точки — при %.0f м/пикс. и ближе." % MapTheme.PEOPLE_POINTS_MAX_MPP
-	_people_status.text = text
+	_legends.people.visible = _map.layers.people and people.available()
+	# Предупреждение — только когда показаны не все: без него игрок примет часть точек за всех жителей.
+	_people_status.visible = people.available() and people.points_mode and people.window_points > people.shown_points
+	_people_status.text = "Показаны не все, приблизьте карту"
 	_sync_disease()
 
 
@@ -196,18 +171,20 @@ func _sync_disease() -> void:
 func _disease_section(margin: float) -> VBoxContainer:
 	_disease_box.add_theme_constant_override("separation", 1)
 	_disease_box.visible = false
-	_disease.text = "болезнь: истинное состояние (отладка)"
+	_disease.text = "показать болезнь"
 	_disease.focus_mode = Control.FOCUS_NONE
 	_disease.add_theme_font_size_override("font_size", 12)
-	_disease.add_theme_color_override("font_color", Color("#333333"))
+	_dark_text(_disease)
 	_disease.toggled.connect(func(on: bool): _map.people.client.set_show_disease(on))
 	_disease_box.add_child(_indented(_disease, margin))
 	_disease_legend.add_theme_constant_override("separation", 1)
 	_disease_legend.visible = false
-	_note(_disease_legend, "Цвет точки вблизи — стадия, а не местонахождение; двойное кольцо — нулевой пациент. Мэр этого не видит:", margin)
 	for stage: String in SimSessionClient.STAGES:
 		_stage_labels[stage] = _row(_disease_legend, [MapTheme.STAGE_COLORS[stage]], PersonCard.STAGES[stage], margin)
 	_care.add_theme_font_size_override("font_size", 12)
+	_care.add_theme_color_override("font_color", Color("#333333"))
+	_care.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_care.custom_minimum_size = Vector2(WIDTH - 24 - margin, 0)
 	_disease_legend.add_child(_indented(_care, margin))
 	_to_patient.text = "Показать нулевого пациента"
 	_to_patient.focus_mode = Control.FOCUS_NONE
@@ -216,6 +193,12 @@ func _disease_section(margin: float) -> VBoxContainer:
 	_disease_legend.add_child(_indented(_to_patient, margin))
 	_disease_box.add_child(_disease_legend)
 	return _disease_box
+
+
+## Тёмный текст во всех состояниях: у включённого или наведённого флажка цвет темы — белый, на белой панели не виден.
+static func _dark_text(box: CheckBox) -> void:
+	for state in ["font_color", "font_hover_color", "font_pressed_color", "font_hover_pressed_color"]:
+		box.add_theme_color_override(state, Color("#333333"))
 
 
 static func _indented(node: Control, margin: float) -> HBoxContainer:
@@ -255,12 +238,11 @@ func _legend(layer: String) -> VBoxContainer:
 		"functions":
 			for cls: String in MapTheme.BUILDING_FUNCTION:
 				var color: Color = MapTheme.BUILDING_FUNCTION[cls]
-				_row(box, [color, color.lerp(MapTheme.BUILDING_FILL, MapTheme.ESTIMATED_MIX)], BuildingCard.FUNCTION_NAMES[cls], margin)
-			_note(box, "Левый квадрат — функция из тега здания, правый (светлее) — оценка", margin)
+				_row(box, [color], BuildingCard.FUNCTION_NAMES[cls], margin)
 		"population":
-			_note(box, "Общий и средний вид — жителей на км² зоны:", margin)
+			_note(box, "Жителей на км²", margin)
 			_ramp(box, MapTheme.ZONE_DENSITY_BREAKS, margin)
-			_note(box, "Вблизи (подробность 2) — жителей в здании:", margin)
+			_note(box, "Вблизи — жителей в здании", margin)
 			_ramp(box, MapTheme.BUILDING_RESIDENTS_BREAKS, margin)
 			_row(box, [MapTheme.NO_DATA], "нет данных", margin)
 		"roads":
@@ -270,8 +252,6 @@ func _legend(layer: String) -> VBoxContainer:
 		"transit":
 			for cls: String in ["subway", "train", "tram", "trolleybus", "bus"]:
 				_row(box, [MapTheme.transit_style(cls)[0]], TRANSIT_NAMES[cls], margin)
-			_note(box, "Точки — остановки по виду транспорта: станции метро и электричек до %.0f м/пикс., остальные вблизи (до %.0f)" % [
-				MapTheme.STATION_MAX_MPP, MapTheme.STOP_MAX_MPP], margin)
 		"facilities":
 			for group: String in MapTheme.FACILITY_COLORS:
 				_row(box, [MapTheme.FACILITY_COLORS[group]], FACILITY_NAMES[group], margin)
@@ -292,20 +272,16 @@ func _legend(layer: String) -> VBoxContainer:
 			status_row.add_child(_people_status)
 			box.add_child(status_row)
 			box.add_child(_disease_section(margin))
-			_note(box, "Вблизи — точка на жителя по виду местонахождения:", margin)
 			for where: String in SimSessionClient.WHEREABOUTS:
 				_row(box, [MapTheme.PERSON_COLORS[where]], PERSON_NAMES[where], margin)
-			_note(box, "Общий вид — жителей на км² участка 2 км по положению на время снимка (не ночное население пакета):", margin)
+			_note(box, "Издалека — жителей на км²", margin)
 			_ramp(box, MapTheme.PEOPLE_DENSITY_BREAKS, margin, MapTheme.PEOPLE_COLORS)
 			_people_moving.text = "только в пути"
 			_people_moving.focus_mode = Control.FOCUS_NONE
 			_people_moving.add_theme_font_size_override("font_size", 12)
-			_people_moving.add_theme_color_override("font_color", Color("#333333"))
+			_dark_text(_people_moving)
 			_people_moving.toggled.connect(func(on: bool): _map.people.set_only_moving(on))
 			box.add_child(_indented(_people_moving, margin))
-	var source: Array = SOURCES[layer]
-	var mark: String = {"estimated": "Оценка. ", "model": "Модельная разбивка. ", "setting": "Игровая настройка. ", "observed": ""}[source[1]]
-	_note(box, "%sИсточник: %s" % [mark, source[0]], margin, source[1] != "observed")
 	return box
 
 
@@ -347,13 +323,13 @@ func _row(box: VBoxContainer, colors: Array, text: String, margin: float) -> Lab
 	return label
 
 
-func _note(box: VBoxContainer, text: String, margin: float, estimated := false) -> void:
+func _note(box: VBoxContainer, text: String, margin: float) -> void:
 	var label := Label.new()
 	label.text = text
 	label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	label.custom_minimum_size = Vector2(WIDTH - 24 - margin, 0)
 	label.add_theme_font_size_override("font_size", 11)
-	label.add_theme_color_override("font_color", ESTIMATED if estimated else Color("#555555"))
+	label.add_theme_color_override("font_color", Color("#555555"))
 	var row := HBoxContainer.new()
 	var spacer := Control.new()
 	spacer.custom_minimum_size = Vector2(margin, 0)

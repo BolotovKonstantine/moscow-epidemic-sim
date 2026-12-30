@@ -1,9 +1,10 @@
 extends Node
 
-# Главная сцена этапа 2: карта региона с подгрузкой участков по камере (#14), версия ядра и атрибуция.
+# Главная сцена этапа 2: карта региона с подгрузкой участков по камере (#14), окно «Об игре» с атрибуцией.
 # Каталог участков — `--map-dir=<путь>` после `--` в командной строке, иначе каталог `map/` самого
 # нового пакета в data/packages/ рядом с проектом, иначе data/processed/map-test/ (`city_pipeline map-tile`).
-# Лимит памяти кеша участков — `--map-cache-mb=<МБ>`. F3 — отладочный оверлей. Клик по зданию
+# Лимит памяти кеша участков — `--map-cache-mb=<МБ>`. F3 — отладочный оверлей (версия ядра, темп,
+# участки, память), по умолчанию скрыт. Клик по зданию
 # вблизи открывает его карточку справа (#15), Esc снимает выбор. Слева — переключатель слоёв
 # с легендой (#16); клавиши 1–8 переключают слои по порядку. `--bench-map=<маршрут> --bench-out=<файл>` —
 # замер просмотра карты (#17, MapBench): сценарии по маршруту, результат в файл, затем выход; маршрут
@@ -20,12 +21,9 @@ const PACKAGES_DIR := "../data/packages"
 const DEFAULT_MAP_DIR := "../data/processed/map-test"
 const EXPORT_HINT := "Соберите пакет: .venv/bin/python -m tools.city_pipeline build data/manifests/moscow-2021.json\nили укажите каталог участков: godot --path game -- --map-dir=<путь>"
 const DEBUG_PERIOD_USEC := 1000000   # окно, за которое оверлей показывает худший кадр
-const CREDIT_MAX_WIDTH := 420.0      # длинные строки атрибуции переносятся, а не тянут подпись через всё окно
 
 @onready var _map: MapView = $Map
-@onready var _status: Label = $Hud/Status
 @onready var _message: Label = $Hud/Message
-@onready var _credit: Label = $Hud/Attribution/Label
 @onready var _debug: Label = $Hud/Debug
 
 var _card := BuildingCard.new()
@@ -33,6 +31,7 @@ var _person_card := PersonCard.new()
 var _layers := MapLayerPanel.new()
 var _session := SimSessionClient.new()
 var _session_panel := SessionPanel.new()
+var _about := AboutPanel.new()
 var _core_text := ""
 var _frame_max_usec := 0      # худший кадр текущего окна
 var _frame_shown_usec := 0    # худший кадр прошлого окна (показывается)
@@ -40,29 +39,9 @@ var _window_started := 0
 var _last_frame := 0
 
 
-## Строки атрибуции без повторов в исходном порядке: пакет 0.8.0 пишет строку Росстата на каждую таблицу переписи.
-static func credit_text(attribution: PackedStringArray) -> String:
-	var lines := PackedStringArray()
-	for line in attribution:
-		if not lines.has(line):
-			lines.append(line)
-	return "\n".join(lines)
-
-
-func _set_credit(text: String) -> void:
-	_credit.text = text
-	_credit.autowrap_mode = TextServer.AUTOWRAP_OFF
-	_credit.custom_minimum_size.x = 0.0
-	if _credit.get_minimum_size().x > CREDIT_MAX_WIDTH:
-		_credit.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-		_credit.custom_minimum_size.x = CREDIT_MAX_WIDTH
-
-
 func _ready() -> void:
 	RenderingServer.set_default_clear_color(MapTheme.BACKGROUND)
 	_core_text = _core_status()
-	_credit.text = MapIndex.OSM_CREDIT
-	_map.view_changed.connect(_on_view_changed)
 	$Hud.add_child(_card)
 	_map.selection_changed.connect(_card.show_building)
 	var args := OS.get_cmdline_user_args()
@@ -70,7 +49,7 @@ func _ready() -> void:
 	var problem := _map.load_map(map_dir, cache_limit_from_args(args) << 20)
 	if _map.index != null and not _map.index.attribution.is_empty():
 		# Все источники: участки несут не только геометрию OSM, но и производные данные (жители — GHS-POP).
-		_set_credit(credit_text(_map.index.attribution))
+		_about.set_sources(_map.index.attribution)
 	if _map.index != null and _map.streamer != null:
 		$Hud.add_child(_layers)
 		_layers.bind(_map)
@@ -82,8 +61,8 @@ func _ready() -> void:
 		print("Карта: %s %s (%s), обзор %.0f мс, память +%.1f МБ, кеш участков до %d МБ" % [
 			_map.index.package_id, _map.index.package_version, map_dir, stats.usec / 1000.0,
 			stats.static_bytes / 1048576.0, _map.streamer.limit_bytes >> 20 if _map.streamer else 0])
-	_debug.visible = OS.is_debug_build()
-	_update_status()
+	_debug.visible = false
+	$Hud.add_child(_about)
 	var bench := MapBench.from_args(args)
 	if not bench.is_empty():
 		_start_bench(bench, problem, args, map_dir)
@@ -100,9 +79,7 @@ func _setup_session(args: PackedStringArray, map_dir: String) -> void:
 	_map.person_changed.connect(_person_card.show_person)
 	_person_card.person_requested.connect(_map.focus_person)
 	$Hud.add_child(_session_panel)
-	var credit: Control = $Hud/Attribution
-	credit.resized.connect(func(): _session_panel.set_bottom(credit.size.y))
-	_session_panel.set_bottom(credit.size.y)
+	$Hud.move_child(_about, -1)   # окно «Об игре» — поверх панелей
 	var package := project_path(arg_value(args, "--package="))
 	if package.is_empty():
 		package = SimSessionClient.package_dir_for_map(map_dir)
@@ -209,6 +186,9 @@ func _unhandled_input(event: InputEvent) -> void:
 			KEY_F3:
 				_debug.visible = not _debug.visible
 			KEY_ESCAPE:
+				if _about.is_open():
+					_about.close()
+					return
 				_map.set_selection({})
 				_map.set_person(-1)
 			KEY_SPACE:
@@ -228,6 +208,8 @@ func _update_debug() -> void:
 		return
 	var visible := _map.tile_views().filter(func(v): return v.visible).size()
 	_debug.text = "\n".join([
+		"%s · %.1f интерв./с · 1 пикс. = %.2f м · подробность %d" % [_core_text, float(_session.status.get("intervals_per_s", 0.0)),
+			_map.meters_per_pixel, _map.level_for(_map.meters_per_pixel)],
 		"Участки: загружено %d (видно %d), в загрузке %d, загружено всего %d, выгружено %d, ошибок %d" % [
 			streamer.loaded_keys().size(), visible, streamer.in_flight(), streamer.loaded_total,
 			streamer.evicted_total, streamer.errors.size()],
@@ -246,17 +228,3 @@ func _core_status() -> String:
 		return "ядро не загружено"
 	var core: RefCounted = ClassDB.instantiate("SimCore")
 	return "ядро %s" % core.get_core_version()
-
-
-func _on_view_changed(_mpp: float, _level: int) -> void:
-	_update_status()
-
-
-func _update_status() -> void:
-	var text := "Moscow Epidemic Sim · %s" % _core_text
-	if not _map.tile_views().is_empty():
-		var mpp := _map.meters_per_pixel
-		text += "\n1 пикс. = %s м · подробность %d · колесо/щипок — масштаб, перетаскивание — сдвиг, 0 — весь регион%s" % [
-			("%.2f" % mpp) if mpp < 10.0 else ("%.0f" % mpp), _map.level_for(mpp),
-			", клик — здание или житель" if _map.level_for(mpp) == 2 else ", приблизьте, чтобы выбрать здание"]
-	_status.text = text

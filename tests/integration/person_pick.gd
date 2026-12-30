@@ -3,12 +3,12 @@ extends SceneTree
 # Тест выбора жителя (#47) на мини-городе tests/fixtures/sim_mini через SimSessionClient, MapView (без
 # участков карты — только слой жителей) и PersonCard: клик по точке выбирает ID этой точки снимка;
 # перекрывающиеся точки (одно положение — дом) выбираются по очереди повторным кликом; карточка
-# показывает профиль, место, положение и маршрут из ядра с метками оценок и настроек; журнал выбранного
+# показывает профиль, место, положение и маршрут из ядра без ID и пометок; журнал выбранного
 # включается на границе интервала (на паузе — при продолжении) и пишет только с неё; движущийся житель
 # остаётся тем же при уходе камеры и выгрузке участка и на общем виде; клик мимо точек и выбор здания
 # снимают выбор, повторный выбор начинает журнал заново; карточка помещается в окно и прокручивается.
 # Болезнь (#119): без показа ни карточка, ни карта, ни снимок её не раскрывают; с показом стадия, источник, место
-# и цепочка карточки — из снимка, источник помечен как модельная атрибуция, ссылка выбирает жителя.
+# и цепочка карточки — из снимка, ссылка выбирает жителя.
 # Если есть пакет moscow-2021 с sim/ и хранилище data/processed/session-store — карточка и маршрут
 # жителей полного региона в 8:00 (пешком, машиной, транспортом) и стоимость снимка с выбранным.
 # Запуск: godot --headless --path game --script ../tests/integration/person_pick.gd [-- --mini]
@@ -149,19 +149,19 @@ func _test_mini() -> void:
 		chosen.append(map.person_id)
 	check(chosen.slice(0, stack.size()) == stack and chosen[stack.size()] == stack[0], "повторный клик — следующий по кругу: %s" % chosen)
 	check(card.visible and card.person_id == stack[0] and client.selected_id == stack[0], "карточка и запрос — выбранного")
-	check(card.text().contains("В этой точке %d жителей" % stack.size()), "карточка говорит о перекрывающихся точках")
+	check(card.text().contains("1 из %d в этой точке" % stack.size()), "карточка говорит о перекрывающихся точках")
 
 	# На паузе журнал ещё не идёт: команда ждёт продвижения; карточка и снимок — того же ID.
 	snap = await fresh(client, 7 * 3600)
 	var person := client.selected_person()
 	check(int(person.get("id", -1)) == stack[0], "в снимке — выбранный житель")
 	check(not person.get("journaled", true), "на паузе журнал ещё не включён")
-	check(card.text().contains("включится на ближайшей границе"), "карточка: журнал включится на границе интервала")
+	check(not card.text().contains("Журнал"), "карточка: до границы интервала журнала нет")
 	var text := card.text()
-	for part in ["Житель %d" % stack[0], "Дом", "оценка", "настройка игры", "Семья", "Место", "Профиль", "Сейчас", "Журнал"]:
+	for part in ["Житель %d" % stack[0], "Возраст", "Роль", "Семья", "Здоровье", "Сейчас"]:
 		check(text.contains(part), "карточка содержит «%s»" % part)
-	check(String(person.get("home_ref", "")).substr(0, 1) in ["n", "w", "r"] and text.contains(String(person.home_ref)),
-		"дом — внешний ID здания: %s" % person.get("home_ref"))
+	check(String(person.get("home_ref", "")).substr(0, 1) in ["n", "w", "r"] and not text.contains(String(person.home_ref)),
+		"ID здания есть в снимке, но не в карточке: дом — внешний ID здания: %s" % person.get("home_ref"))
 	snap = await fresh(client, 7 * 3600 + 600)
 	person = client.selected_person()
 	check(person.get("journaled", false) and int(person.get("journal_since", -1)) == 7 * 3600, "журнал с границы 7:00: %s" % person.get("journal_since"))
@@ -365,15 +365,15 @@ func _test_disease() -> void:
 		var text := card.text()
 		check(d.stage == SimSessionClient.STAGES[stage_of[id]] and d.stages[-1].stage == d.stage, "стадия %d в карточке и точке" % id)
 		check(text.contains("[b]Болезнь[/b]: %s" % PersonCard.STAGES[d.stage]) and text.contains(PersonCard.INFECTED_AT[d.kind]), "карточка %d: стадия и место" % id)
-		check(text.contains("[url=%d]" % int(d.source)) and text.contains("модельная атрибуция"), "источник %d помечен" % int(d.source))
-		check(not String(d.ref).is_empty() and text.contains(String(d.ref)), "место заражения %s" % d.ref)
+		check(text.contains("[url=%d]" % int(d.source)), "источник %d" % int(d.source))
+		check(not String(d.ref).is_empty(), "место заражения %s" % d.ref)
 		if d.has("care"):
 			cared += 1
-			check(text.contains("[b]Врач[/b]") and text.contains(PersonCard._ref(d.care.clinic_ref)), "карточка %d: врач" % id)
+			check(text.contains("[b]Врач[/b]"), "карточка %d: врач" % id)
 		if d.has("bed"):
 			bedded += 1
-			check(text.contains("[b]Больница[/b]") and (int(d.bed.assigned) < 0 or text.contains(PersonCard._ref(d.bed.hospital_ref))), "карточка %d: больница" % id)
-			check(client.selected_person().where != "hospital" or text.contains("В больнице · здание"), "карточка %d: где он" % id)
+			check(text.contains("[b]Больница[/b]"), "карточка %d: больница" % id)
+			check(client.selected_person().where != "hospital" or text.contains("[b]Сейчас[/b]: в больнице"), "карточка %d: где он" % id)
 		check(d.chain[0] == d.source and d.chain[-1] == zero, "цепочка до нулевого пациента: %s" % d.chain)
 		if d.chain.size() > 1 and not linked:
 			linked = true
@@ -469,7 +469,7 @@ func _test_full() -> void:
 			"полный регион: маршрут жителя %d (%s)" % [int(picked[w]), w])
 		check(person.get("journaled", false), "полный регион: журнал выбранного ведётся")
 		var text := PersonCard.card_text(int(picked[w]), person, snap)
-		check(text.contains("Дом") and text.contains("Сейчас"), "полный регион: карточка")
+		check(text.contains("Роль") and text.contains("Сейчас"), "полный регион: карточка")
 		rows.append("  %s → сейчас %s: поездка %s %s, участков %d, точек маршрута %d; снимок — заполнение %.1f мс, передача %.1f мс" % [
 			w, person.get("where"), trip.get("kind"), trip.get("mode"), (trip.get("legs", []) as Array).size(),
 			(trip.get("points", PackedVector2Array()) as PackedVector2Array).size(), int(snap.fill_usec) / 1000.0,

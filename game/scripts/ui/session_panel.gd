@@ -2,13 +2,14 @@ class_name SessionPanel
 extends PanelContainer
 
 # Панель городской сессии (#45) внизу по центру: запуск и остановка, ход подготовки, ошибка пакета или
-# сценария, игровое время, ступени скорости и итоги по видам местонахождения из снимка (их сумма —
-# всё население: проверка сохранения на глазах) и отчёт мэру (#118, MayorPanel), если он есть в сценарии. Сессия запускается по кнопке или флагу --session
-# (решение автора): без запуска приложение не тратит память на жителей.
+# сценария, игровое время, ступени скорости, итоги по видам местонахождения из снимка и отчёт мэру (#118,
+# MayorPanel), если он есть в сценарии. Сумма итогов сверяется с населением: расхождение — ошибка на панели.
+# Сессия запускается по кнопке или флагу --session (решение автора): без запуска приложение не тратит память
+# на жителей. Пустые строки скрыты; темп ядра — в отладочном оверлее (F3).
 
 const WIDTH := 560.0
 const MARGIN := 8.0
-const BOTTOM := 36.0   # над подписью атрибуции (её высоту задаёт set_bottom)
+const BOTTOM := 8.0
 const TEXT := Color("#2b2b2b")
 const ERROR := Color("#8c1a1a")
 const MUTED := Color("#6b655e")
@@ -50,6 +51,7 @@ func _init() -> void:
 	row.add_theme_constant_override("separation", 6)
 	_start.focus_mode = Control.FOCUS_NONE
 	_start.add_theme_font_size_override("font_size", 13)
+	_start.tooltip_text = "Первый запуск — до получаса, следующие — около 20 секунд"
 	_start.pressed.connect(_on_start_pressed)
 	row.add_child(_start)
 	for i in SimSessionClient.SPEEDS.size():
@@ -59,8 +61,8 @@ func _init() -> void:
 		button.focus_mode = Control.FOCUS_NONE
 		button.add_theme_font_size_override("font_size", 13)
 		button.tooltip_text = "Пауза (пробел)" if i == 0 else (
-			"Столько, сколько успевает ядро" if SimSessionClient.SPEEDS[i] < 0 else
-			"%d интервал(а) по 5 мин в секунду" % SimSessionClient.SPEEDS[i])
+			"Как можно быстрее" if SimSessionClient.SPEEDS[i] < 0 else
+			"%d мин города в секунду" % (SimSessionClient.SPEEDS[i] * 5))
 		button.pressed.connect(func(): client.set_speed_index(i))
 		_speeds.append(button)
 		row.add_child(button)
@@ -74,12 +76,6 @@ func _init() -> void:
 	_counts.add_theme_color_override("font_color", MUTED)
 	column.add_child(_mayor)
 	add_child(column)
-
-
-## Нижний край панели — над подписью атрибуции высотой reserve (атрибуция многострочная).
-func set_bottom(reserve: float) -> void:
-	offset_bottom = -maxf(BOTTOM, reserve + MARGIN)
-	offset_top = offset_bottom - get_combined_minimum_size().y
 
 
 ## Привязать к клиенту; пустой package_dir — пакета с расчётными таблицами нет, запуск недоступен.
@@ -107,6 +103,7 @@ func _on_start_pressed() -> void:
 		client.stop()
 		_counts.text = ""
 		_mayor.show_snapshot({})
+		sync()
 	else:
 		start()
 
@@ -126,24 +123,30 @@ func sync() -> void:
 	_info.add_theme_color_override("font_color", TEXT)
 	match state:
 		"idle":
-			_info.text = "Город не запущен: подготовка всего региона — ~20 с, если места и поездки уже на диске, иначе до получаса; память ~4 ГБ." \
-				if not package_dir.is_empty() else "Нет пакета с расчётными таблицами (sim/): соберите пакет или укажите --package=<каталог>."
+			_info.text = "" if not package_dir.is_empty() else "Нет пакета города"
 		"preparing":
 			var elapsed := (Time.get_ticks_msec() - _prepare_started) / 1000.0 if _prepare_started > 0 else 0.0
 			_info.text = "Подготовка: этап %d из %d — %s (%.0f с)" % [int(status.get("stage", 0)), int(status.get("stages", 1)) - 2,
 				status.get("stage_name", ""), elapsed]
 		"ready", "finished":
 			var time := int(status.get("time", 0))
-			var line := "%s · %s жителей · %s" % [SimSessionClient.format_time(time, int(status.get("weekday", 0))),
-				number(int(status.get("persons", 0))), status.get("scenario", "")]
+			var line := SimSessionClient.format_time(time, int(status.get("weekday", 0)))
 			if state == "finished":
 				line += " · сценарий закончился"
-			elif client.speed_index != 0:
-				line += " · %.1f интерв./с" % float(status.get("intervals_per_s", 0.0))
 			_info.text = line
 		"failed", "cancelled":
 			_info.text = ("Подготовка прервана" if state == "cancelled" else "Ошибка") + ": " + String(status.get("message", ""))
 			_info.add_theme_color_override("font_color", ERROR)
+	_info.visible = not _info.text.is_empty()
+	_counts.visible = not _counts.text.is_empty()
+	_fit()
+
+
+## Высота — по видимым строкам: скрытая строка не оставляет пустого места, нижний край на месте.
+func _fit() -> void:
+	reset_size()
+	offset_bottom = -BOTTOM
+	offset_top = offset_bottom - get_combined_minimum_size().y
 
 
 func _process(_delta: float) -> void:
@@ -160,10 +163,14 @@ func _show_counts(snapshot: Dictionary) -> void:
 		for key: String in group[1]:
 			n += int(counts.get(key, 0))
 		total += n
-		parts.append("%s %s" % [group[0], number(n)])
+		if n > 0:
+			parts.append("%s %s" % [group[0], number(n)])
 	var persons := int(snapshot.get("persons", 0))
-	parts.append(("всего %s" % number(total)) + ("" if total == persons else " ≠ населению %d!" % persons))
+	if total != persons:
+		push_error("Итоги снимка %d не равны населению %d" % [total, persons])
+		parts.append("сумма %d ≠ населению %d!" % [total, persons])
 	_counts.text = " · ".join(parts)
+	_counts.visible = true
 
 
 ## Коротко для интерфейса: 9876, 12 тыс., 1,2 млн.
