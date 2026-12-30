@@ -1,0 +1,173 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include "mesim/population.h"
+#include "mesim/sim_clock.h"
+#include "mesim/status.h"
+
+// Указы мэра (#141, docs/measures.md): подготовка, вступление и отмена, деньги, усталость и решение каждого
+// жителя соблюдать меру. Здесь только кто и когда соблюдает; действие масок — #142, удалённой работы — #143.
+// Состояние меняется лишь на границах интервалов и не зависит от порций времени, снимков и числа потоков.
+// Эталон — game/sim/measures/measures_reference.gd.
+
+namespace mesim {
+
+class WorkerPool;
+
+enum class Measure : uint8_t { masks, remote, count };
+constexpr int kMeasures = static_cast<int>(Measure::count);
+
+// Где действуют маски: маска видов мест указа.
+constexpr uint8_t kMaskCollective = 1;  // работа и учёба
+constexpr uint8_t kMaskVisit = 2;
+constexpr uint8_t kMaskRide = 4;
+constexpr uint8_t kMaskPlaces = kMaskCollective | kMaskVisit | kMaskRide;
+
+// Команды: target — Measure; у введения масок value — виды мест, иначе 0. Виды 1 и 2 — mobility.h.
+constexpr uint32_t kCommandDecree = 3;
+constexpr uint32_t kCommandRepeal = 4;
+
+constexpr int32_t kFatigueFull = 10000;       // усталости нет
+constexpr double kMaxMoneyDays = 1.0e6;       // суммы — в суточных единицах
+constexpr uint32_t kMaxEstimateSample = 100000;
+
+// Числа сценария, все — game_setting. Деньги — в суточных единицах (1 единица на 1000 жителей).
+struct MeasureSettings {
+	struct Price {
+		double intro = 0.0, daily = 0.0;  // у масок — за каждый вид мест
+	};
+	std::array<double, kBehaviorLevels> compliance{};     // склонность по поведению
+	std::array<double, kSocioLevels> mask_capability{};   // возможность носить маску по ресурсам
+	std::array<double, kSocioLevels> remote_eligible{};   // доля работников, которым подходит удалённая работа
+	uint32_t grace_days = 0;                              // суток без усталости
+	double fatigue_per_day = 0.0, fatigue_floor = 1.0;
+	double mask_source = 1.0, mask_receiver = 1.0;        // множители маски у заразного и восприимчивого
+	std::array<uint32_t, kMeasures> prepare_h{};
+	double budget_start = 0.0, budget_income = 0.0;
+	std::array<Price, kMeasures> price{};
+	uint32_t estimate_sample = 0;                         // жителей в суточной выборке для мэра
+};
+
+Status check_measure_settings(const MeasureSettings &settings);
+
+struct Decree {
+	uint32_t index = 0;  // порядковый номер изданных указов
+	uint32_t from = 0;   // секунда вступления
+	uint8_t places = 0;  // виды мест, только у масок
+};
+
+enum class DecreeEvent : uint8_t {
+	issued,     // издан, введение оплачено
+	rejected,   // не хватило денег на введение
+	withdrawn,  // отозван до вступления
+	in_force,
+	repealed,
+	no_money,   // отменён в полночь: не хватило на сутки
+};
+const char *decree_event_name(DecreeEvent event);  // как в эталоне
+
+struct DecreeRecord {
+	uint32_t time = 0;
+	DecreeEvent event = DecreeEvent::issued;
+	uint32_t index = 0;
+	Measure measure = Measure::masks;
+	int64_t money = 0;  // остаток после события, 1/1000 суточной единицы
+};
+
+struct BudgetDay {
+	uint32_t time = 0;  // полночь
+	int64_t income = 0, spent = 0, left = 0;
+};
+
+// Оценка соблюдения для мэра: случайная выборка в полночь; у удалённой работы — из подходящих работников.
+struct ComplianceEstimate {
+	uint32_t time = 0;
+	Measure measure = Measure::masks;
+	uint32_t yes = 0, asked = 0;
+};
+
+// Изменился состав соблюдающих или места указа.
+struct ComplianceChange {
+	uint32_t time = 0;
+	Measure measure = Measure::masks;
+	uint8_t places = 0;
+	uint32_t persons = 0;
+};
+
+class MeasuresSim {
+public:
+	// profile — общий профиль жителей (живёт дольше объекта), worker — 1 у работника с поездками на работу.
+	Status init(const MeasureSettings &settings, uint64_t seed, const uint16_t *profile, const uint8_t *worker, size_t persons,
+			uint32_t interval_s, WorkerPool &pool);
+	bool active() const { return pool_ != nullptr; }
+
+	static bool is_command(uint32_t kind) { return kind == kCommandDecree || kind == kCommandRepeal; }
+	static Status check_command(const Command &command);
+	// Граница интервала: сначала её команды в порядке приёма, затем begin. begin вызывается для каждой границы.
+	void apply_command(const Command &command);
+	void begin(uint32_t t);
+
+	const Decree *in_force(Measure m) const { return state_[int(m)].active ? &state_[int(m)].now : nullptr; }
+	const Decree *preparing(Measure m) const { return state_[int(m)].pending ? &state_[int(m)].next : nullptr; }
+	bool ending(Measure m) const { return state_[int(m)].ending; }  // отмена в ближайшую полночь
+	bool complies(Measure m, uint32_t id) const { return bit(state_[int(m)].who, id); }
+	uint32_t complying(Measure m) const { return state_[int(m)].count; }
+	bool can_work_remotely(uint32_t id) const { return bit(eligible_, id); }
+	int32_t fatigue(Measure m) const;  // множитель соблюдения, 1/10 000
+	int64_t money() const { return money_; }
+	int64_t daily_cost() const;        // действующих указов
+
+	const std::vector<DecreeRecord> &log() const { return log_; }
+	const std::vector<BudgetDay> &budget() const { return budget_; }
+	const std::vector<ComplianceEstimate> &estimates() const { return estimates_; }
+	const std::vector<ComplianceChange> &changes() const { return changes_; }
+
+	uint64_t state_hash() const;  // 0, пока мэр ничего не решал: партия без указов совпадает с прежней
+	uint64_t memory_bytes() const;
+
+private:
+	struct State {
+		bool active = false, pending = false, ending = false;
+		Decree now, next;
+		uint32_t days = 0;             // накоплено суток действия
+		int32_t used_fatigue = 0;      // при ней посчитан who; 0 — не соблюдает никто
+		uint8_t places = 0;            // виды мест последнего изменения
+		uint32_t count = 0;
+		std::vector<uint64_t> who;     // бит на жителя
+	};
+
+	WorkerPool *pool_ = nullptr;
+	const uint16_t *profile_ = nullptr;
+	size_t persons_ = 0;
+	uint32_t interval_s_ = kDefaultIntervalS;
+	uint64_t key_ = 0, estimate_key_ = 0;
+	uint32_t grace_ = 0, sample_ = 0;
+	int32_t per_day_ = 0, floor_ = kFatigueFull;
+	uint32_t tired_cap_ = 0;  // дальше усталость не растёт
+	uint32_t prepare_s_[kMeasures] = {};
+	int64_t intro_[kMeasures] = {}, daily_[kMeasures] = {};
+	int64_t income_ = 0, money_ = 0;
+	uint32_t issued_ = 0;
+	std::array<std::array<uint64_t, kBehaviorLevels * kSocioLevels>, kMeasures> threshold_{};  // ⌊P·2³²⌋
+	State state_[kMeasures];
+	std::vector<uint64_t> eligible_;
+	std::vector<DecreeRecord> log_;
+	std::vector<BudgetDay> budget_;
+	std::vector<ComplianceEstimate> estimates_;
+	std::vector<ComplianceChange> changes_;
+
+	static bool bit(const std::vector<uint64_t> &bits, uint32_t id) {
+		return size_t(id >> 6) < bits.size() && ((bits[id >> 6] >> (id & 63)) & 1) != 0;
+	}
+	int64_t cost(int m, const Decree &decree) const;
+	void note(uint32_t t, DecreeEvent event, uint32_t index, int m);
+	void midnight(uint32_t t);
+	void recompute(uint32_t t, int m);
+	void estimate(uint32_t t, int m);
+};
+
+} // namespace mesim

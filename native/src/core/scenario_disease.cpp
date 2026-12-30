@@ -271,4 +271,55 @@ Status parse_medicine(const json::Value &v, const StayHomeSettings &stay_home, M
 	return Status::success();
 }
 
+Status parse_measures(const json::Value &v, MeasureSettings &out) {
+	Reader r;
+	MeasureSettings m;
+	if (!r.object(v, "measures", { "value_kind", "compliance", "fatigue", "masks", "remote", "budget", "estimate_sample" })) {
+		return r.status();
+	}
+	const json::Value &kind = *v.get("value_kind");
+	if (!kind.is_string() || kind.string != "game_setting") {
+		r.fail("measures.value_kind должен быть «game_setting»: числа мер вымышленные");
+	}
+	r.levels(*v.get("compliance"), "measures.compliance", { "careless", "average", "careful", "strict" }, m.compliance, 1.0);
+	const json::Value &fatigue = *v.get("fatigue");
+	if (r.object(fatigue, "measures.fatigue", { "grace_days", "per_day", "floor" })) {
+		m.grace_days = r.whole(*fatigue.get("grace_days"), "measures.fatigue.grace_days", 0, 36600);
+		m.fatigue_per_day = r.number(*fatigue.get("per_day"), "measures.fatigue.per_day", 0.0, 1.0);
+		m.fatigue_floor = r.number(*fatigue.get("floor"), "measures.fatigue.floor", 0.0, 1.0);
+	}
+	const json::Value &masks = *v.get("masks");
+	if (r.object(masks, "measures.masks", { "capability", "source_factor", "receiver_factor", "prepare_h" })) {
+		r.levels(*masks.get("capability"), "measures.masks.capability", { "low", "middle", "upper_middle", "high" }, m.mask_capability, 1.0);
+		m.mask_source = r.number(*masks.get("source_factor"), "measures.masks.source_factor", 0.0, 1.0);
+		m.mask_receiver = r.number(*masks.get("receiver_factor"), "measures.masks.receiver_factor", 0.0, 1.0);
+		m.prepare_h[size_t(Measure::masks)] = r.whole(*masks.get("prepare_h"), "measures.masks.prepare_h", 0, 720);
+	}
+	const json::Value &remote = *v.get("remote");
+	if (r.object(remote, "measures.remote", { "eligible", "prepare_h" })) {
+		r.levels(*remote.get("eligible"), "measures.remote.eligible", { "low", "middle", "upper_middle", "high" }, m.remote_eligible, 1.0);
+		m.prepare_h[size_t(Measure::remote)] = r.whole(*remote.get("prepare_h"), "measures.remote.prepare_h", 0, 720);
+	}
+	const json::Value &budget = *v.get("budget");
+	if (r.object(budget, "measures.budget", { "start", "income", "masks", "remote" })) {
+		m.budget_start = r.number(*budget.get("start"), "measures.budget.start", 0.0, kMaxMoneyDays);
+		m.budget_income = r.number(*budget.get("income"), "measures.budget.income", 0.0, kMaxMoneyDays);
+		for (const Measure measure : { Measure::masks, Measure::remote }) {
+			const char *const name = measure == Measure::masks ? "masks" : "remote";
+			const std::string where = std::string("measures.budget.") + name;
+			const json::Value &price = *budget.get(name);
+			if (r.object(price, where, { "intro", "daily" })) {
+				m.price[size_t(measure)].intro = r.number(*price.get("intro"), where + ".intro", 0.0, kMaxMoneyDays);
+				m.price[size_t(measure)].daily = r.number(*price.get("daily"), where + ".daily", 0.0, kMaxMoneyDays);
+			}
+		}
+	}
+	m.estimate_sample = r.whole(*v.get("estimate_sample"), "measures.estimate_sample", 1, kMaxEstimateSample);
+	if (!r.ok()) {
+		return r.status();
+	}
+	out = m;
+	return Status::success();
+}
+
 } // namespace mesim
