@@ -1032,9 +1032,9 @@ void test_parse_measures(const std::string &scenarios) {
 		return;
 	}
 	const MeasureSettings &m = sc.measures;
-	CHECK(m.compliance[2] == 0.85 && m.mask_capability[0] == 0.8 && m.remote_eligible[3] == 0.6 && m.grace_days == 14);
-	CHECK(m.fatigue_per_day == 0.01 && m.fatigue_floor == 0.5 && m.mask_source == 0.5 && m.mask_receiver == 0.7);
-	CHECK(m.prepare_h[0] == 24 && m.prepare_h[1] == 48 && m.budget_start == 60.0 && m.budget_income == 0.2);
+	CHECK(m.compliance[2] == 0.95 && m.mask_capability[0] == 0.8 && m.remote_eligible[3] == 0.8 && m.grace_days == 21);
+	CHECK(m.fatigue_per_day == 0.005 && m.fatigue_floor == 0.7 && m.mask_source == 0.25 && m.mask_receiver == 0.4);
+	CHECK(m.prepare_h[0] == 24 && m.prepare_h[1] == 48 && m.budget_start == 50.0 && m.budget_income == 1.0 && m.loss_factor == 5.0);
 	CHECK(sc.has_cordon && sc.cordon.pass == 0.15 && sc.cordon.service_s == 9 && sc.cordon.post.daily == 0.1 && sc.cordon.max_posts == 8);
 	CHECK(m.price[0].intro == 2.0 && m.price[1].daily == 0.5 && m.estimate_sample == 1000);
 	struct Case {
@@ -1047,11 +1047,11 @@ void test_parse_measures(const std::string &scenarios) {
 		{ "\"service_s\": 9", "\"service_s\": 0", "measures.cordon.service_s" },
 		{ "\"new_post\": 0.5", "\"new_posts\": 0.5", "new_posts" },
 		{ "\"value_kind\": \"game_setting\"", "\"value_kind\": \"observed\"", "measures.value_kind" },
-		{ "\"average\": 0.6, \"careful\": 0.85, \"strict\": 0.95}", "\"average\": 0.6, \"careful\": 1.85, \"strict\": 0.95}", "measures.compliance.careful" },
-		{ "\"floor\": 0.5", "\"floor\": -1", "measures.fatigue.floor" },
-		{ "\"source_factor\": 0.5,", "", "measures.masks.source_factor" },
+		{ "\"average\": 0.8, \"careful\": 0.95, \"strict\": 1.0}", "\"average\": 0.8, \"careful\": 1.85, \"strict\": 1.0}", "measures.compliance.careful" },
+		{ "\"floor\": 0.7", "\"floor\": -1", "measures.fatigue.floor" },
+		{ "\"source_factor\": 0.25,", "", "measures.masks.source_factor" },
 		{ "\"prepare_h\": 48", "\"prepare_h\": 0.5", "measures.remote.prepare_h" },
-		{ "\"income\": 0.2", "\"income\": -0.2", "measures.budget.income" },
+		{ "\"income\": 1.0", "\"income\": -0.2", "measures.budget.income" },
 		{ "\"daily\": 0.5", "\"daily\": 0.5, \"hourly\": 1", "hourly" },
 		{ "\"estimate_sample\": 1000", "\"estimate_sample\": 0", "measures.estimate_sample" },
 	};
