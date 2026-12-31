@@ -161,7 +161,7 @@ func _test_disease() -> void:
 
 ## Бюджет ушёл в минус: партия закончилась в эти сутки, дальше время не идёт.
 func _test_bankrupt(text: String) -> void:
-	for change in [["\"start\": 60", "\"start\": 2.5"], ["\"income\": 0.2", "\"income\": 0"]]:
+	for change in [["\"start\": 50", "\"start\": 2.5"], ["\"income\": 1.0", "\"income\": 0"]]:
 		check(text.contains(change[0]), "в сценарии нет %s" % change[0])
 		text = text.replace(change[0], change[1])
 	var s := new_session()
