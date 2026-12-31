@@ -66,13 +66,14 @@ func wait_state(session: RefCounted, states: Array, limit := WAIT_MSEC) -> bool:
 
 ## Дождаться игрового времени (run_until) и снимка на нём.
 # with_disease — ждать снимка по новому запросу: на том же времени прежний ещё опубликован.
-func reach(session: RefCounted, time: int, with_disease := false) -> Dictionary:
+func reach(session: RefCounted, time: int, with_disease := false, with_hash := false) -> Dictionary:
 	session.run_until(time)
 	var started := Time.get_ticks_msec()
 	while Time.get_ticks_msec() - started < WAIT_MSEC:
 		var snap: Dictionary = session.get_snapshot(true)
 		if session.get_status().time == time and snap.get("time", -1) == time and session.get_status().run_until == -1 \
-				and (snap.disease_shown or not with_disease):
+				and (snap.disease_shown or not with_disease) \
+				and (snap.has("state_hash") or not with_hash):
 			return snap
 		OS.delay_msec(2)
 	check(false, "не дошли до времени %d: %s" % [time, session.get_status()])
@@ -81,7 +82,7 @@ func reach(session: RefCounted, time: int, with_disease := false) -> Dictionary:
 
 func hash_at(session: RefCounted, time: int) -> String:
 	session.request_snapshot(PackedInt32Array(), 0, PackedInt32Array(), true)
-	return String(reach(session, time).get("state_hash", ""))
+	return String(reach(session, time, false, true).get("state_hash", ""))
 
 
 func check_snapshot(snap: Dictionary, what: String) -> void:
@@ -400,6 +401,15 @@ func _test_client_and_panel() -> void:
 	check(client.speed_index == 2 and client.status.speed == 4, "пробел возвращает прежнюю скорость: %s" % client.status.speed)
 	client.toggle_pause()
 	print("OK: панель — %s | %s" % [panel._info.text, panel._counts.text])
+	# Состояние «finished» приходит раньше последнего снимка: причина конца — из снимка.
+	client.status.state = "finished"
+	panel.sync()
+	check(panel._info.text.contains("сценарий закончился"), "конец партии: %s" % panel._info.text)
+	var last := client.snapshot.duplicate()
+	last.measures = {"bankrupt": true}
+	client.snapshot = last
+	panel._on_snapshot(last)
+	check(panel._info.text.contains("деньги кончились"), "поражение на панели: %s" % panel._info.text)
 	panel._on_start_pressed()
 	check(client.status.state == "idle" and panel._start.text == "Запустить город", "остановка из панели")
 	var empty := SessionPanel.new()

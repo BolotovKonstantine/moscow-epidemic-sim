@@ -270,6 +270,22 @@ void test_shares() {
 	CHECK(hashes[0] != 0 && hashes[0] == hashes[1] && hashes[0] == hashes[2]);
 }
 
+// Доход × (1 − коэффициент × доля потерь) — без округления до умножения.
+void test_income() {
+	const Town town(100);
+	WorkerPool pool(1);
+	for (const auto &[lost, income] : { std::pair<uint64_t, int64_t>{ 0, 200 }, { 1, 180 }, { 4, 120 }, { 9, 20 }, { 10, 0 }, { 1000, 0 } }) {
+		MeasureSettings s = settings();
+		s.loss_factor = kMaxLossFactor;
+		MeasuresSim sim;
+		CHECK(sim.init(s, 1, town.profile.data(), town.worker.data(), 100, 300, pool).ok());
+		sim.begin(0);
+		sim.set_work(lost, 1000);
+		sim.begin(kDay);
+		CHECK(sim.budget().size() == 1 && sim.budget()[0].income == income);
+	}
+}
+
 void test_rejects() {
 	const Town town(100);
 	WorkerPool pool(1);
@@ -319,6 +335,7 @@ int main(int argc, char **argv) {
 	test_rejects();
 	test_shares();
 	test_repeal_by_index();
+	test_income();
 	for (const char *name : { "measures_mini", "measures_clinic", "cordon_mini" }) {
 		test_scene(argv[1], name, 1, 24 * kDay);
 		test_scene(argv[1], name, 4, 300);

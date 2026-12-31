@@ -156,7 +156,7 @@ static func _income(m: Dictionary, work: Array) -> int:
 	if work[1] == 0:
 		return m.income
 	var share: int = mini(work[0], work[1]) * 1000000 / work[1]
-	return m.income - mini(m.income, m.income * share / 1000000 * m.loss / 1000)
+	return m.income - m.income * mini(share * m.loss, 1000000000) / 1000000000
 
 
 # Дальше этого числа суток усталость не растёт, поэтому отдых помогает сразу.

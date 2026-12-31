@@ -527,8 +527,8 @@ void MeasuresSim::apply_command(const Command &c) {
 // Доход × (1 − коэффициент × доля потерянных часов), не меньше нуля; доля — в миллионных.
 void MeasuresSim::set_work(uint64_t lost_s, uint64_t planned_s) {
 	const uint64_t share = planned_s > 0 ? std::min(lost_s, planned_s) * 1000000u / planned_s : 0;
-	const uint64_t cut = uint64_t(full_income_) * share / 1000000u * loss_milli_ / 1000u;
-	income_ = full_income_ - int64_t(std::min(cut, uint64_t(full_income_)));
+	const uint64_t cut = std::min<uint64_t>(share * loss_milli_, 1000000000u);  // часть дохода, 10⁻⁹
+	income_ = full_income_ - int64_t(uint64_t(full_income_) * cut / 1000000000u);
 }
 
 uint32_t MeasuresSim::broke_at() const {

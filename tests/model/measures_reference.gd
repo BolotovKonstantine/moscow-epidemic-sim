@@ -166,6 +166,9 @@ func _test_money() -> void:
 	data.budget["loss_factor"] = 2.0
 	var m := Measures.parse(data, SCENE)
 	same([[0, 0], [0, 100], [10, 100], [50, 100], [100, 100]].map(func(w): return Measures._income(m, w)), [200, 200, 160, 0, 0], "доход и потери")
+	data.budget["loss_factor"] = 100.0
+	m = Measures.parse(data, SCENE)
+	same([[1, 1000], [4, 1000], [9, 1000], [10, 1000]].map(func(w): return Measures._income(m, w)), [180, 120, 20, 0], "малые потери при большом коэффициенте")
 
 
 # Среднее поведение, средние ресурсы: порог 0,54; житель с u перестаёт в первые сутки, когда
