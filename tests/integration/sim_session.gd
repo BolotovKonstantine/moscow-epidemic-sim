@@ -66,13 +66,14 @@ func wait_state(session: RefCounted, states: Array, limit := WAIT_MSEC) -> bool:
 
 ## Дождаться игрового времени (run_until) и снимка на нём.
 # with_disease — ждать снимка по новому запросу: на том же времени прежний ещё опубликован.
-func reach(session: RefCounted, time: int, with_disease := false) -> Dictionary:
+func reach(session: RefCounted, time: int, with_disease := false, with_hash := false) -> Dictionary:
 	session.run_until(time)
 	var started := Time.get_ticks_msec()
 	while Time.get_ticks_msec() - started < WAIT_MSEC:
 		var snap: Dictionary = session.get_snapshot(true)
 		if session.get_status().time == time and snap.get("time", -1) == time and session.get_status().run_until == -1 \
-				and (snap.disease_shown or not with_disease):
+				and (snap.disease_shown or not with_disease) \
+				and (snap.has("state_hash") or not with_hash):
 			return snap
 		OS.delay_msec(2)
 	check(false, "не дошли до времени %d: %s" % [time, session.get_status()])
@@ -81,7 +82,7 @@ func reach(session: RefCounted, time: int, with_disease := false) -> Dictionary:
 
 func hash_at(session: RefCounted, time: int) -> String:
 	session.request_snapshot(PackedInt32Array(), 0, PackedInt32Array(), true)
-	return String(reach(session, time).get("state_hash", ""))
+	return String(reach(session, time, false, true).get("state_hash", ""))
 
 
 func check_snapshot(snap: Dictionary, what: String) -> void:
@@ -153,7 +154,25 @@ func _test_disease() -> void:
 	_check_measures(snap)
 	for x in snap.patient_infected:
 		check(x.id != zero and snap.infections[x.kind] > 0, "запись о заражении: %s" % x)
+	_test_bankrupt(text)
 	print("OK: болезнь: нулевой пациент %d, стадии %s, заразил %d" % [zero, snap.stages, snap.patient_infected.size()])
+	s.stop()
+
+
+## Бюджет ушёл в минус: партия закончилась в эти сутки, дальше время не идёт.
+func _test_bankrupt(text: String) -> void:
+	for change in [["\"start\": 60", "\"start\": 2.5"], ["\"income\": 0.2", "\"income\": 0"]]:
+		check(text.contains(change[0]), "в сценарии нет %s" % change[0])
+		text = text.replace(change[0], change[1])
+	var s := new_session()
+	check(s.start(fixture, text, store).ok and wait_state(s, ["ready"]), "сценарий без денег: %s" % s.get_status())
+	s.issue_decree("masks", PackedStringArray(["ride"]))
+	var snap := reach(s, DAY)
+	check(not snap.measures.bankrupt and snap.measures.broke_at == 2 * DAY, "прогноз: %s" % snap.measures)
+	s.run_until(5 * DAY)
+	check(wait_state(s, ["finished"]), "поражение: %s" % s.get_status())
+	snap = reach(s, 2 * DAY + 300)  # минус 0,1 единицы на 1678 жителей округляется до нуля
+	check(snap.measures.bankrupt and snap.measures.money <= 0 and s.get_status().time == 2 * DAY + 300, "партия закончилась: %s" % s.get_status())
 	s.stop()
 
 
@@ -173,7 +192,12 @@ func _check_measures(snap: Dictionary) -> void:
 			"posts": [{"waiting": 2, "passed": 40, "max_wait_s": 660}, {"waiting": 1, "passed": 2, "max_wait_s": 60}]}]
 	m.log = [{"time": snap.time, "event": "rejected", "index": 2, "measure": "remote", "money": 0}]
 	text = "\n".join([MayorPanel.measures_text(m, snap.time), MeasuresPanel.decree_text(m.decrees[0]), MeasuresPanel.decree_text(m.decrees[1])])
-	for part in ["транспорт · с суток 2, 09:00 · 5 в сутки, всего 34", "на постах ждут 3, прошли сегодня 42, дольше всего 11 мин",
+	check(not m.bankrupt and m.broke_at == -1 and not text.contains("Денег хватит"), "без указов деньги не кончаются: %s" % text)
+	m.broke_at = 40 * DAY
+	text += "\n" + MayorPanel.measures_text(m, snap.time)
+	m.bankrupt = true
+	text += "\n" + MayorPanel.measures_text(m, snap.time)
+	for part in ["Денег хватит до суток 41", "Деньги кончились", "транспорт · с суток 2, 09:00 · 5 в сутки, всего 34", "на постах ждут 3, прошли сегодня 42, дольше всего 11 мин",
 			"отменено поездок 7, потеряно часов 41", "Удалённая работа: не хватает денег"]:
 		check(text.contains(part), "панель мер: нет «%s» в\n%s" % [part, text])
 
@@ -377,6 +401,15 @@ func _test_client_and_panel() -> void:
 	check(client.speed_index == 2 and client.status.speed == 4, "пробел возвращает прежнюю скорость: %s" % client.status.speed)
 	client.toggle_pause()
 	print("OK: панель — %s | %s" % [panel._info.text, panel._counts.text])
+	# Состояние «finished» приходит раньше последнего снимка: причина конца — из снимка.
+	client.status.state = "finished"
+	panel.sync()
+	check(panel._info.text.contains("сценарий закончился"), "конец партии: %s" % panel._info.text)
+	var last := client.snapshot.duplicate()
+	last.measures = {"bankrupt": true}
+	client.snapshot = last
+	panel._on_snapshot(last)
+	check(panel._info.text.contains("деньги кончились"), "поражение на панели: %s" % panel._info.text)
 	panel._on_start_pressed()
 	check(client.status.state == "idle" and panel._start.text == "Запустить город", "остановка из панели")
 	var empty := SessionPanel.new()

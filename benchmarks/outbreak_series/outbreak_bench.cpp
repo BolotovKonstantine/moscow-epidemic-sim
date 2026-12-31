@@ -226,6 +226,21 @@ int main(int argc, char **argv) {
 	std::printf("],\n  \"complying_now\": [%u, %u], \"skipped_trips\": %llu,\n", measures.complying(Measure::masks),
 			measures.complying(Measure::remote), (unsigned long long)session.mobility().stats().skipped);
 
+	Snapshot report_now;
+	session.fill_snapshot(SnapshotRequest(), report_now);
+	const auto lost = [&](const char *name, uint64_t ActivityDay::*part) {
+		std::printf("%s\"%s\": [", part == &ActivityDay::illness_s ? "" : ", ", name);
+		for (size_t d = 0; d < report_now.activity.size(); ++d) {
+			std::printf("%s%llu", d ? ", " : "", (unsigned long long)(report_now.activity[d].*part / 3600));
+		}
+		std::printf("]");
+	};
+	std::printf("  \"money\": %.1f, \"lost_work_h\": {", double(measures.money()) / 1000.0);
+	lost("illness", &ActivityDay::illness_s);
+	lost("remote", &ActivityDay::remote_s);
+	lost("cordon", &ActivityDay::cordon_s);
+	std::printf("},\n");
+
 	const MobilityStats &moves = session.mobility().stats();
 	const Cordons::Stats &zones = session.cordons().stats();
 	std::printf("  \"cordon\": {\"network_s\": %.2f, \"networks\": %u, \"plan_s\": %.2f, \"change_s\": %.2f, \"prepared\": %u, \"crossing_plans\": %llu, \"no_pass_plans\": %llu, \"replanned\": %llu, "

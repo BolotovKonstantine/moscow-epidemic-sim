@@ -413,7 +413,9 @@ struct Session::State {
 
 void Session::State::close_activity_day() {
 	const LostWork lost = sim.take_lost_work();
-	activity.push_back({ lost.illness_s, lost.remote_s * kRemoteLossPercent / 100, lost.cordon_s });
+	const ActivityDay day{ lost.illness_s, lost.remote_s * kRemoteLossPercent / 100, lost.cordon_s };
+	activity.push_back(day);
+	measures.set_work(day.illness_s + day.remote_s + day.cordon_s, lost.planned_s);
 	zone_day = lost.zones;
 	zone_total.add(lost);
 }
@@ -424,6 +426,8 @@ void Session::State::fill_measures(Snapshot &out) const {
 	out.money = measures.money();
 	out.income = measures.income();
 	out.daily_cost = measures.daily_cost(t);
+	out.broke_at = measures.broke_at();
+	out.bankrupt = measures.bankrupt();
 	out.decree_log = measures.log();
 	Decree one;
 	one.places = kMaskRide;
@@ -1303,6 +1307,8 @@ void Session::fill_snapshot(const SnapshotRequest &request, Snapshot &out) const
 	out.has_medicine = false;
 	out.has_measures = false;
 	out.money = out.income = out.daily_cost = 0;
+	out.broke_at = kNeverBroke;
+	out.bankrupt = false;
 	out.prices = MayorPrices();
 	out.decrees.clear();
 	out.decree_log.clear();

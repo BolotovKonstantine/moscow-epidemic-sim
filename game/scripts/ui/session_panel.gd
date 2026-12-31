@@ -85,7 +85,7 @@ func bind(session_client: SimSessionClient, package: String, scenario := SimSess
 	scenario_path = scenario
 	store_dir = store
 	client.status_changed.connect(func(_s): sync())
-	client.snapshot_received.connect(_show_counts)
+	client.snapshot_received.connect(_on_snapshot)
 	client.snapshot_received.connect(_mayor.show_snapshot)
 	sync()
 
@@ -132,7 +132,7 @@ func sync() -> void:
 			var time := int(status.get("time", 0))
 			var line := SimSessionClient.format_time(time, int(status.get("weekday", 0)))
 			if state == "finished":
-				line += " · сценарий закончился"
+				line += " · партия проиграна: деньги кончились" if client.snapshot.get("measures", {}).get("bankrupt", false) else " · сценарий закончился"
 			_info.text = line
 		"failed", "cancelled":
 			_info.text = ("Подготовка прервана" if state == "cancelled" else "Ошибка") + ": " + String(status.get("message", ""))
@@ -152,6 +152,13 @@ func _fit() -> void:
 func _process(_delta: float) -> void:
 	if client != null and client.is_preparing():
 		sync()  # секундомер подготовки
+
+
+## Причину конца партии несёт последний снимок, а он приходит позже состояния «finished».
+func _on_snapshot(snapshot: Dictionary) -> void:
+	_show_counts(snapshot)
+	if client.over():
+		sync()
 
 
 func _show_counts(snapshot: Dictionary) -> void:

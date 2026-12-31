@@ -17,7 +17,7 @@ const SCENES := "../tests/scenarios"
 const DAY := 86400
 const HOUR := 3600
 const KEYS := ["absent", "budget", "checkpoints", "compliance", "decrees", "departures", "estimates", "hospital", "infections",
-		"medicine", "remote", "reports", "skipped", "transitions", "violations"]
+		"medicine", "remote", "reports", "skipped", "transitions", "violations", "work"]
 
 var SCENE := {"residents": range(400)}
 var failures := 0
@@ -140,7 +140,7 @@ func _test_decrees() -> void:
 	same(_course(_data([]), 3).changes, [], "без указов меры не действуют")
 
 
-# Дорогой указ отклоняется; при нехватке отменяется изданный последним, а неоплаченный не вступает.
+# Дорогой указ отклоняется; при нехватке на сутки меры остаются, бюджет уходит в минус — это поражение.
 func _test_money() -> void:
 	var data := _data([_issue(0, "masks", ["ride"]), _issue(HOUR, "remote"), _issue(2 * HOUR, "masks", ["ride", "visit", "collective"])])
 	data.budget.start = 7.5
@@ -149,18 +149,26 @@ func _test_money() -> void:
 	same(out.log, [
 			[0, "issued", 0, "masks", 5500], [HOUR, "issued", 1, "remote", 500], [2 * HOUR, "rejected", 2, "masks", 500],
 			[DAY, "in_force", 0, "masks", 200],
-			[2 * DAY, "no_money", 0, "masks", 200],
-			[3 * DAY, "no_money", 1, "remote", 200],
+			[3 * DAY, "in_force", 1, "remote", -900],
 	], "нехватка денег")
-	# Замена, на которую не хватило содержания, не вступает, а прежний указ остаётся.
+	same([out.bankrupt, out.budget[1]], [2 * DAY, [2 * DAY, 0, 300, -100]], "поражение в первую полночь с минусом")
+	same(_course(_data([]), 3).bankrupt, Measures.NEVER, "без указов поражения нет")
+	# Замена, на которую не хватило содержания, вступает, но бюджет уходит в минус.
 	data = _data([_issue(0, "masks", ["ride"]), _issue(DAY + 12 * HOUR, "masks", ["ride", "visit"])])
 	data.masks.prepare_h = 12
 	data.budget.start = 6.8
 	data.budget.income = 0
 	out = _course(data, 3)
-	same(out.log.slice(-2), [[DAY + 12 * HOUR, "issued", 1, "masks", 500], [2 * DAY, "no_money", 1, "masks", 500]], "замена без денег")
-	same(out.budget[-1], [2 * DAY, 0, 300, 200], "замена без денег: прежний указ оплачен")
-	same(out.changes.size(), 1, "замена без денег: места прежние")
+	same(out.log.slice(-2), [[DAY + 12 * HOUR, "issued", 1, "masks", 500], [2 * DAY, "in_force", 1, "masks", -100]], "замена без денег")
+	same([out.bankrupt, out.changes.size()], [2 * DAY, 2], "замена без денег: поражение")
+	# Доход 0,2: при коэффициенте 2 потеря десятой части часов отнимает пятую часть дохода, половины — весь.
+	data = _data([])
+	data.budget["loss_factor"] = 2.0
+	var m := Measures.parse(data, SCENE)
+	same([[0, 0], [0, 100], [10, 100], [50, 100], [100, 100]].map(func(w): return Measures._income(m, w)), [200, 200, 160, 0, 0], "доход и потери")
+	data.budget["loss_factor"] = 100.0
+	m = Measures.parse(data, SCENE)
+	same([[1, 1000], [4, 1000], [9, 1000], [10, 1000]].map(func(w): return Measures._income(m, w)), [180, 120, 20, 0], "малые потери при большом коэффициенте")
 
 
 # Среднее поведение, средние ресурсы: порог 0,54; житель с u перестаёт в первые сутки, когда

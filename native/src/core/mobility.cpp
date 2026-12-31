@@ -1201,7 +1201,9 @@ const Errand &MobilitySim::errand(uint32_t id) const {
 void MobilitySim::finish_errand(Lane &lane, uint32_t id, uint32_t t) {
 	ActiveErrand &e = errands_[errand_index(id)];
 	e.done = true;
-	lane.lost.illness_s += shifts_between(id, e.since, t);
+	const uint64_t lost = shifts_between(id, e.since, t);
+	lane.lost.illness_s += lost;
+	lane.lost.planned_s += lost;
 	kind_[id] = uint8_t(TripKind::outbound);
 }
 
@@ -1269,6 +1271,7 @@ void LostWork::add(const LostWork &other) {
 	illness_s += other.illness_s;
 	remote_s += other.remote_s;
 	cordon_s += other.cordon_s;
+	planned_s += other.planned_s;
 	for (const Zone &z : other.zones) {
 		Zone &mine = zone(z.decree);
 		mine.cancelled += z.cancelled;
@@ -1293,10 +1296,12 @@ uint64_t MobilitySim::shifts_between(uint32_t id, uint32_t from, uint32_t to) co
 }
 
 // Поездка не состоялась из-за зоны указа decree (kRouteNone — обе точки вне зон, а пути нет).
-void MobilitySim::lose_to_cordon(Lane &lane, uint32_t id, uint32_t decree) {
+// queued — житель уже ехал: смена посчитана в planned_s при выезде.
+void MobilitySim::lose_to_cordon(Lane &lane, uint32_t id, uint32_t decree, bool queued) {
 	Shift shift;
 	const uint64_t lost = kind(id) == TripKind::outbound && schedule_->last_shift(id, lane.now, shift) ? shift.length_s : 0;
 	lane.lost.cordon_s += lost;
+	lane.lost.planned_s += queued ? 0 : lost;
 	if (decree != kRouteNone) {
 		LostWork::Zone &zone = lane.lost.zone(decree);
 		++zone.cancelled;
@@ -1311,12 +1316,16 @@ LostWork MobilitySim::take_lost_work() {
 		lane->lost = LostWork();
 	}
 	for (auto &[id, since] : in_hospital_) {
-		out.illness_s += shifts_between(id, since, now_);
+		const uint64_t lost = shifts_between(id, since, now_);
+		out.illness_s += lost;
+		out.planned_s += lost;
 		since = now_;
 	}
 	for (ActiveErrand &e : errands_) {  // приём, который ещё не закончился
 		if (!e.done && e.since != UINT32_MAX) {
-			out.illness_s += shifts_between(e.errand.id, e.since, now_);
+			const uint64_t lost = shifts_between(e.errand.id, e.since, now_);
+			out.illness_s += lost;
+			out.planned_s += lost;
 			e.since = now_;
 		}
 	}
@@ -1328,12 +1337,16 @@ LostWork MobilitySim::take_lost_work() {
 void MobilitySim::death(uint32_t id, uint32_t t) {
 	const auto stay = in_hospital_.find(id);
 	if (stay != in_hospital_.end()) {
-		lanes_[0]->lost.illness_s += shifts_between(id, stay->second, t);
+		const uint64_t lost = shifts_between(id, stay->second, t);
+		lanes_[0]->lost.illness_s += lost;
+		lanes_[0]->lost.planned_s += lost;
 		in_hospital_.erase(stay);
 	}
 	const size_t i = errand_index(id);
 	if (i < errands_.size() && errands_[i].errand.id == id && !errands_[i].done) {
-		lanes_[0]->lost.illness_s += shifts_between(id, errands_[i].since, t);
+		const uint64_t lost = shifts_between(id, errands_[i].since, t);
+		lanes_[0]->lost.illness_s += lost;
+		lanes_[0]->lost.planned_s += lost;
 		errands_[i].since = UINT32_MAX;
 	}
 }
@@ -1362,7 +1375,9 @@ void MobilitySim::run_hospital_moves() {
 		lane.start_event(event_key(now_, id), 0, true);
 		if (!m.admitted) {
 			const auto stay = in_hospital_.find(id);
-			lane.lost.illness_s += shifts_between(id, stay->second, now_);
+			const uint64_t lost = shifts_between(id, stay->second, now_);
+			lane.lost.illness_s += lost;
+			lane.lost.planned_s += lost;
 			in_hospital_.erase(stay);
 			set_loc(lane, id, Whereabouts::home);
 			report(lane, id, standing_group(id), true);
@@ -1581,7 +1596,9 @@ void MobilitySim::begin_trip(Lane &lane, uint32_t id) {
 		if (decision != TripDecision::go) {
 			++lane.stats.skipped;
 			if (kind(id) == TripKind::outbound && decision != TripDecision::never) {
-				(decision == TripDecision::remote ? lane.lost.remote_s : lane.lost.illness_s) += shifts_between(id, lane.now, lane.now + 1);
+				const uint64_t lost = shifts_between(id, lane.now, lane.now + 1);
+				(decision == TripDecision::remote ? lane.lost.remote_s : lane.lost.illness_s) += lost;
+				lane.lost.planned_s += lost;
 			}
 			ScheduledTrip trip;
 			if (decision == TripDecision::remote && schedule_->after_remote(id, lane.now, trip) && trip.time > lane.now) {
@@ -1626,6 +1643,9 @@ void MobilitySim::begin_trip(Lane &lane, uint32_t id) {
 		record(lane, id, LogEvent::free_way);
 	}
 	record(lane, id, LogEvent::depart, uint32_t(mode), uint32_t(kind(id)));
+	if (kind(id) == TripKind::outbound) {
+		lane.lost.planned_s += shifts_between(id, lane.now, lane.now + 1);
+	}
 	begin_leg(lane, id, plan);
 }
 
@@ -1888,7 +1908,7 @@ bool MobilitySim::begin_cordon(Lane &lane, uint32_t id, bool &free) {
 		if (zone == kRouteNone) {
 			zone = side(kind(id) == TripKind::outbound ? pop_.place[id] : kind(id) == TripKind::clinic ? errand(id).building : ref_[id]);
 		}
-		lose_to_cordon(lane, id, zone == kRouteNone ? kRouteNone : cordons.zones()[zone].decree);
+		lose_to_cordon(lane, id, zone == kRouteNone ? kRouteNone : cordons.zones()[zone].decree, false);
 		settle(lane, id, lane.now + 1);
 		return false;
 	}
@@ -2026,7 +2046,7 @@ void MobilitySim::post_limit(Lane &lane, uint32_t id) {
 	q.waiting.erase(it);
 	++lane.stats.post_cancelled;
 	record(lane, id, LogEvent::post_cancel, g);
-	lose_to_cordon(lane, id, pop_.cordons->posts()[g].decree);
+	lose_to_cordon(lane, id, pop_.cordons->posts()[g].decree, true);
 	ref_[id] = kAtPost | g;
 	set_loc(lane, id, Whereabouts::back);
 	after(lane, id, lane.now - moved_[id]);

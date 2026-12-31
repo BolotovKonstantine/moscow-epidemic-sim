@@ -43,7 +43,7 @@
     "fatigue": {"grace_days": 14, "per_day": 0.01, "floor": 0.5},
     "masks": {"capability": [0.8, 0.9, 1, 1], "source_factor": 0.5, "receiver_factor": 0.7, "prepare_h": 24},
     "remote": {"workers": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16, 17, 20, 21, 22, 23], "eligible": [0.4, 0.7, 0.8, 0.9], "prepare_h": 48},
-    "budget": {"start": 22, "income": 0.2, "masks": [2, 0.3], "remote": [5, 0.5]},
+    "budget": {"start": 22, "income": 0.2, "loss_factor": 2, "masks": [2, 0.3], "remote": [5, 0.5]},
     "estimate_sample": 200,
     "decrees": [
       {"time_s": 0, "measure": "remote", "action": "issue"},

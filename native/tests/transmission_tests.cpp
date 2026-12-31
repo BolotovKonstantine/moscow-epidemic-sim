@@ -766,7 +766,8 @@ void test_scene(const std::string &dir, const std::string &name, unsigned thread
 		commands = scene_test::scene_decrees(*decrees, &measures, &roads);
 	}
 	size_t next_command = 0;
-	LostWork lost;
+	LostWork lost, day;  // day — ещё не закрытые сутки
+	std::vector<std::array<uint64_t, 3>> work;  // [полночь, потеряно, запланировано]
 	for (const json::Value &p : data.get("initial")->items) {
 		CHECK(sim.infect(uint32_t(inum(p.get("person"))), p.get("stage")->string == "Ip").ok());
 	}
@@ -794,8 +795,17 @@ void test_scene(const std::string &dir, const std::string &name, unsigned thread
 			if (decrees != nullptr) {  // границы интервалов — как у сессии
 				const uint32_t now = mobility.now();
 				if (now % kDefaultIntervalS == 0) {
-					lost.add(mobility.take_lost_work());
-					CHECK(cordon != nullptr || lost.illness_s == illness_by(now));  // с кордоном выезды сдвигает объезд
+					day.add(mobility.take_lost_work());
+					CHECK(cordon != nullptr || lost.illness_s + day.illness_s == illness_by(now));  // с кордоном выезды сдвигает объезд
+				}
+				if (now % kDay == 0) {
+					lost.add(day);
+					const uint64_t gone = day.illness_s + day.remote_s * kRemoteLossPercent / 100 + day.cordon_s;
+					measures.set_work(gone, day.planned_s);
+					if (day.planned_s > 0) {
+						work.push_back({ now, gone, day.planned_s });
+					}
+					day = LostWork();
 				}
 				to = std::min(to, (now / kDefaultIntervalS + 1) * kDefaultIntervalS);
 				if (now % kDefaultIntervalS == 0) {
@@ -829,8 +839,24 @@ void test_scene(const std::string &dir, const std::string &name, unsigned thread
 	advance(end);
 	CHECK(mobility.violation_count() == 0 && sim.stats().violations == 0);
 	if (decrees != nullptr) {
+		lost.add(day);
 		lost.add(mobility.take_lost_work());
 		check_lost_work(lost, *expected.get("absent"), arrive_by, leave_at);
+		// Часы по суткам и доход, который они дали.
+		size_t row = 0;
+		for (const json::Value &w : expected.get("work")->items) {
+			if (inum(&w.items[0]) < int64_t(end)) {
+				CHECK(row < work.size() && work[row][0] == uint64_t(inum(&w.items[0])) && work[row][1] == uint64_t(inum(&w.items[1])) &&
+						work[row][2] == uint64_t(inum(&w.items[2])));
+				++row;
+			}
+		}
+		CHECK(row == work.size() && row > 5);
+		const std::vector<json::Value> &budget = expected.get("budget")->items;
+		CHECK(budget.size() == measures.budget().size());
+		for (size_t i = 0; i < std::min(budget.size(), measures.budget().size()); ++i) {
+			CHECK(measures.budget()[i].income == inum(&budget[i].items[1]) && measures.budget()[i].left == inum(&budget[i].items[3]));
+		}
 	}
 	if (cordon != nullptr) {
 		check_cordon_log(mobility, measures, *expected.get("cordon"));

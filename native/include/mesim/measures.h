@@ -46,6 +46,7 @@ constexpr uint32_t kCommandCordonPostOff = 8;
 
 constexpr int32_t kFatigueFull = 10000;       // усталости нет
 constexpr double kMaxMoneyDays = 1.0e6;       // суммы — в суточных единицах
+constexpr double kMaxLossFactor = 100.0;
 constexpr uint32_t kMaxEstimateSample = 100000;
 constexpr uint32_t kRemoteLossPercent = 20;   // часть смены из дома, которая считается потерянной (game_setting)
 
@@ -62,6 +63,7 @@ struct MeasureSettings {
 	double mask_source = 1.0, mask_receiver = 1.0;        // множители маски у заразного и восприимчивого
 	std::array<uint32_t, kMeasures> prepare_h{};
 	double budget_start = 0.0, budget_income = 0.0;
+	double loss_factor = 0.0;  // во сколько раз доход падает сильнее доли потерянных рабочих часов
 	std::array<Price, kMeasures> price{};
 	uint32_t estimate_sample = 0;                         // жителей в суточной выборке для мэра
 };
@@ -115,7 +117,6 @@ enum class DecreeEvent : uint8_t {
 	withdrawn,  // отозван до вступления
 	in_force,
 	repealed,
-	no_money,   // отменён в полночь: не хватило на сутки
 	refused,    // кордон или пост поставить нельзя
 	post_added,
 	post_removed,
@@ -150,12 +151,24 @@ struct ComplianceChange {
 	uint32_t persons = 0;
 };
 
+constexpr uint32_t kNeverBroke = UINT32_MAX;
+constexpr uint32_t kForecastDays = 400;
+
 class MeasuresSim {
 public:
 	// profile — общий профиль жителей (живёт дольше объекта), worker — 1 у работника с поездками на работу.
 	Status init(const MeasureSettings &settings, uint64_t seed, const uint16_t *profile, const uint8_t *worker, size_t persons,
 			uint32_t interval_s, WorkerPool &pool);
 	bool active() const { return pool_ != nullptr; }
+
+	// Рабочие часы закончившихся суток, до begin полуночи: они определяют её доход. planned_s = 0 — доход полный.
+	void set_work(uint64_t lost_s, uint64_t planned_s);
+	bool bankrupt() const { return bankrupt_at_ != kNeverBroke; }
+	// Полночь, в которую денег не хватило на содержание: партия проиграна. kNeverBroke — такого не было.
+	uint32_t bankrupt_at() const { return bankrupt_at_; }
+	// Ближайшая ещё не наступившая полночь, в которую деньги кончатся при нынешних указах и последнем доходе.
+	// kNeverBroke — не раньше чем через kForecastDays.
+	uint32_t broke_at() const;
 
 	// Включить кордоны: после init; net живёт дольше объекта.
 	Status init_cordons(const CordonSettings &settings, const RouteNetwork &net, const uint8_t *worker);
@@ -235,7 +248,9 @@ private:
 	uint32_t tired_cap_ = 0;  // дальше усталость не растёт
 	uint32_t prepare_s_[kMeasures] = {};
 	int64_t intro_[kMeasures] = {}, daily_[kMeasures] = {};
-	int64_t income_ = 0, money_ = 0;
+	int64_t full_income_ = 0, income_ = 0, money_ = 0;  // доход без потерь и доход последних суток
+	uint64_t loss_milli_ = 0;                          // loss_factor · 1000
+	uint32_t bankrupt_at_ = kNeverBroke;
 	uint32_t issued_ = 0;
 	bool masks_changed_ = false;
 	std::array<std::array<uint64_t, kBehaviorLevels * kSocioLevels>, kMeasures> threshold_{};  // ⌊P·2³²⌋

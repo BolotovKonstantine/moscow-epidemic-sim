@@ -34,7 +34,7 @@ static func parse(data: Variant, scene: Dictionary) -> Dictionary:
 	if wrong == "" and data.has("cordon"):
 		wrong = _keys(data.cordon, CORDON_KEYS, "measures.cordon")
 	for x in [["fatigue", ["grace_days", "per_day", "floor"]], ["masks", ["capability", "source_factor", "receiver_factor", "prepare_h"]],
-			["remote", ["workers", "eligible", "prepare_h"]], ["budget", ["start", "income", "masks", "remote"]]]:
+			["remote", ["workers", "eligible", "prepare_h"]], ["budget", ["start", "income", "masks", "remote"] + (["loss_factor"] if data.budget.has("loss_factor") else [])]]:
 		if wrong == "":
 			wrong = _keys(data[x[0]], x[1], "measures.%s" % x[0])
 	if wrong != "":
@@ -53,7 +53,7 @@ static func parse(data: Variant, scene: Dictionary) -> Dictionary:
 		"source": int(floorf(data.masks.source_factor * 1024.0 + 0.5)),
 		"receiver": int(floorf(data.masks.receiver_factor * 1024.0 + 0.5)),
 		"prepare": {"masks": int(data.masks.prepare_h) * 3600, "remote": int(data.remote.prepare_h) * 3600},
-		"workers": {}, "money": milli.call(data.budget.start), "income": milli.call(data.budget.income),
+		"workers": {}, "money": milli.call(data.budget.start), "income": milli.call(data.budget.income), "loss": milli.call(data.budget.get("loss_factor", 0.0)),
 		"intro": {}, "daily": {}, "sample": int(data.estimate_sample), "commands": [],
 	}
 	for name in MEASURES:
@@ -151,6 +151,14 @@ static func fatigue(m: Dictionary, days: int) -> int:
 	return maxi(m.floor, FULL - m.per_day * maxi(0, days - m.grace))
 
 
+# Доход суток: доля потерянных часов в миллионных, умноженная на коэффициент, уменьшает его до нуля.
+static func _income(m: Dictionary, work: Array) -> int:
+	if work[1] == 0:
+		return m.income
+	var share: int = mini(work[0], work[1]) * 1000000 / work[1]
+	return m.income - m.income * mini(share * m.loss, 1000000000) / 1000000000
+
+
 # Дальше этого числа суток усталость не растёт, поэтому отдых помогает сразу.
 static func _tired_cap(m: Dictionary) -> int:
 	return m.grace + (ceili(float(FULL - m.floor) / m.per_day) if m.per_day > 0 else 0)
@@ -184,8 +192,9 @@ static func _parts(decree: Dictionary) -> int:
 
 
 # Ход мер до duration_s. changes — [время, мера, места, {соблюдающий: true}] при каждом изменении; пустые места и
-# состав — мера не действует. log — [время, событие, номер указа, мера, остаток денег].
-static func run(m: Dictionary, seed: int, profiles: Array, duration_s: int) -> Dictionary:
+# состав — мера не действует. log — [время, событие, номер указа, мера, остаток денег]. work — полночь → [потеряно,
+# запланировано] секунд работы за закончившиеся сутки; bankrupt — первая полночь с остатком меньше нуля.
+static func run(m: Dictionary, seed: int, profiles: Array, duration_s: int, work := {}) -> Dictionary:
 	var key := Philox.stream_key(seed, STREAM_MEASURES)
 	var key_estimate := Philox.stream_key(seed, STREAM_ESTIMATE)
 	var money: int = m.money
@@ -193,7 +202,7 @@ static func run(m: Dictionary, seed: int, profiles: Array, duration_s: int) -> D
 	var pending := {}
 	var ending := {}    # мера → true: отмена в ближайшую полночь
 	var days := {"masks": 0, "remote": 0}
-	var out := {"log": [], "budget": [], "changes": [], "estimates": []}
+	var out := {"log": [], "budget": [], "changes": [], "estimates": [], "bankrupt": NEVER}
 	var last := {"masks": [[], {}], "remote": [[], {}]}
 	var issued := 0
 	var zones := []     # указы кордонов, вступавшие в силу
@@ -252,29 +261,17 @@ static func run(m: Dictionary, seed: int, profiles: Array, duration_s: int) -> D
 					active[name].to = t
 					active.erase(name)
 			ending.clear()
-			money += m.income
+			var income := _income(m, work.get(t, [0, 0]))
+			money += income
 			var spent := 0
-			while true:
-				spent = 0
-				var newest = ""   # изданный последним среди действующих и вступающих
-				var index := -1
-				for name in _names(active, pending):
-					var entering: bool = pending.has(name) and pending[name].from == t
-					if not entering and not active.has(name):
-						continue
-					var decree: Dictionary = pending[name] if entering else active[name]
-					spent += _daily(m, _title(name), decree, t)
-					if decree.index > index:
-						index = decree.index
-						newest = name
-				if spent <= money:
-					break
-				out.log.append([t, "no_money", index, _title(newest), money])
-				var from := pending if pending.has(newest) and pending[newest].index == index else active
-				from[newest].to = t
-				from.erase(newest)
+			for name in _names(active, pending):
+				var entering: bool = pending.has(name) and pending[name].from == t
+				if entering or active.has(name):
+					spent += _daily(m, _title(name), pending[name] if entering else active[name], t)
 			money -= spent
-			out.budget.append([t, m.income, spent, money])
+			out.budget.append([t, income, spent, money])
+			if money < 0:
+				out.bankrupt = mini(out.bankrupt, t)
 			for name in MEASURES:
 				days[name] = mini(days[name] + 1, _tired_cap(m)) if before.has(name) else maxi(days[name] - 1, 0)
 
