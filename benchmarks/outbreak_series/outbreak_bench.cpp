@@ -57,6 +57,7 @@ void print_quantiles(const char *name, std::vector<T> v) {
 // 20 — удалённую работу, 40 — отменить маски. «10:cordon:2500:8» — кордон-квадрат с половиной стороны 2500 м вокруг
 // участка 2 км с наибольшим числом домов жителей и восемью постами по кругу; «10:cordon:2500:8:1» — вокруг следующего по числу жителей участка, не ближе двух сторон к
 // центрам предыдущих (нумерация с нуля), чтобы ввести несколько зон; размер у таких зон один; «40:-cordon:0» — снять указ 0.
+// Сутки могут быть дробными: «39.5:-cordon:0» — отмена в полдень, зона снимается в полночь, и ядро успевает подготовиться.
 struct CordonSizes {
 	double half = 0.0;    // у прошлого указа
 	bool ranked = false;  // был номер зоны
@@ -131,7 +132,7 @@ bool parse_decrees(Session &session, const std::string &text, std::vector<Comman
 		at = end + 1;
 		char *rest = nullptr;
 		Command c;
-		c.time = int64_t(std::strtoul(item.c_str(), &rest, 10)) * kDay;
+		c.time = std::llround(std::strtod(item.c_str(), &rest) * double(kDay) / 300.0) * 300;
 		if (rest == item.c_str() || *rest != ':') {
 			return false;
 		}
