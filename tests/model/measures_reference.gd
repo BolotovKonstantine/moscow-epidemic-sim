@@ -16,7 +16,7 @@ const DiseaseScene := preload("res://sim/disease/disease_scene.gd")
 const SCENES := "../tests/scenarios"
 const DAY := 86400
 const HOUR := 3600
-const KEYS := ["budget", "checkpoints", "compliance", "decrees", "departures", "estimates", "hospital", "infections",
+const KEYS := ["absent", "budget", "checkpoints", "compliance", "decrees", "departures", "estimates", "hospital", "infections",
 		"medicine", "remote", "reports", "skipped", "transitions", "violations"]
 
 var SCENE := {"residents": range(400)}
@@ -31,8 +31,8 @@ func _initialize() -> void:
 	_test_pair_masks()
 	_test_wagon()
 	_test_mask_frequency()
-	_test_scene("measures_mini", "epidemic_mini")
-	_test_scene("measures_clinic", "clinic_mini")
+	_test_scene("measures_mini")
+	_test_scene("measures_clinic")
 	print("FAIL: %d" % failures if failures else "OK: все проверки эталона мер пройдены")
 	quit(1 if failures else 0)
 
@@ -127,6 +127,16 @@ func _test_decrees() -> void:
 			[DAY + 10 * HOUR, "masks", ["ride"]], [3 * DAY + 5 * HOUR, "masks", ["ride", "visit"]], [4 * DAY, "remote", []],
 			[5 * DAY, "remote", []], [6 * DAY, "masks", []]], "смены мер")
 	check(out.changes[0][3] == out.changes[1][3], "замена указа меняет соблюдающих")
+	# Отмена по номеру: замену отозвали, маски остались; потом прежний указ отменён, а замена вступает.
+	var one := func(t: int, decree: int) -> Dictionary:
+		var c := _repeal(t, "masks")
+		c["decree"] = decree
+		return c
+	out = _course(_data([_issue(0, "masks", ["ride"]), _issue(DAY + HOUR, "masks", ["visit"]), one.call(DAY + 2 * HOUR, 1),
+			_issue(2 * DAY + HOUR, "masks", ["visit"]), one.call(2 * DAY + 2 * HOUR, 0)]), 5)
+	same(out.log.map(func(x): return x.slice(0, 3)), [[0, "issued", 0], [DAY, "in_force", 0], [DAY + HOUR, "issued", 1],
+			[DAY + 2 * HOUR, "withdrawn", 1], [2 * DAY + HOUR, "issued", 2], [3 * DAY, "repealed", 0],
+			[3 * DAY + HOUR, "in_force", 2]], "отмена по номеру")
 	same(_course(_data([]), 3).changes, [], "без указов меры не действуют")
 
 
@@ -284,7 +294,7 @@ func _load(path: String) -> Dictionary:
 	return loaded
 
 
-func _test_scene(name: String, plain_name: String) -> void:
+func _test_scene(name: String) -> void:
 	print(name)
 	var root := ProjectSettings.globalize_path("res://").path_join(SCENES).simplify_path()
 	var dir := root.path_join(name)
@@ -294,7 +304,7 @@ func _test_scene(name: String, plain_name: String) -> void:
 	var out := Reference.run_scene(loaded)
 	same(out.violations, [], "нарушения")
 	_test_remote(loaded, out)
-	_test_strength_zero(dir, root.path_join(plain_name))
+	_test_strength_zero(dir)
 	var base := JSON.stringify(Disease.run_scene(loaded.scene), "", true)
 	same(JSON.stringify(Disease.run_scene(loaded.scene, [7001, 1, 90000], true), "", true) == base, true, "порции не меняют результат")
 	var other: Dictionary = loaded.scene.duplicate()
@@ -323,17 +333,19 @@ func _test_remote(loaded: Dictionary, out: Dictionary) -> void:
 
 
 # Маски без эффекта и удалённая работа, которая никому не подходит, не меняют болезнь и поездки.
-func _test_strength_zero(dir: String, plain_dir: String) -> void:
+func _test_strength_zero(dir: String) -> void:
 	var data: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(dir.path_join("scene.json")))
 	data.measures.masks.source_factor = 1.0
 	data.measures.masks.receiver_factor = 1.0
 	data.measures.remote.eligible = [0, 0, 0, 0]
-	var expected: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(plain_dir.path_join("expected.json")))
+	var plain: Dictionary = data.duplicate()
+	plain.erase("measures")
+	var expected := Reference.run_scene(Reference.load_data(plain, dir))
 	var loaded := Reference.load_data(data, dir)
 	check(not loaded.has("error"), "мера нулевой силы: %s" % loaded.get("error", ""))
 	var out := Reference.run_scene(loaded)
 	for key in expected:
-		same(JSON.parse_string(JSON.stringify(out[key])) == expected[key], true, "мера нулевой силы меняет %s" % key)
+		same(out[key] == expected[key], true, "мера нулевой силы меняет %s" % key)
 
 
 func _test_expected(dir: String, out: Dictionary) -> void:

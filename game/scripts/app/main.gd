@@ -15,6 +15,7 @@ extends Node
 # Жители идущей сессии — слой карты «Жители сейчас» (#46): точки вблизи, агрегаты участков на общем виде.
 # Клик по точке жителя (#47) открывает его карточку справа (профиль, место, положение, маршрут, журнал),
 # повторный клик по тому же месту — следующего из перекрывающихся; Esc снимает выбор.
+# Меры мэра (#147) — панель слева внизу: указы и рисование зоны кордона по карте; Esc закрывает рисование.
 # Истинное состояние болезни (#119) — отладочный переключатель слоя «Жители сейчас», по умолчанию выключен.
 
 const PACKAGES_DIR := "../data/packages"
@@ -31,6 +32,7 @@ var _person_card := PersonCard.new()
 var _layers := MapLayerPanel.new()
 var _session := SimSessionClient.new()
 var _session_panel := SessionPanel.new()
+var _measures := MeasuresPanel.new()
 var _about := AboutPanel.new()
 var _core_text := ""
 var _frame_max_usec := 0      # худший кадр текущего окна
@@ -79,6 +81,8 @@ func _setup_session(args: PackedStringArray, map_dir: String) -> void:
 	_map.person_changed.connect(_person_card.show_person)
 	_person_card.person_requested.connect(_map.focus_person)
 	$Hud.add_child(_session_panel)
+	$Hud.add_child(_measures)
+	_measures.bind(_session, _map)
 	$Hud.move_child(_about, -1)   # окно «Об игре» — поверх панелей
 	var package := project_path(arg_value(args, "--package="))
 	if package.is_empty():
@@ -188,6 +192,9 @@ func _unhandled_input(event: InputEvent) -> void:
 			KEY_ESCAPE:
 				if _about.is_open():
 					_about.close()
+					return
+				if _measures.draft != null:
+					_measures.cancel_draft()
 					return
 				_map.set_selection({})
 				_map.set_person(-1)

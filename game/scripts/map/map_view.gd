@@ -43,6 +43,9 @@ var layers := {"functions": false, "population": false, "roads": true, "transit"
 	"zones": false, "boundary": true, "people": true}
 var overlay := MapDataOverlay.new()
 var people := MapPeopleLayer.new()
+var cordons := MapCordonLayer.new()
+
+var click_tool := Callable()      # рисование зоны (#147): клик по карте получает он (точка карты), а не выбор
 
 var _line_style: MapLineStyle
 var _transit_style: MapLineStyle
@@ -72,6 +75,8 @@ func _init() -> void:
 	add_child(overlay)
 	people.z_index = overlay.z_index   # агрегаты — как заливка зон, точки — под остановками и учреждениями
 	add_child(people)
+	cordons.z_index = people.z_index
+	add_child(cordons)
 	# Остановка или замена сессии: выбор жителя снимается и на карте, и в карточке.
 	people.selection_reset.connect(_on_selection_reset)
 	people.person_located.connect(_on_person_located)
@@ -316,6 +321,14 @@ func building_at(map_point: Vector2) -> Dictionary:
 	return best
 
 
+## Клик без перетаскивания: инструменту карты, если он включён, иначе — выбор здания или жителя.
+func click_at(map_point: Vector2) -> void:
+	if click_tool.is_valid():
+		click_tool.call(map_point)
+	else:
+		select_at(map_point)
+
+
 ## Клик по точке плоскости карты. Выбирать можно только на уровне подробности 2 (иначе клик
 ## выбор не меняет). Пока не подключён хоть один участок 2 км, чей охват по индексу содержит точку
 ## (здание соседнего участка может выступать за край; такие участки нужны загрузчику, см.
@@ -409,6 +422,7 @@ func _set_scale(mpp: float) -> void:
 		_style_view(view)
 	_apply_layers()
 	_highlight.set_meters_per_pixel(meters_per_pixel)
+	cordons.set_meters_per_pixel(meters_per_pixel)
 	view_changed.emit(meters_per_pixel, level_for(meters_per_pixel))
 
 
@@ -543,7 +557,7 @@ func _unhandled_input(event: InputEvent) -> void:
 					_press_moved = false
 					_left_pressed = true
 				elif _left_pressed and not _press_moved:
-					select_at(screen_to_map(event.position))
+					click_at(screen_to_map(event.position))
 				if not event.pressed:
 					_left_pressed = false
 			MOUSE_BUTTON_MIDDLE, MOUSE_BUTTON_RIGHT:

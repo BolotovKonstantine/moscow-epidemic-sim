@@ -329,6 +329,14 @@ void SimSession::_bind_methods() {
 			&SimSession::request_snapshot, DEFVAL(false), DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("set_snapshot_period_ms", "period_ms"), &SimSession::set_snapshot_period_ms);
 	ClassDB::bind_method(D_METHOD("set_journal", "id", "on"), &SimSession::set_journal);
+	ClassDB::bind_method(D_METHOD("issue_decree", "measure", "places"), &SimSession::issue_decree, DEFVAL(PackedStringArray()));
+	ClassDB::bind_method(D_METHOD("repeal_decree", "measure", "index"), &SimSession::repeal_decree, DEFVAL(0));
+	ClassDB::bind_method(D_METHOD("request_cordon_preview", "points", "decree"), &SimSession::request_cordon_preview, DEFVAL(-1));
+	ClassDB::bind_method(D_METHOD("get_cordon_preview"), &SimSession::get_cordon_preview);
+	ClassDB::bind_method(D_METHOD("get_decrees_sent"), &SimSession::get_decrees_sent);
+	ClassDB::bind_method(D_METHOD("issue_cordon", "points", "streets"), &SimSession::issue_cordon);
+	ClassDB::bind_method(D_METHOD("add_cordon_post", "index", "inner", "outer"), &SimSession::add_cordon_post);
+	ClassDB::bind_method(D_METHOD("remove_cordon_post", "index", "number"), &SimSession::remove_cordon_post);
 	ClassDB::bind_static_method("SimSession", D_METHOD("points_near", "vertices", "center", "radius"), &SimSession::points_near);
 	ClassDB::bind_method(D_METHOD("get_snapshot", "force"), &SimSession::get_snapshot, DEFVAL(false));
 	BIND_CONSTANT(kSpeedMax);
@@ -364,6 +372,11 @@ Dictionary SimSession::start(const String &package_dir, const String &scenario_j
 		speed_ = 0;
 		run_until_ = -1;
 		commands_.clear();
+		cordon_drafts_.clear();
+		decrees_sent_ = decrees_taken_ = decrees_done_ = 0;
+		decree_error_.clear();
+		preview_ = mesim::CordonPreview();
+		preview_request_ = preview_done_ = 0;
 		report_ = mesim::SessionReport();
 		package_context_.clear();
 		end_time_ = int64_t(scenario.days) * mesim::kSecondsPerDay;
@@ -400,6 +413,11 @@ void SimSession::stop() {
 		speed_ = 0;
 		run_until_ = -1;
 		commands_.clear();
+		cordon_drafts_.clear();
+		decrees_sent_ = decrees_taken_ = decrees_done_ = 0;
+		decree_error_.clear();
+		preview_ = mesim::CordonPreview();
+		preview_request_ = preview_done_ = 0;
 	}
 	std::lock_guard<std::mutex> lock(snapshot_mutex_);
 	for (int i = 0; i < kBuffers; ++i) {
@@ -466,6 +484,28 @@ void SimSession::loop() {
 			session_.submit(command, applied_at);  // после конца сценария — отказ, команда не нужна
 		}
 		commands_.clear();
+		for (const CordonDraft &draft : cordon_drafts_) {
+			uint32_t proposal = 0;
+			int64_t applied_at = 0;
+			mesim::Status st = session_.propose_cordon(draft.points, draft.streets, proposal);
+			if (st.ok()) {
+				st = session_.submit({ session_.now(), mesim::kCommandCordon, 0, int64_t(proposal) }, applied_at);
+			}
+			decree_error_ = st.message;
+		}
+		cordon_drafts_.clear();
+		decrees_taken_ = decrees_sent_;
+		if (preview_done_ != preview_request_) {
+			const int64_t wanted = preview_request_;
+			const mesim::Polygon points = preview_points_;
+			const uint32_t decree = preview_decree_;
+			lock.unlock();
+			mesim::CordonPreview made = session_.preview_cordon(points, decree);
+			lock.lock();
+			preview_ = std::move(made);
+			preview_done_ = wanted;
+			continue;
+		}
 		const auto now = Clock::now();
 		const double dt = std::chrono::duration<double>(now - last).count();
 		last = now;
@@ -521,6 +561,7 @@ void SimSession::loop() {
 			const double rate_s = std::chrono::duration<double>(Clock::now() - rate_start).count();
 			std::lock_guard<std::mutex> guard(control_mutex_);
 			last_advance_ms_ = ms_since(a0);
+			decrees_done_ = decrees_taken_;
 			if (rate_s >= 1.0) {
 				intervals_per_s_ = double(rate_count) / rate_s;
 				rate_count = 0;
@@ -563,6 +604,10 @@ bool SimSession::publish(const mesim::SnapshotRequest &request) {
 		return false;
 	}
 	session_.fill_snapshot(request, buffers_[target]);
+	{
+		std::lock_guard<std::mutex> lock(control_mutex_);
+		buffer_decrees_[target] = decrees_done_;
+	}
 	std::lock_guard<std::mutex> lock(snapshot_mutex_);
 	buffer_version_[target] = ++published_version_;
 	published_ = target;
@@ -595,6 +640,7 @@ Dictionary SimSession::get_status() const {
 	status["plans_from_store"] = report_.plans_from_store;
 	status["last_advance_ms"] = last_advance_ms_;
 	status["intervals_per_s"] = intervals_per_s_;
+	status["decree_error"] = String::utf8(decree_error_.c_str());
 	status["skipped_snapshots"] = int64_t(skipped_snapshots_);
 	return status;
 }
@@ -644,6 +690,134 @@ void SimSession::set_journal(int64_t id, bool on) {
 		commands_.push_back(mesim::Command{ 0, on ? mesim::kCommandJournalOn : mesim::kCommandJournalOff, uint32_t(id), 0 });
 	}
 	wake_.notify_all();
+}
+
+void SimSession::push_command(uint32_t kind, uint32_t target, int64_t value) {
+	{
+		std::lock_guard<std::mutex> lock(control_mutex_);
+		commands_.push_back(mesim::Command{ 0, kind, target, value });
+		++decrees_sent_;
+	}
+	wake_.notify_all();
+}
+
+int64_t SimSession::get_decrees_sent() const {
+	std::lock_guard<std::mutex> lock(control_mutex_);
+	return decrees_sent_;
+}
+
+void SimSession::issue_decree(const String &measure, const PackedStringArray &places) {
+	int64_t value = 0;
+	for (int k = 0; k < mesim::kPresenceKinds; ++k) {
+		if (places.has(String(mesim::presence_kind_name(mesim::PresenceKind(k))))) {
+			value |= int64_t(1) << k;
+		}
+	}
+	for (int m = 0; m < mesim::kMeasures; ++m) {
+		if (measure == String(mesim::measure_name(mesim::Measure(m)))) {
+			push_command(mesim::kCommandDecree, uint32_t(m), value);
+		}
+	}
+}
+
+void SimSession::repeal_decree(const String &measure, int64_t index) {
+	if (index < 0 || index >= int64_t(UINT32_MAX)) {
+		return;
+	}
+	if (measure == String(mesim::measure_name(mesim::Measure::cordon))) {
+		push_command(mesim::kCommandCordonRepeal, uint32_t(index), 0);
+	}
+	for (int m = 0; m < mesim::kMeasures; ++m) {
+		if (measure == String(mesim::measure_name(mesim::Measure(m)))) {
+			push_command(mesim::kCommandRepeal, uint32_t(m), index + 1);
+		}
+	}
+}
+
+namespace {
+
+mesim::Polygon polygon_of(const PackedVector2Array &points) {
+	mesim::Polygon out;
+	for (const Vector2 &p : points) {
+		if (std::isfinite(p.x) && std::isfinite(p.y)) {
+			out.push_back({ p.x, p.y });
+		}
+	}
+	return out;
+}
+
+PackedVector2Array points_of(const mesim::Polygon &polygon) {
+	PackedVector2Array out;
+	for (const mesim::RoutePoint &p : polygon) {
+		out.push_back(Vector2(float(p.x), float(p.y)));
+	}
+	return out;
+}
+
+} // namespace
+
+int64_t SimSession::request_cordon_preview(const PackedVector2Array &points, int64_t decree) {
+	int64_t request = 0;
+	{
+		std::lock_guard<std::mutex> lock(control_mutex_);
+		preview_points_ = polygon_of(points);
+		preview_decree_ = decree >= 0 ? uint32_t(decree) : mesim::kRouteNone;
+		request = ++preview_request_;
+	}
+	wake_.notify_all();
+	return request;
+}
+
+Dictionary SimSession::get_cordon_preview() const {
+	Dictionary out;
+	std::lock_guard<std::mutex> lock(control_mutex_);
+	if (preview_done_ == 0 || preview_done_ != preview_request_) {
+		return out;
+	}
+	out["request"] = preview_done_;
+	out["ok"] = preview_.status.ok();
+	out["message"] = String::utf8(preview_.status.message.c_str());
+	out["polygon"] = points_of(preview_.polygon);
+	out["area_km2"] = preview_.area_km2;
+	out["persons"] = int64_t(preview_.persons);
+	out["stops"] = int64_t(preview_.stops);
+	Array streets;
+	for (const mesim::PostSite &site : preview_.streets) {
+		Dictionary x;
+		x["inner"] = int64_t(site.inner);
+		x["outer"] = int64_t(site.outer);
+		x["position"] = Vector2(float(site.pos.x), float(site.pos.y));
+		x["edge_s"] = int64_t(site.edge_s);
+		streets.push_back(x);
+	}
+	out["streets"] = streets;
+	return out;
+}
+
+void SimSession::issue_cordon(const PackedVector2Array &points, const PackedInt32Array &streets) {
+	CordonDraft draft;
+	draft.points = polygon_of(points);
+	for (int64_t i = 0; i + 1 < streets.size(); i += 2) {
+		draft.streets.emplace_back(uint32_t(streets[i]), uint32_t(streets[i + 1]));
+	}
+	{
+		std::lock_guard<std::mutex> lock(control_mutex_);
+		cordon_drafts_.push_back(std::move(draft));
+		++decrees_sent_;
+	}
+	wake_.notify_all();
+}
+
+void SimSession::add_cordon_post(int64_t index, int inner, int outer) {
+	if (index >= 0 && index < int64_t(UINT32_MAX) && inner >= 0 && outer >= 0) {
+		push_command(mesim::kCommandCordonPost, uint32_t(index), int64_t(uint64_t(inner) << 32 | uint32_t(outer)));
+	}
+}
+
+void SimSession::remove_cordon_post(int64_t index, int number) {
+	if (index >= 0 && index < int64_t(UINT32_MAX) && number >= 0) {
+		push_command(mesim::kCommandCordonPostOff, uint32_t(index), number);
+	}
 }
 
 PackedInt32Array SimSession::points_near(const PackedVector2Array &vertices, const Vector2 &center, double radius) {
@@ -702,6 +876,103 @@ Dictionary mayor_dict(const mesim::Snapshot &s) {
 		mayor["beds"] = beds_dict(s);
 	}
 	return mayor;
+}
+
+// Меры мэра (#146): деньги и часы — в единицах игры; истинного соблюдения нет, только оценка по выборке.
+Dictionary measures_dict(const mesim::Snapshot &s) {
+	// Ядро считает деньги в 1/1000 суточной единицы, а она — 1 на 1000 жителей.
+	const double unit = double(s.persons) / 1.0e6;
+	const auto hours = [](uint64_t seconds) { return int64_t((seconds + 1800) / 3600); };
+	Dictionary out;
+	out["money"] = int64_t(std::llround(double(s.money) * unit));
+	out["income"] = int64_t(std::llround(double(s.income) * unit));
+	out["daily_cost"] = int64_t(std::llround(double(s.daily_cost) * unit));
+	Array decrees;
+	for (const mesim::MayorDecree &d : s.decrees) {
+		Dictionary x;
+		x["index"] = int64_t(d.index);
+		x["measure"] = String(mesim::measure_name(d.measure));
+		x["from"] = int64_t(d.from);
+		x["active"] = d.active;
+		x["ending"] = d.ending;
+		x["daily_cost"] = int64_t(std::llround(double(d.daily) * unit));
+		x["spent"] = int64_t(std::llround(double(d.spent) * unit));
+		if (d.measure == mesim::Measure::masks) {
+			Array places;
+			for (int k = 0; k < mesim::kPresenceKinds; ++k) {
+				if ((d.places >> k) & 1) {
+					places.push_back(String(mesim::presence_kind_name(mesim::PresenceKind(k))));
+				}
+			}
+			x["places"] = places;
+		}
+		if (d.asked > 0) {
+			x["compliance"] = double(d.yes) / d.asked;
+		}
+		if (d.measure == mesim::Measure::cordon) {
+			Array posts;
+			for (const mesim::MayorPost &p : d.posts) {
+				Dictionary post;
+				post["number"] = int64_t(p.number);
+				post["position"] = Vector2(p.x, p.y);
+				post["inner"] = int64_t(p.inner);
+				post["outer"] = int64_t(p.outer);
+				post["working"] = p.working;
+				post["removed"] = p.removed;
+				post["waiting"] = int64_t(p.status.waiting);
+				post["passed"] = int64_t(p.status.passed);
+				post["max_wait_s"] = int64_t(p.status.max_wait_s);
+				posts.push_back(post);
+			}
+			x["posts"] = posts;
+			x["polygon"] = points_of(d.polygon);
+			x["cancelled_day"] = int64_t(d.day.cancelled);
+			x["cancelled"] = int64_t(d.total.cancelled);
+			x["lost_h_day"] = hours(d.day.lost_s);
+			x["lost_h"] = hours(d.total.lost_s);
+		}
+		decrees.push_back(x);
+	}
+	out["decrees"] = decrees;
+	const auto money = [unit](int64_t milli) { return int64_t(std::llround(double(milli) * unit)); };
+	const auto price = [&](const mesim::DecreePrice &p) {
+		Dictionary x;
+		x["from"] = int64_t(p.from);
+		x["intro"] = money(p.intro);
+		x["daily"] = money(p.daily);
+		return x;
+	};
+	Dictionary prices;  // указ, изданный сейчас: у масок — за каждый вид мест, у кордона — без постов
+	prices["masks"] = price(s.prices.masks);
+	prices["remote"] = price(s.prices.remote);
+	if (s.prices.has_cordon) {
+		Dictionary cordon = price(s.prices.cordon);
+		cordon["post_intro"] = money(s.prices.post_intro);
+		cordon["post_daily"] = money(s.prices.post_daily);
+		cordon["new_post"] = money(s.prices.new_post);
+		cordon["new_post_from"] = int64_t(s.prices.new_post_from);
+		cordon["max_posts"] = int64_t(s.prices.max_posts);
+		cordon["max_zones"] = int64_t(s.prices.max_zones);
+		prices["cordon"] = cordon;
+	}
+	out["prices"] = prices;
+	Array log;
+	for (const mesim::DecreeRecord &r : s.decree_log) {
+		Dictionary x;
+		x["time"] = int64_t(r.time);
+		x["event"] = String(mesim::decree_event_name(r.event));
+		x["index"] = int64_t(r.index);
+		x["measure"] = String(mesim::measure_name(r.measure));
+		x["money"] = int64_t(std::llround(double(r.money) * unit));
+		log.push_back(x);
+	}
+	out["log"] = log;
+	Dictionary lost;  // по закончившимся суткам
+	lost["illness"] = by_day(s.activity, [&](const mesim::ActivityDay &d) { return hours(d.illness_s); });
+	lost["remote"] = by_day(s.activity, [&](const mesim::ActivityDay &d) { return hours(d.remote_s); });
+	lost["cordon"] = by_day(s.activity, [&](const mesim::ActivityDay &d) { return hours(d.cordon_s); });
+	out["lost_h_by_day"] = lost;
+	return out;
 }
 
 // Истинные ряды по суткам (#118): заражения и число жителей в каждой стадии к концу суток (последние — сейчас).
@@ -803,6 +1074,7 @@ Dictionary SimSession::get_snapshot(bool force) {
 	const mesim::Snapshot &s = buffers_[index];
 	out["version"] = int64_t(version);
 	out["time"] = s.time;
+	out["decrees_done"] = buffer_decrees_[index];
 	out["weekday"] = int64_t(s.weekday);
 	out["persons"] = int64_t(s.persons);
 	Dictionary counts;
@@ -853,6 +1125,9 @@ Dictionary SimSession::get_snapshot(bool force) {
 	out["disease_shown"] = s.disease_shown;
 	if (s.has_reports) {
 		out["mayor"] = mayor_dict(s);
+	}
+	if (s.has_measures) {
+		out["measures"] = measures_dict(s);
 	}
 	if (s.disease_shown) {
 		add_disease(s, out);

@@ -4,7 +4,7 @@ extends VBoxContainer
 # Отчёт мэру (#118): выявленные случаи и умершие среди них по суткам отчёта, койки. Это наблюдение, а не
 # истина: числа приходят с задержкой и только о тех, кого нашли анализом. Настоящие заражения и больные
 # видны лишь при отладочном показе болезни (SimSessionClient.show_disease) — без него их нет и в снимке.
-# Нет отчётов в сценарии — раздел скрыт.
+# Меры (#146): деньги, потерянные за сутки рабочие часы, причина отказа; сами указы — в MeasuresPanel. Нет ни отчётов, ни мер в сценарии — раздел скрыт.
 
 const DAYS := 28            # столбцов на графике: последние сутки
 const CHART_HEIGHT := 72.0
@@ -16,9 +16,15 @@ const TRUTH := Color("#c2410c")
 const FONT_SIZE := 11
 const LEFT := 44.0          # подписи оси
 const BAR_MAX := 14.0
+const DAY := 86400
+const MEASURES := {"masks": "Маски", "remote": "Удалённая работа", "cordon": "Кордон"}
+const PLACES := {"collective": "работа и учёба", "visit": "посещения", "ride": "транспорт"}
+const FAILURES := {"rejected": "не хватает денег", "no_money": "отменён, кончились деньги", "refused": "нельзя выполнить"}
+const FAILURE_SHOWN := DAY  # сколько секунд игры видна причина отказа
 
 var _summary := Label.new()
 var _truth := Label.new()
+var _measures := Label.new()
 var _chart := Chart.new()
 
 
@@ -94,7 +100,7 @@ func _init() -> void:
 	name = "MayorPanel"
 	visible = false
 	add_theme_constant_override("separation", 4)
-	for label: Label in [_summary, _truth]:
+	for label: Label in [_summary, _truth, _measures]:
 		label.add_theme_font_size_override("font_size", 13)
 		label.add_theme_color_override("font_color", TEXT)
 		label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
@@ -102,12 +108,20 @@ func _init() -> void:
 	add_child(_summary)
 	add_child(_chart)
 	add_child(_truth)
+	add_child(_measures)
 
 
 func show_snapshot(snapshot: Dictionary) -> void:
 	var mayor: Dictionary = snapshot.get("mayor", {})
-	visible = not mayor.is_empty()
-	if not visible:
+	var measures: Dictionary = snapshot.get("measures", {})
+	visible = not mayor.is_empty() or not measures.is_empty()
+	_summary.visible = not mayor.is_empty()
+	_chart.visible = not mayor.is_empty()
+	_truth.visible = false
+	_measures.visible = not measures.is_empty()
+	if _measures.visible:
+		_measures.text = measures_text(measures, snapshot.time)
+	if mayor.is_empty():
 		return
 	var cases: PackedInt64Array = mayor.cases_by_day
 	var text := "Отчёт мэру: выявлено %s (за сутки %s, за прошлые %s), умерло %s" % [SessionPanel.number(int(mayor.cases)),
@@ -133,3 +147,23 @@ func show_snapshot(snapshot: Dictionary) -> void:
 		_truth.text = "На самом деле: заразилось %s, сейчас больны %s, умерло %s" % [SessionPanel.number(infected),
 			SessionPanel.number(sick), SessionPanel.number(int(truth.stages.D[-1]))]
 	_chart.queue_redraw()
+
+
+## Деньги и потерянные часы строками. now — секунда снимка.
+static func measures_text(measures: Dictionary, now: int) -> String:
+	var lines := PackedStringArray(["Деньги: %s, доход %s, расход %s в сутки" % [SessionPanel.number(measures.money),
+		SessionPanel.number(measures.income), SessionPanel.number(measures.daily_cost)]])
+	var lost: Dictionary = measures.lost_h_by_day
+	if not lost.illness.is_empty():
+		lines.append("Потеряно рабочих часов за сутки: %s (болезнь %s, удалённая работа %s, кордон %s)" % [
+			SessionPanel.number(lost.illness[-1] + lost.remote[-1] + lost.cordon[-1]), SessionPanel.number(lost.illness[-1]),
+			SessionPanel.number(lost.remote[-1]), SessionPanel.number(lost.cordon[-1])])
+	for i in range(measures.log.size() - 1, -1, -1):
+		var x: Dictionary = measures.log[i]
+		if now - x.time > FAILURE_SHOWN:
+			break
+		if FAILURES.has(x.event):
+			lines.append("%s: указ %s" % [MEASURES[x.measure], FAILURES[x.event]] if x.event == "no_money"
+					else "%s: %s" % [MEASURES[x.measure], FAILURES[x.event]])
+			break
+	return "\n".join(lines)

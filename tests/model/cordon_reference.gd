@@ -19,7 +19,7 @@ const SCENES := "../tests/scenarios"
 const DAY := 86400
 const HOUR := 3600
 const NEVER := 1 << 60
-const KEYS := ["budget", "checkpoints", "compliance", "cordon", "decrees", "departures", "estimates", "infections", "medicine",
+const KEYS := ["absent", "budget", "checkpoints", "compliance", "cordon", "decrees", "departures", "estimates", "infections", "medicine",
 		"remote", "skipped", "transitions", "violations"]
 
 var failures := 0

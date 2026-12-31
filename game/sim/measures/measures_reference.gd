@@ -95,7 +95,8 @@ static func parse(data: Variant, scene: Dictionary) -> Dictionary:
 		var places: Array = c.get("places", [])
 		if (c.measure == "masks" and c.action == "issue") != (not places.is_empty()) or places.any(func(p): return not PLACES.has(p)):
 			return {"error": "measures.decrees: места — только у введения масок"}
-		m.commands.append({"time": t, "measure": c.measure, "issue": c.action == "issue", "places": places})
+		m.commands.append({"time": t, "measure": c.measure, "issue": c.action == "issue", "places": places,
+				"decree": int(c.get("decree", -1))})
 	return m
 
 
@@ -221,10 +222,11 @@ static func run(m: Dictionary, seed: int, profiles: Array, duration_s: int) -> D
 				continue
 			var name: String = c.measure
 			if not c.issue:
-				if pending.has(name):
+				# Без номера отменяется вся мера: и действующий указ, и готовящийся.
+				if pending.has(name) and c.decree in [-1, pending[name].index]:
 					out.log.append([t, "withdrawn", pending[name].index, name, money])
 					pending.erase(name)
-				if active.has(name):
+				if active.has(name) and c.decree in [-1, active[name].index]:
 					ending[name] = true
 				continue
 			var decree := {"index": issued, "places": c.places, "from": t + int(m.prepare[name])}

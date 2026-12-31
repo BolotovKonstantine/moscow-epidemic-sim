@@ -102,6 +102,7 @@ static func load_data(data: Dictionary, dir: String) -> Dictionary:
 		course = Measures.run(measures, scene.seed, profiles, scene.duration_s)
 		scene.masks = {"source": measures.source, "receiver": measures.receiver,
 				"changes": course.changes.filter(func(x): return x[1] == "masks").map(func(x): return [x[0], x[2], x[3]])}
+		course.workers = measures.workers.keys()
 		if course.has("cordon"):
 			moving.scene.cordon = course.cordon
 	moving.scene.duration_s = scene.duration_s
@@ -153,7 +154,7 @@ static func load_data(data: Dictionary, dir: String) -> Dictionary:
 					departures[x[1]] += 1
 			skipped.sort()
 			return {"scene": scene, "places": places, "stays": stays.home, "skipped": skipped,
-					"departures": departures, "rounds": round + 1, "measures": course, "remote": remote, "medicine": medicine, "care": care, "moves": out.log}
+					"departures": departures, "rounds": round + 1, "measures": course, "remote": remote, "workers": course.get("workers", []), "residents": moving.scene.residents, "trips": mover.plans, "medicine": medicine, "care": care, "moves": out.log}
 		transitions = next
 		care = next_care
 	return {"error": "проходы не сошлись"}
@@ -263,6 +264,7 @@ static func run_scene(loaded: Dictionary) -> Dictionary:
 		out.estimates = loaded.measures.estimates
 		loaded.remote.sort()
 		out.remote = loaded.remote
+		out.absent = _absent(loaded, out.transitions)
 		if loaded.measures.has("cordon"):
 			out.cordon = loaded.moves.filter(func(x): return x[2] in ["denied", "free", "post_queue", "post_pass", "post_cancel"])
 	if not loaded.medicine.is_empty():
@@ -271,4 +273,52 @@ static func run_scene(loaded: Dictionary) -> Dictionary:
 			out.hospital = loaded.care.hospital_log
 		if loaded.medicine.has("report_delay"):
 			out.reports = Medicine.reports(loaded.medicine, loaded.care, out.transitions, loaded.scene.duration_s)
+	return out
+
+
+# Пропавшие смены работников (#146): [сутки прибытия, житель, причина illness | remote | cordon]. Каждая смена
+# ищет себе выезд за сутки до начала работы; если его нет, причину дают отказы, а без отказа — где был житель.
+static func _absent(loaded: Dictionary, transitions: Array) -> Array:
+	var out := []
+	var died := {}
+	for x in transitions:
+		if x[3] == "D":
+			died[x[1]] = x[0]
+	for id in loaded.workers:
+		var moves: Array = loaded.moves.filter(func(x): return x[1] == id)
+		var r: Dictionary = loaded.residents[id]
+		var day := 0
+		while true:
+			var begin: int = day * DAY + r.arrive_by_s
+			var time: int = begin - loaded.trips[id][Mobility.OUTBOUND].time_s
+			day += 1
+			if time >= loaded.scene.duration_s:
+				break
+			if time < 0 or time >= died.get(id, time + 1):
+				continue
+			var mine := func(x: Array) -> bool: return x[0] > begin - DAY and x[0] <= begin
+			var cause := ""
+			var at_work := false
+			var going := false      # последняя поездка — на работу этой смены
+			var started := false
+			for x in moves:
+				if x[0] <= time and x[2] == "arrive":
+					at_work = x[3] in [Mobility.PLACE, Mobility.OUTSIDE]
+				if x[2] == "depart":
+					going = x[4] == Mobility.OUTBOUND and mine.call(x)
+					started = started or going
+				elif x[2] == "post_cancel" and going:
+					cause = "cordon"
+			if not started:
+				if loaded.remote.has([time, id]) or loaded.remote.any(func(x): return x[1] == id and mine.call(x)):
+					cause = "remote"
+				elif loaded.skipped.any(func(x): return x[1] == id and x[2] == Mobility.OUTBOUND and mine.call(x)):
+					cause = "illness"
+				elif moves.any(func(x): return x[2] == "denied" and mine.call(x)):
+					cause = "cordon"
+				elif not at_work:
+					cause = "illness"
+			if cause != "":
+				out.append([day - 1, id, cause])
+	out.sort()
 	return out

@@ -9,6 +9,8 @@ extends Node
 
 signal status_changed(status: Dictionary)
 signal snapshot_received(snapshot: Dictionary)
+signal cordon_previewed(preview: Dictionary)
+signal commands_changed
 
 ## Ступени скорости, интервалов в секунду (game_setting, решение автора по #45): пауза, 1, 4, 16, максимум.
 const SPEEDS: Array[int] = [0, 1, 4, 16, -1]
@@ -34,6 +36,9 @@ var selected_id := -1            # выбранный житель (#47): его
 ## Отладочный показ болезни (#119): истинные стадии, источник и нулевой пациент. Пока он выключен, ядро
 ## не кладёт их в снимок, поэтому интерфейс не может их раскрыть.
 var show_disease := false
+var waiting := false             # указ отдан, но ядро ещё не дошло до границы интервала
+var _wait_for := 0               # номер последнего отданного указа
+var _preview_request := 0        # 0 — ответа не ждём
 var _status_key := ""
 var _failure := {}               # ошибка до ядра (сценарий не прочитан): держится до start или stop
 
@@ -68,6 +73,8 @@ func start(package_dir: String, scenario_path := DEFAULT_SCENARIO, store_dir := 
 	speed_index = 0
 	snapshot = {}
 	selected_id = -1
+	waiting = false
+	_preview_request = 0
 	var result: Dictionary = session.start(package_dir, text, store_dir)
 	if not result.get("ok", false):
 		_set_failure(result)
@@ -84,6 +91,8 @@ func stop() -> void:
 		speed_index = 0
 		snapshot = {}
 		selected_id = -1
+		waiting = false
+		_preview_request = 0
 		poll()
 
 
@@ -142,6 +151,60 @@ func selected_person() -> Dictionary:
 	return {}
 
 
+## Меры мэра (#147): указ вступает в очередь команд на границе интервала. До снимка, где
+## он исполнен (decrees_done), waiting: на паузе ядро его ещё не приняло.
+func issue_decree(measure: String, places := PackedStringArray()) -> void:
+	if session != null:
+		session.issue_decree(measure, places)
+		_wait_command()
+
+
+func repeal_decree(measure: String, index: int) -> void:
+	if session != null:
+		session.repeal_decree(measure, index)
+		_wait_command()
+
+
+## Ввести зону: points — точки мэра, streets — пары узлов улиц с постами.
+func issue_cordon(points: PackedVector2Array, streets: PackedInt32Array) -> void:
+	if session != null:
+		session.issue_cordon(points, streets)
+		_wait_command()
+
+
+func over() -> bool:
+	return status.get("state", "") == "finished"
+
+
+## Указы сейчас не принимаются: прежний ещё не дошёл до ядра или партия закончилась.
+func closed() -> bool:
+	return waiting or over()
+
+
+func add_cordon_post(index: int, inner: int, outer: int) -> void:
+	if session != null:
+		session.add_cordon_post(index, inner, outer)
+		_wait_command()
+
+
+func remove_cordon_post(index: int, number: int) -> void:
+	if session != null:
+		session.remove_cordon_post(index, number)
+		_wait_command()
+
+
+## Расчёт зоны до указа идёт в потоке ядра; ответ — сигнал cordon_previewed. decree — номер изменяемого кордона.
+func preview_cordon(points: PackedVector2Array, decree := -1) -> void:
+	if session != null:
+		_preview_request = session.request_cordon_preview(points, decree)
+
+
+func _wait_command() -> void:
+	waiting = true
+	_wait_for = session.get_decrees_sent()
+	commands_changed.emit()
+
+
 func _request_view() -> void:
 	var selected := PackedInt32Array([selected_id]) if selected_id >= 0 else PackedInt32Array()
 	request_snapshot(point_tiles, point_limit, selected, false, show_disease)
@@ -169,7 +232,15 @@ func _process(_delta: float) -> void:
 	var fresh: Dictionary = session.get_snapshot()
 	if not fresh.is_empty():
 		snapshot = fresh
+		if waiting and int(fresh.decrees_done) >= _wait_for:
+			waiting = false
+			commands_changed.emit()
 		snapshot_received.emit(fresh)
+	if _preview_request > 0:
+		var preview: Dictionary = session.get_cordon_preview()
+		if int(preview.get("request", 0)) == _preview_request:
+			_preview_request = 0
+			cordon_previewed.emit(preview)
 
 
 ## Прочитать состояние ядра; сигнал — только если что-то видимое изменилось.

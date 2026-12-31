@@ -131,6 +131,8 @@ func _test_disease() -> void:
 	for key in ["stages", "infections", "patient_zero", "patient_position", "patient_stages", "patient_infected", "care", "detected", "patient_care", "beds", "patient_beds", "truth"]:
 		check(not snap.has(key), "без запроса в снимке нет %s" % key)
 	check(snap.mayor.cases == 0 and snap.mayor.cases_by_day.size() == 1 and snap.mayor.beds.total == snap.persons * 2 / 1000, "отчёт мэру в начале: %s" % snap.mayor)
+	check(snap.measures.money > 0 and snap.measures.decrees.is_empty() and snap.measures.log.is_empty() and snap.measures.lost_h_by_day.illness.is_empty(),
+			"меры в начале: %s" % snap.measures)
 	s.request_snapshot(PackedInt32Array(), 0, PackedInt32Array(), false, true)
 	snap = reach(s, 0, true)
 	check(snap.disease_shown and snap.stages.E == 1 and snap.stages.S == snap.persons - 1, "один нулевой пациент: %s" % snap.stages)
@@ -148,10 +150,32 @@ func _test_disease() -> void:
 	check(snap.beds.total == snap.persons * 2 / 1000 and snap.beds.busy <= snap.beds.total and snap.has("patient_beds"), "койки: %s" % snap.beds)
 	check(snap.counts.hospital >= snap.stages.H and snap.beds.busy >= snap.stages.H, "в больнице: %s, койки %s" % [snap.counts, snap.beds])
 	_check_series(snap)
+	_check_measures(snap)
 	for x in snap.patient_infected:
 		check(x.id != zero and snap.infections[x.kind] > 0, "запись о заражении: %s" % x)
 	print("OK: болезнь: нулевой пациент %d, стадии %s, заразил %d" % [zero, snap.stages, snap.patient_infected.size()])
 	s.stop()
+
+
+## Потерянные часы (#146) — по закончившимся суткам; строки панели для мер, указов и отказов.
+func _check_measures(snap: Dictionary) -> void:
+	var lost: Dictionary = snap.measures.lost_h_by_day
+	check(lost.illness.size() == snap.time / DAY and lost.remote.size() == lost.illness.size(), "сутки потерь: %s" % lost)
+	var total := 0
+	for n in lost.illness:
+		total += n
+	check(total > 0 and lost.remote.count(0) == lost.remote.size(), "потеряно без указов: %s" % lost)
+	var text := MayorPanel.measures_text(snap.measures, snap.time)
+	check(text.begins_with("Деньги: ") and text.contains("Потеряно рабочих часов за сутки"), text)
+	var m: Dictionary = snap.measures.duplicate()
+	m.decrees = [{"index": 0, "measure": "masks", "from": 9 * 3600 + DAY, "active": false, "ending": false, "daily_cost": 5, "spent": 34, "places": ["ride"]},
+		{"index": 1, "measure": "cordon", "from": 0, "active": true, "ending": false, "daily_cost": 5, "spent": 9, "cancelled_day": 7, "lost_h_day": 41,
+			"posts": [{"waiting": 2, "passed": 40, "max_wait_s": 660}, {"waiting": 1, "passed": 2, "max_wait_s": 60}]}]
+	m.log = [{"time": snap.time, "event": "rejected", "index": 2, "measure": "remote", "money": 0}]
+	text = "\n".join([MayorPanel.measures_text(m, snap.time), MeasuresPanel.decree_text(m.decrees[0]), MeasuresPanel.decree_text(m.decrees[1])])
+	for part in ["транспорт · с суток 2, 09:00 · 5 в сутки, всего 34", "на постах ждут 3, прошли сегодня 42, дольше всего 11 мин",
+			"отменено поездок 7, потеряно часов 41", "Удалённая работа: не хватает денег"]:
+		check(text.contains(part), "панель мер: нет «%s» в\n%s" % [part, text])
 
 
 ## Ряды (#118): сумма отчётов — итог, случаев не больше выявленных, стадии последних суток — текущие.

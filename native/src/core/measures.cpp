@@ -44,6 +44,15 @@ int parts(const Decree &decree) {
 
 } // namespace
 
+const char *measure_name(Measure measure) {
+	switch (measure) {
+		case Measure::masks: return "masks";
+		case Measure::remote: return "remote";
+		case Measure::cordon: return "cordon";
+	}
+	return "unknown";
+}
+
 const char *decree_event_name(DecreeEvent event) {
 	switch (event) {
 		case DecreeEvent::issued: return "issued";
@@ -224,6 +233,11 @@ Status MeasuresSim::check_command(const Command &c) const {
 		}
 		return Status::success();
 	}
+	if (c.kind == kCommandRepeal) {
+		return c.target < uint32_t(kMeasures) && c.value >= 0 && c.value <= int64_t(UINT32_MAX)
+				? Status::success()
+				: Status::error(StatusCode::invalid_argument, "Указ: неизвестная мера или номер указа");
+	}
 	const bool places = c.kind == kCommandDecree && c.target == uint32_t(Measure::masks);
 	if (!is_command(c.kind) || c.target >= uint32_t(kMeasures) || (places ? c.value < 1 || (c.value & ~int64_t(kMaskPlaces)) != 0 : c.value != 0)) {
 		return Status::error(StatusCode::invalid_argument, "Указ: неизвестная мера или места");
@@ -245,7 +259,35 @@ int64_t MeasuresSim::cost(const CordonDecree &decree, uint32_t t) const {
 	for (size_t p = 0; p < decree.posts.size(); ++p) {
 		posts += decree.working(p, t);
 	}
-	return milli(cordon_.zone.daily) + milli(cordon_.post.daily) * posts;
+	return cordon_daily(uint32_t(posts));
+}
+
+// Маски вступают на границе интервала, удалённая работа и кордон — в полночь.
+uint32_t MeasuresSim::starts(Measure m, uint32_t t) const {
+	const uint64_t step = m == Measure::masks ? interval_s_ : kSecondsPerDay;
+	const uint64_t prepare = m == Measure::cordon ? cordon_.prepare_h * 3600u : prepare_s_[int(m)];
+	return uint32_t(std::min<uint64_t>((uint64_t(t) + prepare + step - 1) / step * step, UINT32_MAX));
+}
+
+uint32_t MeasuresSim::post_starts(uint32_t t) const {
+	const uint64_t ready = uint64_t(t) + uint64_t(std::ceil(cordon_.post_prepare_h * 3600.0));
+	return uint32_t(std::min<uint64_t>((ready + interval_s_ - 1) / interval_s_ * interval_s_, UINT32_MAX - 1));
+}
+
+int64_t MeasuresSim::intro_cost(Measure m, const Decree &decree) const {
+	return intro_[int(m)] * parts(decree);
+}
+
+int64_t MeasuresSim::cordon_intro(uint32_t posts) const {
+	return milli(cordon_.zone.intro) + milli(cordon_.post.intro) * int64_t(posts);
+}
+
+int64_t MeasuresSim::cordon_daily(uint32_t posts) const {
+	return milli(cordon_.zone.daily) + milli(cordon_.post.daily) * int64_t(posts);
+}
+
+int64_t MeasuresSim::new_post_cost() const {
+	return milli(cordon_.new_post);
 }
 
 int64_t MeasuresSim::daily_cost(uint32_t t) const {
@@ -257,6 +299,14 @@ int64_t MeasuresSim::daily_cost(uint32_t t) const {
 		sum += c.state == CordonDecree::State::active ? cost(c, t) : 0;
 	}
 	return sum;
+}
+
+void MeasuresSim::pay(uint32_t index, int64_t price) {
+	if (index >= spent_.size()) {
+		spent_.resize(size_t(index) + 1, 0);
+	}
+	spent_[index] += price;
+	money_ -= price;
 }
 
 void MeasuresSim::note(uint32_t t, DecreeEvent event, uint32_t index, int m) {
@@ -291,16 +341,16 @@ void MeasuresSim::apply_cordon(const Command &c) {
 			note(t, DecreeEvent::refused, made.index, m);
 			return;
 		}
-		const int64_t price = milli(cordon_.zone.intro) + milli(cordon_.post.intro) * int64_t(made.posts.size());
+		const int64_t price = cordon_intro(uint32_t(made.posts.size()));
 		if (price > money_) {
 			note(t, DecreeEvent::rejected, made.index, m);
 			return;
 		}
-		made.from = uint32_t(std::min<uint64_t>((uint64_t(t) + cordon_.prepare_h * 3600u + kSecondsPerDay - 1) / kSecondsPerDay * kSecondsPerDay, UINT32_MAX));
+		made.from = starts(Measure::cordon, t);
 		for (CordonPostDecree &p : made.posts) {
 			p.from = made.from;
 		}
-		money_ -= price;
+		pay(made.index, price);
 		cordons_.push_back(std::move(made));
 		note(t, DecreeEvent::issued, cordons_.back().index, m);
 		return;
@@ -333,15 +383,14 @@ void MeasuresSim::apply_cordon(const Command &c) {
 			note(t, DecreeEvent::refused, c.target, m);
 			return;
 		}
-		const int64_t price = milli(cordon_.new_post);
+		const int64_t price = new_post_cost();
 		if (price > money_) {
 			note(t, DecreeEvent::rejected, c.target, m);
 			return;
 		}
-		const uint64_t ready = uint64_t(t) + uint64_t(std::ceil(cordon_.post_prepare_h * 3600.0));
-		post.from = std::max(decree->from, uint32_t(std::min<uint64_t>((ready + interval_s_ - 1) / interval_s_ * interval_s_, UINT32_MAX - 1)));
+		post.from = std::max(decree->from, post_starts(t));
 		decree->posts.push_back(post);
-		money_ -= price;
+		pay(decree->index, price);
 		note(t, DecreeEvent::post_added, c.target, m);
 		return;
 	}
@@ -449,20 +498,19 @@ void MeasuresSim::apply_command(const Command &c) {
 	const int m = int(c.target);
 	State &s = state_[m];
 	if (c.kind == kCommandRepeal) {
-		if (s.pending) {
+		const auto named = [&](const Decree &decree) { return c.value == 0 || c.value == int64_t(decree.index) + 1; };
+		if (s.pending && named(s.next)) {
 			note(t, DecreeEvent::withdrawn, s.next.index, m);
 			s.pending = false;
 		}
-		s.ending = s.ending || s.active;
+		s.ending = s.ending || (s.active && named(s.now));
 		return;
 	}
 	Decree decree;
 	decree.index = issued_++;
 	decree.places = uint8_t(c.value);
-	// Вступает на границе интервала, удалённая работа — в полночь.
-	const uint64_t step = Measure(m) == Measure::remote ? kSecondsPerDay : interval_s_;
-	decree.from = uint32_t(std::min<uint64_t>((uint64_t(t) + prepare_s_[m] + step - 1) / step * step, UINT32_MAX));
-	const int64_t price = intro_[m] * parts(decree);
+	decree.from = starts(Measure(m), t);
+	const int64_t price = intro_cost(Measure(m), decree);
 	if (price > money_) {
 		note(t, DecreeEvent::rejected, decree.index, m);
 		return;
@@ -470,7 +518,7 @@ void MeasuresSim::apply_command(const Command &c) {
 	if (s.pending) {
 		note(t, DecreeEvent::withdrawn, s.next.index, m);
 	}
-	money_ -= price;
+	pay(decree.index, price);
 	s.next = decree;
 	s.pending = true;
 	note(t, DecreeEvent::issued, decree.index, m);
@@ -540,7 +588,18 @@ void MeasuresSim::midnight(uint32_t t) {
 		// Не вступивший на смену указ пропадает, прежний остаётся.
 		(s.pending && s.next.from == t ? s.pending : s.active) = false;
 	}
-	money_ -= spent;
+	for (int m = 0; m < kMeasures; ++m) {
+		const State &s = state_[m];
+		if (s.active || (s.pending && s.next.from == t)) {
+			const Decree &decree = s.pending && s.next.from == t ? s.next : s.now;
+			pay(decree.index, cost(m, decree));
+		}
+	}
+	for (const CordonDecree &c : cordons_) {
+		if (c.state == Phase::active || (c.state == Phase::preparing && c.from == t)) {
+			pay(c.index, cost(c, t));
+		}
+	}
 	budget_.push_back({ t, income_, spent, money_ });
 	for (int m = 0; m < kMeasures; ++m) {
 		uint32_t &days = state_[m].days;
@@ -684,7 +743,7 @@ uint64_t MeasuresSim::state_hash() const {
 
 uint64_t MeasuresSim::memory_bytes() const {
 	uint64_t b = (eligible_.capacity() + pass_.capacity()) * sizeof(uint64_t) + log_.capacity() * sizeof(DecreeRecord) +
-			budget_.capacity() * sizeof(BudgetDay) + estimates_.capacity() * sizeof(ComplianceEstimate) +
+			budget_.capacity() * sizeof(BudgetDay) + spent_.capacity() * sizeof(int64_t) + estimates_.capacity() * sizeof(ComplianceEstimate) +
 			changes_.capacity() * sizeof(ComplianceChange);
 	for (const State &s : state_) {
 		b += s.who.capacity() * sizeof(uint64_t);

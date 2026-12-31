@@ -208,6 +208,7 @@ struct alignas(128) MobilitySim::Lane {
 	bool in_run = false;                // идёт событие рейса: выезд без пути прерывает его, а не ждёт отдельно
 	int64_t counts[kWhereabouts] = {};
 	MobilityStats stats;
+	LostWork lost;
 	MobilityViolations violations;
 	PathCacheDelta cache;
 	uint64_t last_key = 0;
@@ -367,6 +368,23 @@ bool FixedSchedule::next_trip(uint32_t id, bool at_home, uint32_t t, ScheduledTr
 	out.time = uint32_t(time);
 	out.kind = at_home ? TripKind::outbound : TripKind::back;
 	out.target = kRouteNone;
+	return true;
+}
+
+bool FixedSchedule::last_shift(uint32_t id, uint32_t t, Shift &out) const {
+	if (worker_ == nullptr || worker_[id] == 0 || !has_regular_trips(*pop_, id)) {
+		return false;
+	}
+	const int64_t offset = int64_t(arrive_by_[id]) - int64_t(planned_time(*pop_, pop_->plan_index[id]));
+	int64_t time = int64_t(t / kDay + 1) * kDay + offset;
+	while (time > int64_t(t)) {
+		time -= kDay;
+	}
+	if (time < 0) {
+		return false;
+	}
+	out.out = uint32_t(time);
+	out.length_s = leave_at_[id] + (leave_at_[id] < arrive_by_[id] ? kDay : 0) - arrive_by_[id];
 	return true;
 }
 
@@ -637,6 +655,7 @@ void MobilitySim::reset() {
 	post_cluster_ = kRouteNone;
 	visit_backs_.clear();
 	errands_.clear();
+	in_hospital_.clear();
 	replaced_.clear();
 	moves_.clear();
 	std::fill_n(counts_, kWhereabouts, uint64_t(0));
@@ -1179,8 +1198,10 @@ const Errand &MobilitySim::errand(uint32_t id) const {
 	return errands_[errand_index(id)].errand;
 }
 
-void MobilitySim::finish_errand(uint32_t id) {
-	errands_[errand_index(id)].done = true;
+void MobilitySim::finish_errand(Lane &lane, uint32_t id, uint32_t t) {
+	ActiveErrand &e = errands_[errand_index(id)];
+	e.done = true;
+	lane.lost.illness_s += shifts_between(id, e.since, t);
 	kind_[id] = uint8_t(TripKind::outbound);
 }
 
@@ -1224,7 +1245,7 @@ Status MobilitySim::start_errands(const std::vector<Errand> &list, std::vector<u
 		kind_[e.id] = uint8_t(TripKind::clinic);
 		next_[e.id] = e.depart;
 		residents_due_->push(0, e.depart, e.id);
-		errands_.push_back({ e, false });
+		errands_.push_back({ e, now_ });
 		started[i] = 1;
 	}
 	auto by_id = [](const ActiveErrand &a, const ActiveErrand &b) { return a.errand.id < b.errand.id; };
@@ -1234,7 +1255,88 @@ Status MobilitySim::start_errands(const std::vector<Errand> &list, std::vector<u
 	return pop_.cordons != nullptr && pop_.cordons->ever() && errands_.size() > kept ? plan_errands() : Status::success();
 }
 
+// ---------- Пропавшие смены (#146) ----------
+
+LostWork::Zone &LostWork::zone(uint32_t decree) {
+	auto it = std::lower_bound(zones.begin(), zones.end(), decree, [](const Zone &z, uint32_t v) { return z.decree < v; });
+	if (it == zones.end() || it->decree != decree) {
+		it = zones.insert(it, Zone{ decree, 0, 0 });
+	}
+	return *it;
+}
+
+void LostWork::add(const LostWork &other) {
+	illness_s += other.illness_s;
+	remote_s += other.remote_s;
+	cordon_s += other.cordon_s;
+	for (const Zone &z : other.zones) {
+		Zone &mine = zone(z.decree);
+		mine.cancelled += z.cancelled;
+		mine.lost_s += z.lost_s;
+	}
+}
+
+uint64_t MobilitySim::shifts_between(uint32_t id, uint32_t from, uint32_t to) const {
+	uint64_t sum = 0;
+	Shift shift;
+	while (to > from) {
+		if (!schedule_->last_shift(id, to - 1, shift)) {
+			to = to - from > kDay ? to - kDay : from;  // выходной
+		} else if (shift.out >= from) {
+			sum += shift.length_s;
+			to = shift.out;
+		} else {
+			break;
+		}
+	}
+	return sum;
+}
+
+// Поездка не состоялась из-за зоны указа decree (kRouteNone — обе точки вне зон, а пути нет).
+void MobilitySim::lose_to_cordon(Lane &lane, uint32_t id, uint32_t decree) {
+	Shift shift;
+	const uint64_t lost = kind(id) == TripKind::outbound && schedule_->last_shift(id, lane.now, shift) ? shift.length_s : 0;
+	lane.lost.cordon_s += lost;
+	if (decree != kRouteNone) {
+		LostWork::Zone &zone = lane.lost.zone(decree);
+		++zone.cancelled;
+		zone.lost_s += lost;
+	}
+}
+
+LostWork MobilitySim::take_lost_work() {
+	LostWork out;
+	for (const std::unique_ptr<Lane> &lane : lanes_) {
+		out.add(lane->lost);
+		lane->lost = LostWork();
+	}
+	for (auto &[id, since] : in_hospital_) {
+		out.illness_s += shifts_between(id, since, now_);
+		since = now_;
+	}
+	for (ActiveErrand &e : errands_) {  // приём, который ещё не закончился
+		if (!e.done && e.since != UINT32_MAX) {
+			out.illness_s += shifts_between(e.errand.id, e.since, now_);
+			e.since = now_;
+		}
+	}
+	return out;
+}
+
 // ---------- Больница (#117) ----------
+
+void MobilitySim::death(uint32_t id, uint32_t t) {
+	const auto stay = in_hospital_.find(id);
+	if (stay != in_hospital_.end()) {
+		lanes_[0]->lost.illness_s += shifts_between(id, stay->second, t);
+		in_hospital_.erase(stay);
+	}
+	const size_t i = errand_index(id);
+	if (i < errands_.size() && errands_[i].errand.id == id && !errands_[i].done) {
+		lanes_[0]->lost.illness_s += shifts_between(id, errands_[i].since, t);
+		errands_[i].since = UINT32_MAX;
+	}
+}
 
 Status MobilitySim::move_hospital(const std::vector<HospitalMove> &moves) {
 	for (const HospitalMove &m : moves) {
@@ -1259,6 +1361,9 @@ void MobilitySim::run_hospital_moves() {
 		const uint32_t id = m.id;
 		lane.start_event(event_key(now_, id), 0, true);
 		if (!m.admitted) {
+			const auto stay = in_hospital_.find(id);
+			lane.lost.illness_s += shifts_between(id, stay->second, now_);
+			in_hospital_.erase(stay);
 			set_loc(lane, id, Whereabouts::home);
 			report(lane, id, standing_group(id), true);
 			record(lane, id, LogEvent::discharged);
@@ -1274,8 +1379,9 @@ void MobilitySim::run_hospital_moves() {
 		}
 		report(lane, id, standing_group(id), false);
 		if (kind(id) == TripKind::clinic || kind(id) == TripKind::clinic_back) {
-			finish_errand(id);
+			finish_errand(lane, id, now_);
 		}
+		in_hospital_[id] = now_;
 		kind_[id] = uint8_t(TripKind::outbound);
 		ref_[id] = m.building;
 		set_loc(lane, id, Whereabouts::hospital);
@@ -1332,7 +1438,7 @@ void MobilitySim::settle(Lane &lane, uint32_t id, uint32_t t) {
 		return;
 	}
 	if (kind(id) == TripKind::clinic || kind(id) == TripKind::clinic_back) {
-		finish_errand(id);
+		finish_errand(lane, id, t);
 	}
 	ScheduledTrip trip;
 	if (!schedule_->next_trip(id, w == Whereabouts::home, t, trip) || trip.time >= options_.horizon) {
@@ -1474,6 +1580,9 @@ void MobilitySim::begin_trip(Lane &lane, uint32_t id) {
 		const TripDecision decision = gate_->decide(id, kind(id), lane.now);
 		if (decision != TripDecision::go) {
 			++lane.stats.skipped;
+			if (kind(id) == TripKind::outbound && decision != TripDecision::never) {
+				(decision == TripDecision::remote ? lane.lost.remote_s : lane.lost.illness_s) += shifts_between(id, lane.now, lane.now + 1);
+			}
 			ScheduledTrip trip;
 			if (decision == TripDecision::remote && schedule_->after_remote(id, lane.now, trip) && trip.time > lane.now) {
 				if (trip.time < options_.horizon) {
@@ -1484,7 +1593,7 @@ void MobilitySim::begin_trip(Lane &lane, uint32_t id) {
 			} else if (decision != TripDecision::never) {
 				settle(lane, id, lane.now + 1);
 			} else if (kind(id) == TripKind::clinic) {
-				finish_errand(id);
+				finish_errand(lane, id, lane.now);
 			}
 			return;
 		}
@@ -1775,6 +1884,11 @@ bool MobilitySim::begin_cordon(Lane &lane, uint32_t id, bool &free) {
 		++lane.stats.denied;
 		lane.stats.denied_work += kind(id) == TripKind::outbound;
 		record(lane, id, LogEvent::denied, no_way ? 1 : 0);
+		uint32_t zone = side(pop_.home[id]);
+		if (zone == kRouteNone) {
+			zone = side(kind(id) == TripKind::outbound ? pop_.place[id] : kind(id) == TripKind::clinic ? errand(id).building : ref_[id]);
+		}
+		lose_to_cordon(lane, id, zone == kRouteNone ? kRouteNone : cordons.zones()[zone].decree);
 		settle(lane, id, lane.now + 1);
 		return false;
 	}
@@ -1912,6 +2026,7 @@ void MobilitySim::post_limit(Lane &lane, uint32_t id) {
 	q.waiting.erase(it);
 	++lane.stats.post_cancelled;
 	record(lane, id, LogEvent::post_cancel, g);
+	lose_to_cordon(lane, id, pop_.cordons->posts()[g].decree);
 	ref_[id] = kAtPost | g;
 	set_loc(lane, id, Whereabouts::back);
 	after(lane, id, lane.now - moved_[id]);
@@ -3179,7 +3294,7 @@ uint64_t MobilitySim::memory_bytes() const {
 	for (uint32_t c = 0; c < cluster_count_; ++c) {
 		bytes += sizeof(Cluster) + clusters_[c].inbox.capacity() * sizeof(StopEvent);
 	}
-	bytes += errands_.capacity() * sizeof(ActiveErrand) + visit_backs_.capacity() * sizeof(VisitBack) + regime_.bytes();
+	bytes += errands_.capacity() * sizeof(ActiveErrand) + in_hospital_.size() * 6 * sizeof(void *) + visit_backs_.capacity() * sizeof(VisitBack) + regime_.bytes();
 	for (const PostQueue &q : posts_) {
 		bytes += sizeof(q) + q.waiting.capacity() * sizeof(PostEntry) + q.limits.capacity() * sizeof(q.limits[0]);
 	}

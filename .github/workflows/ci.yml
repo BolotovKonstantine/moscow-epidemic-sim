@@ -104,6 +104,7 @@ jobs:
       - run: Godot --headless --path game --script ../tests/integration/smoke_native.gd
       - run: Godot --headless --path game --script ../tests/integration/sim_session.gd
       - run: Godot --headless --path game --script ../tests/integration/person_pick.gd -- --mini
+      - run: Godot --headless --path game --script ../tests/integration/measures_panel.gd
       - run: Godot --headless --path game --script ../tests/integration/display_independence.gd
       - run: Godot --headless --path game --script ../tests/integration/map_people.gd -- --mini
       - run: Godot --headless --path game --script ../tests/integration/map_tile_loader.gd

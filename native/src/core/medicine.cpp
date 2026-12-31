@@ -340,6 +340,9 @@ void MedicineSim::take_changes(uint32_t now) {
 		}
 	}
 	for (const StageRecord &s : changed_) {
+		if (s.to == Stage::D) {
+			mobility_->death(s.id, s.time);
+		}
 		if (s.from == Stage::Is) {
 			if (const CareRecord *r = record(s.id)) {
 				push(now, Step::change, s.time, uint32_t(r - records_.data()));

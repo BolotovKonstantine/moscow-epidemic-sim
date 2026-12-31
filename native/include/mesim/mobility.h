@@ -67,6 +67,12 @@ struct ScheduledTrip {
 	uint32_t target = kRouteNone;
 };
 
+// Рабочая смена: выезд из дома и длина занятия.
+struct Shift {
+	uint32_t out = 0;
+	uint32_t length_s = 0;
+};
+
 // Расписание жителей. Функции чистые: результат зависит только от жителя, времени и данных
 // расписания, поэтому у жителя не хранится список поездок.
 class Schedule {
@@ -89,6 +95,14 @@ public:
 	// Поездка из дома после работы на дому (#143) вместо смены с выездом в t: то же посещение, что назначило
 	// бы возвращение домой. false — обычное расписание (next_trip).
 	virtual bool after_remote(uint32_t id, uint32_t t, ScheduledTrip &out) const {
+		(void)id;
+		(void)t;
+		(void)out;
+		return false;
+	}
+	// Последняя рабочая смена с выездом не позже t и не раньше суток до t: для потерянных часов (#146).
+	// false — такой нет или житель не работник.
+	virtual bool last_shift(uint32_t id, uint32_t t, Shift &out) const {
 		(void)id;
 		(void)t;
 		(void)out;
@@ -152,15 +166,19 @@ bool has_regular_trips(const MobilityPopulation &pop, uint32_t id);
 // horizon. Посещений нет.
 class FixedSchedule : public Schedule {
 public:
-	FixedSchedule(const MobilityPopulation &pop, const uint32_t *arrive_by, const uint32_t *leave_at, uint32_t horizon) :
-			pop_(&pop), arrive_by_(arrive_by), leave_at_(leave_at), horizon_(horizon) {}
+	// worker — 1 у работников (nullptr — ни у кого): только их смены отдаёт last_shift.
+	FixedSchedule(const MobilityPopulation &pop, const uint32_t *arrive_by, const uint32_t *leave_at, uint32_t horizon,
+			const uint8_t *worker = nullptr) :
+			pop_(&pop), arrive_by_(arrive_by), leave_at_(leave_at), horizon_(horizon), worker_(worker) {}
 	bool next_trip(uint32_t id, bool at_home, uint32_t t, ScheduledTrip &out) const override;
+	bool last_shift(uint32_t id, uint32_t t, Shift &out) const override;
 
 private:
 	const MobilityPopulation *pop_;
 	const uint32_t *arrive_by_;
 	const uint32_t *leave_at_;
 	uint32_t horizon_;
+	const uint8_t *worker_;
 };
 
 enum class LogEvent : uint8_t { depart, queue, board, alight, arrive, cancel, returned, reroute, hospital, discharged,
@@ -318,6 +336,23 @@ struct MobilityStats {
 	uint64_t max_post_queue = 0;
 };
 
+// Пропавшие рабочие смены (#146, docs/measures.md#бюджет-и-потерянная-активность): полная длина смен, на которые
+// житель не выехал. Состояние движения от них не зависит.
+struct LostWork {
+	struct Zone {
+		uint32_t decree = 0;
+		uint64_t cancelled = 0;  // поездок: не начато и не дождались у поста
+		uint64_t lost_s = 0;     // из cordon_s
+	};
+	uint64_t illness_s = 0;  // болезнь, приём, изоляция, больница
+	uint64_t remote_s = 0;   // смены из дома, целиком: какая их часть потеряна, решает отчёт
+	uint64_t cordon_s = 0;   // не пропустил кордон или не дождался у поста
+	std::vector<Zone> zones;  // по возрастанию номера указа
+
+	Zone &zone(uint32_t decree);
+	void add(const LostWork &other);
+};
+
 // Пост для мэра: очередь и суточные итоги.
 struct PostStatus {
 	uint32_t waiting = 0;    // вместе с проверяемым
@@ -407,6 +442,10 @@ public:
 	Status prepare_cordons(const std::vector<CordonZone> &zones, const std::vector<uint32_t> &open, uint32_t steps);
 	uint32_t cordon_changed_at() const { return cordon_changed_at_; }  // последняя смена зон или постов; kNoEvent — не было
 	PostStatus post_status(uint32_t post) const;
+	// Между окнами движения: пропавшее с прошлого вызова.
+	LostWork take_lost_work();
+	// Житель умер в секунду t: дальше его смены не считаются, ни в больнице, ни на приёме. Между окнами движения.
+	void death(uint32_t id, uint32_t t);
 	const RoutePoint &point(uint32_t code) const;  // точка конца поездки или поста
 	// Спланировать разовые поездки между окнами потоками и буферами движения; пути — в общий кеш.
 	Status plan_trips(const std::vector<TripRequest> &requests, TripPlan *out);
@@ -540,10 +579,12 @@ private:
 	// Разовые поездки по возрастанию ID; законченные помечает поток жителя, убирает start_errands.
 	struct ActiveErrand {
 		Errand errand;
+		uint32_t since = 0;  // с этой секунды смены, пропущенные из-за поездки, ещё не сосчитаны; UINT32_MAX — умер
 		bool done = false;
 		bool free = false;  // обратно — прежним путём без контроля
 	};
 	std::vector<ActiveErrand> errands_;
+	std::map<uint32_t, uint32_t> in_hospital_;  // житель → с какой секунды смены ещё не сосчитаны
 	// Выезды по расписанию, уступившие место разовым: записи минуты, которые колесо ещё отдаст.
 	std::map<uint32_t, std::vector<uint32_t>> replaced_;
 	std::vector<HospitalMove> moves_;  // исполнит следующее окно
@@ -615,7 +656,9 @@ private:
 	void begin_at(Lane &lane, uint32_t id, uint32_t t);  // выезд сейчас или событием в t
 	size_t errand_index(uint32_t id) const;
 	const Errand &errand(uint32_t id) const;
-	void finish_errand(uint32_t id);
+	void finish_errand(Lane &lane, uint32_t id, uint32_t t);
+	uint64_t shifts_between(uint32_t id, uint32_t from, uint32_t to) const;  // длина смен с выездом в [from, to)
+	void lose_to_cordon(Lane &lane, uint32_t id, uint32_t decree);
 	void run_hospital_moves();
 	void drop_replaced(uint32_t minute, std::vector<uint32_t> &due);
 	void after(Lane &lane, uint32_t id, uint32_t secs);

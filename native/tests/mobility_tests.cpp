@@ -485,6 +485,52 @@ void test_rejects(const std::string &dir) {
 	CHECK(!sim.advance_to(0).ok() || sim.now() == 0);
 }
 
+// Приём, который тянется через полночь: смены каждых суток попадают в счёт этих суток, а не дня возвращения. У умершего (dies) больше ничего не пропадает.
+void test_long_errand(const std::string &dir, bool dies) {
+	Prepared p;
+	CHECK(prepare(dir + "/mobility_mini/scene.json", p));
+	if (g_failures > 0) {
+		return;
+	}
+	const std::vector<uint8_t> worker(p.pop.persons, 1);
+	FixedSchedule schedule(p.pop, p.arrive_by.data(), p.leave_at.data(), 4 * 86400, worker.data());
+	MobilityOptions options;
+	options.horizon = 4 * 86400;
+	PathCache cache;
+	MobilitySim sim;
+	CHECK(sim.init(p.planner, cache, p.scene.fleet, p.scene.seed, p.pop, schedule, options).ok());
+	CHECK(sim.advance_to(3600).ok());
+	Errand e;
+	for (; e.id < p.pop.persons; ++e.id) {
+		if (sim.location(e.id).where == Whereabouts::home && has_regular_trips(p.pop, e.id) && p.pop.place[e.id] < p.scene.net.buildings) {
+			break;
+		}
+	}
+	CHECK(e.id < p.pop.persons);
+	if (e.id == p.pop.persons) {
+		return;
+	}
+	e.depart = 7 * 3600;
+	e.by = 20 * 3600;
+	e.until = 2 * 86400 + 20 * 3600;
+	e.building = p.pop.place[e.id];
+	e.there = p.pop.plans[p.pop.plan_index[e.id]];
+	e.back = p.pop.plans[p.pop.plan_index[e.id] + 1];
+	std::vector<uint8_t> started;
+	CHECK(sim.start_errands({ e }, started).ok() && started[0] == 1);
+	for (uint32_t day = 1; day <= 3; ++day) {
+		if (day == 3 && dies) {
+			sim.death(e.id, sim.now());
+		}
+		CHECK(sim.advance_to(day * 86400).ok());
+		Shift shift;
+		CHECK(schedule.last_shift(e.id, day * 86400 - 1, shift));
+		CHECK(shift.length_s > 0 && sim.take_lost_work().illness_s == (day == 3 && dies ? 0 : shift.length_s));
+	}
+	CHECK(sim.advance_to(4 * 86400).ok());
+	CHECK(sim.take_lost_work().illness_s == 0);
+}
+
 // Закрепления путей снимаются при повторной инициализации и уничтожении симуляции посреди поездок:
 // общий кеш переживает симуляцию, и брошенные закрепления навсегда исключили бы записи из вытеснения.
 void test_release_pins(const std::string &dir) {
@@ -1098,6 +1144,8 @@ int main(int argc, char **argv) {
 	test_scene(dir, "mobility_reroute");
 	test_rejects(dir);
 	test_release_pins(dir);
+	test_long_errand(dir, false);
+	test_long_errand(dir, true);
 	test_placement(dir, "mobility_edge");
 	test_placement(dir, "mobility_mini");
 	test_placement(dir, "mobility_reroute");

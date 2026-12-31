@@ -1062,6 +1062,39 @@ void test_parse_measures(const std::string &scenarios) {
 }
 
 // Указы в сессии (#141): без указов партия прежняя до хеша; журнал и состав не зависят от потоков, порций и снимков.
+// Запас и доходы минус уплаченное по каждому указу — остаток; уплаченное сходится с бюджетом и остатками журнала.
+void check_money(const Session &s, const ScenarioConfig &sc) {
+	const MeasuresSim &m = s.measures();
+	const int64_t start = int64_t(std::floor(sc.measures.budget_start * 1000.0 + 0.5));
+	int64_t left = start, income = 0, daily = 0, paid = 0;
+	size_t day = 0;
+	int64_t intro = 0;
+	const auto close_days = [&](uint32_t before) {
+		for (; day < m.budget().size() && m.budget()[day].time < before; ++day) {
+			const BudgetDay &b = m.budget()[day];
+			left += b.income - b.spent;
+			income += b.income;
+			daily += b.spent;
+			CHECK(left == b.left);
+		}
+	};
+	uint32_t issued = 0;
+	for (const DecreeRecord &r : m.log()) {
+		close_days(r.time);
+		issued = std::max(issued, r.index + 1);
+		if (r.event == DecreeEvent::issued || r.event == DecreeEvent::post_added) {
+			intro += left - r.money;
+			CHECK(left > r.money);
+			left = r.money;
+		}
+	}
+	close_days(UINT32_MAX);
+	for (uint32_t i = 0; i < issued; ++i) {
+		paid += m.spent(i);
+	}
+	CHECK(paid == intro + daily && start + income - paid == m.money() && left == m.money());
+}
+
 void test_measures(const std::string &fixture, const std::string &tmp, const std::string &scenarios) {
 	ScenarioConfig sc;
 	CHECK(parse_scenario(measures_text(scenarios, "\"moscow-2021\"", "\"synthetic-mini-city\""), sc).ok());
@@ -1113,6 +1146,23 @@ void test_measures(const std::string &fixture, const std::string &tmp, const std
 		workers = workers && (!ma.complies(Measure::remote, id) || a.person_role(id) == Role::worker);
 	}
 	CHECK(same && workers && ma.complying(Measure::remote) > 0 && a.conserved() && b.conserved());
+	// Деньги сходятся с журналом указов и бюджетом, снимок отдаёт то же; потерянные часы не зависят от потоков.
+	Snapshot sa, plain_snap;
+	a.fill_snapshot(SnapshotRequest(), sa);
+	without.fill_snapshot(SnapshotRequest(), plain_snap);
+	CHECK(sa.has_measures && !plain_snap.has_measures && plain_snap.activity.empty() && sa.money == ma.money());
+	CHECK(sa.decrees.size() == 1 && sa.decrees[0].measure == Measure::remote && sa.decrees[0].active && sa.decrees[0].asked > 0);
+	CHECK(sa.decree_log.size() == 5 && sa.daily_cost == sa.decrees[0].daily && sa.decrees[0].spent == ma.spent(1));
+	check_money(a, sc);
+	CHECK(sa.activity.size() == 6 && snap.activity.size() == 6);
+	uint64_t remote_s = 0;
+	for (size_t d = 0; d < sa.activity.size() && d < snap.activity.size(); ++d) {
+		const ActivityDay &x = sa.activity[d], &y = snap.activity[d];
+		CHECK(x.illness_s == y.illness_s && x.remote_s == y.remote_s && x.cordon_s == 0);
+		CHECK((x.remote_s > 0) == (d >= 3));
+		remote_s += x.remote_s;
+	}
+	std::printf("потеряно из-за удалённой работы: %.0f ч\n", double(remote_s) / 3600.0);
 	std::printf("указы: жителей %llu, удалённо работают %u, остаток %lld\n", (unsigned long long)a.persons(),
 			ma.complying(Measure::remote), (long long)ma.money());
 }
@@ -1162,6 +1212,7 @@ void test_cordon(const std::string &fixture, const std::string &tmp, const std::
 	SnapshotRequest r;
 	r.with_disease = true;
 	Snapshot snap;
+	Snapshot during;  // пятые сутки, кордон ещё действует
 	uint32_t at_post = 0;
 	while (b.now() < end) {
 		CHECK(b.advance_to(std::min<int64_t>(end, b.now() + 5 * 300)).ok());
@@ -1172,6 +1223,9 @@ void test_cordon(const std::string &fixture, const std::string &tmp, const std::
 			}
 		}
 		b.fill_snapshot(r, snap);
+		if (b.now() > 4 * kDay && b.now() < 5 * kDay) {
+			during = snap;
+		}
 		uint64_t total = 0;
 		for (uint64_t c : snap.counts) {
 			total += c;
@@ -1194,6 +1248,19 @@ void test_cordon(const std::string &fixture, const std::string &tmp, const std::
 	CHECK(log.size() == 6 && log[2].time == 2 * kDay && log[5].time == 5 * kDay);
 	CHECK(a.cordons().posts().size() == 2 && a.cordons().current() == 0 && a.mobility().stats().post_passed > 0);
 	CHECK(a.memory_parts().cordons > 0);
+	check_money(a, sc);
+	uint64_t lost = 0, in_zone = 0, cancelled = 0;
+	CHECK(during.decrees.size() == 1 && during.decrees[0].posts.size() == 2 && during.decrees[0].posts[0].removed);
+	if (during.decrees.size() == 1) {
+		in_zone = during.decrees[0].total.lost_s;
+		cancelled = during.decrees[0].total.cancelled;
+	}
+	for (const ActivityDay &d : during.activity) {
+		lost += d.cordon_s;
+	}
+	CHECK(cancelled > 0 && in_zone > 0 && in_zone <= lost && snap.decrees.empty() && snap.activity.size() == 6);
+	CHECK(snap.activity[5].cordon_s == 0 && snap.activity[1].cordon_s == 0);
+	std::printf("кордон: отменено поездок %llu, потеряно %.0f ч\n", (unsigned long long)cancelled, double(lost) / 3600.0);
 }
 
 } // namespace

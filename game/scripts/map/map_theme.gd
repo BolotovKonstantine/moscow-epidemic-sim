@@ -158,6 +158,18 @@ const PEOPLE_COLORS := [Color("#f1f3f8"), Color("#d4dcef"), Color("#a9bbe0"), Co
 const PEOPLE_DENSITY_BREAKS := [0.0, 1.0, 500.0, 2000.0, 5000.0, 10000.0, 20000.0]   # жителей на км²
 const PEOPLE_ALPHA := 0.7
 
+# Кордоны (#147): действующая и готовящаяся зона, рисуемая зона, посты и улицы, где пост можно поставить.
+const CORDON := Color("#8c1a1a")
+const CORDON_DRAFT := Color("#1f5fbf")
+const CORDON_FILL_ALPHA := 0.12
+const CORDON_WIDTH_PX := 2.5
+const CORDON_POST_PX := 6.0
+const CORDON_TEXT_PX := 13
+const CORDON_TEXT_MPP := 20.0             # загрузка постов подписана при таком масштабе и ближе
+const CORDON_STREET_PX := 4.0
+const CORDON_POINT_PX := 3.5
+const CORDON_PICK_PX := 12.0            # клик по улице или посту не дальше стольких пикселей
+
 # Уровень подробности по масштабу (метров на пиксель): уровень 2 до 3 м/пикс., 1 — до 14.
 const LEVEL_MAX_MPP := {2: 3.0, 1: 14.0}
 const MIN_MPP := 0.25   # предельное приближение: дома и дворы различимы (пожелание автора, #12)
