@@ -56,8 +56,13 @@ void print_quantiles(const char *name, std::vector<T> v) {
 // «10:masks:cvr,20:remote,40:-masks»: в начале суток 10 ввести маски (c — коллективы, v — посещения, r — транспорт),
 // 20 — удалённую работу, 40 — отменить маски. «10:cordon:2500:8» — кордон-квадрат с половиной стороны 2500 м вокруг
 // участка 2 км с наибольшим числом домов жителей и восемью постами по кругу; «10:cordon:2500:8:1» — вокруг следующего по числу жителей участка, не ближе двух сторон к
-// центрам предыдущих (нумерация с нуля), чтобы ввести несколько зон; «40:-cordon:0» — снять указ 0.
-bool parse_cordon(Session &session, const std::string &args, Command &c) {
+// центрам предыдущих (нумерация с нуля), чтобы ввести несколько зон; размер у таких зон один; «40:-cordon:0» — снять указ 0.
+struct CordonSizes {
+	double half = 0.0;    // у прошлого указа
+	bool ranked = false;  // был номер зоны
+};
+
+bool parse_cordon(Session &session, const std::string &args, CordonSizes &sizes, Command &c) {
 	if (c.kind == kCommandRepeal) {
 		c.kind = kCommandCordonRepeal;
 		c.target = uint32_t(std::strtoul(args.c_str(), nullptr, 10));
@@ -68,6 +73,12 @@ bool parse_cordon(Session &session, const std::string &args, Command &c) {
 	if (std::sscanf(args.c_str(), "%lf:%u:%u", &half, &posts, &rank) < 2) {
 		return false;
 	}
+	sizes.ranked |= rank > 0;
+	if (sizes.ranked && sizes.half > 0.0 && sizes.half != half) {
+		std::fprintf(stderr, "зоны с номерами должны быть одного размера, иначе они могут пересечься\n");
+		return false;
+	}
+	sizes.half = half;
 	Snapshot snap;
 	session.fill_snapshot(SnapshotRequest(), snap);  // в полночь начала почти все дома
 	std::vector<uint32_t> present(snap.tile_present.begin(), snap.tile_present.end());
@@ -113,6 +124,7 @@ bool parse_cordon(Session &session, const std::string &args, Command &c) {
 }
 
 bool parse_decrees(Session &session, const std::string &text, std::vector<Command> &out) {
+	CordonSizes sizes;
 	for (size_t at = 0; at < text.size();) {
 		const size_t end = std::min(text.find(',', at), text.size());
 		const std::string item = text.substr(at, end - at);
@@ -130,7 +142,7 @@ bool parse_decrees(Session &session, const std::string &text, std::vector<Comman
 		const size_t colon = name.find(':');
 		const std::string measure = name.substr(0, colon);
 		if (measure == "cordon") {
-			if (colon == std::string::npos || !parse_cordon(session, name.substr(colon + 1), c)) {
+			if (colon == std::string::npos || !parse_cordon(session, name.substr(colon + 1), sizes, c)) {
 				return false;
 			}
 			out.push_back(c);
