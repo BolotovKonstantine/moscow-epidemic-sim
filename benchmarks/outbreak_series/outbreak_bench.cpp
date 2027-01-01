@@ -55,23 +55,56 @@ void print_quantiles(const char *name, std::vector<T> v) {
 
 // «10:masks:cvr,20:remote,40:-masks»: в начале суток 10 ввести маски (c — коллективы, v — посещения, r — транспорт),
 // 20 — удалённую работу, 40 — отменить маски. «10:cordon:2500:8» — кордон-квадрат с половиной стороны 2500 м вокруг
-// участка 2 км с наибольшим числом домов жителей и восемью постами по кругу; «40:-cordon:0» — снять указ 0.
-bool parse_cordon(Session &session, const std::string &args, Command &c) {
+// участка 2 км с наибольшим числом домов жителей и восемью постами по кругу; «10:cordon:2500:8:1» — вокруг следующего по числу жителей участка, не ближе двух сторон к
+// центрам предыдущих (нумерация с нуля), чтобы ввести несколько зон; размер у таких зон один; «40:-cordon:0» — снять указ 0.
+// Сутки могут быть дробными: «39.5:-cordon:0» — отмена в полдень, зона снимается в полночь, и ядро успевает подготовиться.
+struct CordonSizes {
+	double half = 0.0;    // у прошлого указа
+	bool ranked = false;  // был номер зоны
+};
+
+bool parse_cordon(Session &session, const std::string &args, CordonSizes &sizes, Command &c) {
 	if (c.kind == kCommandRepeal) {
 		c.kind = kCommandCordonRepeal;
 		c.target = uint32_t(std::strtoul(args.c_str(), nullptr, 10));
 		return !args.empty();
 	}
 	double half = 0.0;
-	unsigned posts = 0;
-	if (std::sscanf(args.c_str(), "%lf:%u", &half, &posts) != 2) {
+	unsigned posts = 0, rank = 0;
+	if (std::sscanf(args.c_str(), "%lf:%u:%u", &half, &posts, &rank) < 2) {
 		return false;
 	}
+	sizes.ranked |= rank > 0;
+	if (sizes.ranked && sizes.half > 0.0 && sizes.half != half) {
+		std::fprintf(stderr, "зоны с номерами должны быть одного размера, иначе они могут пересечься\n");
+		return false;
+	}
+	sizes.half = half;
 	Snapshot snap;
 	session.fill_snapshot(SnapshotRequest(), snap);  // в полночь начала почти все дома
-	const size_t best = size_t(std::max_element(snap.tile_present.begin(), snap.tile_present.end()) - snap.tile_present.begin());
-	const double x = (double(snap.tile_x0) + double(best % snap.tile_nx) + 0.5) * kSnapshotTileM;
-	const double y = (double(snap.tile_y0) + double(best / snap.tile_nx) + 0.5) * kSnapshotTileM;
+	std::vector<uint32_t> present(snap.tile_present.begin(), snap.tile_present.end());
+	double x = 0.0, y = 0.0;
+	for (unsigned k = 0;; ++k) {
+		const size_t best = size_t(std::max_element(present.begin(), present.end()) - present.begin());
+		if (best == present.size() || present[best] == 0) {
+			return false;
+		}
+		const auto center = [&](size_t tile, double &cx, double &cy) {
+			cx = (double(snap.tile_x0) + double(tile % snap.tile_nx) + 0.5) * kSnapshotTileM;
+			cy = (double(snap.tile_y0) + double(tile / snap.tile_nx) + 0.5) * kSnapshotTileM;
+		};
+		center(best, x, y);
+		if (k == rank) {
+			break;
+		}
+		for (size_t i = 0; i < present.size(); ++i) {
+			double cx, cy;
+			center(i, cx, cy);
+			if (std::max(std::fabs(cx - x), std::fabs(cy - y)) < 4.0 * half) {
+				present[i] = 0;
+			}
+		}
+	}
 	const Polygon zone = { { x - half, y - half }, { x + half, y - half }, { x + half, y + half }, { x - half, y + half } };
 	std::vector<PostSite> sites = session.cordon_streets(zone);
 	std::sort(sites.begin(), sites.end(), [&](const PostSite &a, const PostSite &b) {
@@ -92,13 +125,14 @@ bool parse_cordon(Session &session, const std::string &args, Command &c) {
 }
 
 bool parse_decrees(Session &session, const std::string &text, std::vector<Command> &out) {
+	CordonSizes sizes;
 	for (size_t at = 0; at < text.size();) {
 		const size_t end = std::min(text.find(',', at), text.size());
 		const std::string item = text.substr(at, end - at);
 		at = end + 1;
 		char *rest = nullptr;
 		Command c;
-		c.time = int64_t(std::strtoul(item.c_str(), &rest, 10)) * kDay;
+		c.time = std::llround(std::strtod(item.c_str(), &rest) * double(kDay) / 300.0) * 300;
 		if (rest == item.c_str() || *rest != ':') {
 			return false;
 		}
@@ -109,7 +143,7 @@ bool parse_decrees(Session &session, const std::string &text, std::vector<Comman
 		const size_t colon = name.find(':');
 		const std::string measure = name.substr(0, colon);
 		if (measure == "cordon") {
-			if (colon == std::string::npos || !parse_cordon(session, name.substr(colon + 1), c)) {
+			if (colon == std::string::npos || !parse_cordon(session, name.substr(colon + 1), sizes, c)) {
 				return false;
 			}
 			out.push_back(c);
@@ -189,7 +223,7 @@ int main(int argc, char **argv) {
 	std::printf("  \"contact_rate_per_h\": [%g, %g, %g, %g],\n", rate[0], rate[1], rate[2], rate[3]);
 	std::printf("  \"decrees\": \"%s\",\n", policy.c_str());
 	if (!parse_decrees(session, policy, decrees)) {
-		std::fprintf(stderr, "указы через запятую: сутки:masks:cvr, сутки:remote, сутки:cordon:полсторона:постов, сутки:-masks, сутки:-cordon:номер\n");
+		std::fprintf(stderr, "указы через запятую: сутки:masks:cvr, сутки:remote, сутки:cordon:полсторона:постов[:номер зоны], сутки:-masks, сутки:-cordon:номер\n");
 		return 2;
 	}
 	for (const Command &c : decrees) {
